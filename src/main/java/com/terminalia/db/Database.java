@@ -1,0 +1,162 @@
+package com.terminalia.db;
+
+import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.HiddenRollbackException;
+import com.terminalia.TerminaliaProperties;
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
+import io.vertx.core.VertxException;
+import io.vertx.core.VertxOptions;
+import io.vertx.mysqlclient.MySQLBuilder;
+import io.vertx.mysqlclient.MySQLConnectOptions;
+import io.vertx.mysqlclient.MySQLException;
+import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.PoolOptions;
+import io.vertx.sqlclient.SqlClient;
+import io.vertx.sqlclient.SqlConnectOptions;
+import io.vertx.sqlclient.SqlConnection;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+/**
+ * The connection pool. Results complete on the given executor, never on a Vert.x event loop, so code that follows
+ * them may block. Conflicts and lost connections are retried: function bodies only touch the database, so running
+ * them again is safe.
+ */
+public final class Database implements AutoCloseable {
+  /** Deadlock, lock wait timeout, and a Galera member that can't serve queries now. */
+  private static final Set<Integer> RETRIED_ERRORS = Set.of(1213, 1205, 1047);
+
+  private static final int RETRIES = 4;
+
+  private final Vertx vertx;
+  private final Pool pool;
+  private final Executor executor;
+
+  public Database(TerminaliaProperties.Database config, Executor executor) {
+    this.executor = executor;
+    vertx = Vertx.vertx(new VertxOptions().setEventLoopPoolSize(2));
+    List<SqlConnectOptions> servers = new ArrayList<>();
+    for (String host : config.hosts()) {
+      int colon = host.lastIndexOf(':');
+      servers.add(
+          new MySQLConnectOptions()
+              .setHost(colon < 0 ? host : host.substring(0, colon))
+              .setPort(colon < 0 ? 3306 : Integer.parseInt(host.substring(colon + 1)))
+              .setDatabase(config.name())
+              .setUser(config.user())
+              .setPassword(config.password())
+              .setCharset("utf8mb4")
+              .setConnectTimeout(5_000));
+    }
+    pool =
+        MySQLBuilder.pool()
+            .using(vertx)
+            .with(new PoolOptions().setMaxSize(config.poolSize()).setConnectionTimeout(10))
+            .connectingTo(servers)
+            .withConnectHandler(
+                conn ->
+                    conn.query(config.galera() ? "SET SESSION wsrep_sync_wait = 1" : "SELECT 1")
+                        .execute()
+                        .onComplete(ignored -> conn.close()))
+            .build();
+  }
+
+  public <T> CompletableFuture<T> read(Function<SqlClient, Future<T>> body) {
+    return completing(retried(() -> body.apply(pool), RETRIES));
+  }
+
+  /**
+   * Runs {@code body} in a guarded transaction. Fails with CommitOutcomeUnknownException if the commit wasn't
+   * acknowledged; after any other failure nothing was committed.
+   */
+  public <T> CompletableFuture<T> transaction(Function<SqlConnection, Future<T>> body) {
+    return completing(retried(() -> GuardedTransactions.run(pool, body), RETRIES));
+  }
+
+  private <T> CompletableFuture<T> completing(Future<T> future) {
+    CompletableFuture<T> result = new CompletableFuture<>();
+    future.onComplete(
+        done ->
+            executor.execute(
+                () -> {
+                  if (done.succeeded()) {
+                    result.complete(done.result());
+                  } else {
+                    result.completeExceptionally(done.cause());
+                  }
+                }));
+    return result;
+  }
+
+  private <T> Future<T> retried(Supplier<Future<T>> operation, int retries) {
+    return operation
+        .get()
+        .recover(
+            error -> {
+              if (retries == 0 || !isRetried(error)) {
+                return Future.failedFuture(error);
+              }
+              Promise<Void> delay = Promise.promise();
+              long millis = (50L << (RETRIES - retries)) + ThreadLocalRandom.current().nextInt(50);
+              vertx.setTimer(millis, ignored -> delay.complete());
+              return delay.future().compose(ignored -> retried(operation, retries - 1));
+            });
+  }
+
+  private static boolean isRetried(Throwable error) {
+    return error instanceof HiddenRollbackException
+        || (error instanceof MySQLException mysql && RETRIED_ERRORS.contains(mysql.getErrorCode()))
+        || error instanceof IOException
+        || error instanceof VertxException;
+  }
+
+  /** Creates the tables that don't exist. */
+  public CompletableFuture<Void> createSchema() {
+    String schema;
+    try (InputStream in = Database.class.getResourceAsStream("terminalia-schema.sql")) {
+      if (in == null) {
+        throw new IllegalStateException("No terminalia-schema.sql");
+      }
+      schema = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      return CompletableFuture.failedFuture(e);
+    }
+    Future<Void> created = Future.succeededFuture();
+    for (String statement : schema.replaceAll("(?m)^\\s*--.*$", "").split(";", -1)) {
+      if (!statement.isBlank()) {
+        created = created.compose(ignored -> pool.query(statement).execute().mapEmpty());
+      }
+    }
+    return completing(created);
+  }
+
+  public static LocalDateTime utc(Instant instant) {
+    return LocalDateTime.ofInstant(instant.truncatedTo(ChronoUnit.MILLIS), ZoneOffset.UTC);
+  }
+
+  public static OffsetDateTime utc(LocalDateTime time) {
+    return time.atOffset(ZoneOffset.UTC);
+  }
+
+  @Override
+  public void close() {
+    pool.close();
+    vertx.close();
+  }
+}

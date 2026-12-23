@@ -22,3 +22,7 @@ generated
 /data/poplavok.mv.db
 
 poplavok_db*
+
+# Terminalia: development certificates and keys, and recordings
+/dev/
+/recordings/

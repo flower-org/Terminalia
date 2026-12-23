@@ -62,6 +62,8 @@ compileTestJava {
 
 tasks.withType(JavaCompile) {
     options.encoding = 'UTF-8'
+    // Error Prone needs it since 2.36; newer versions of its Gradle plugin add it themselves
+    options.compilerArgs << '-XDaddTypeAnnotationsToSymbol=true' << '--should-stop=ifError=FLOW'
 }
 
 configurations.configureEach {
@@ -71,14 +73,31 @@ configurations.configureEach {
 
 dependencies {
     implementation platform(org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES)
+    // Vert.x 4.5 is built for Netty 4.1; Spring Boot's BOM would raise it to 4.2. Tomcat serves HTTP, not Netty
+    implementation enforcedPlatform('io.netty:netty-bom:4.1.142.Final')
+
     implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    implementation 'org.springframework.boot:spring-boot-starter-websocket'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
     implementation 'org.springframework.boot:spring-boot-starter-validation'
     implementation 'org.springframework.boot:spring-boot-starter-log4j2'
+    implementation 'tools.jackson.dataformat:jackson-dataformat-yaml'
 
-    annotationProcessor "com.uber.nullaway:nullaway:0.10.26"
+    // Brings the Vert.x MySQL client
+    implementation project(':flower-mysql-transactions')
+    implementation 'org.jetbrains.pty4j:pty4j:0.13.13'
+    implementation 'org.apache.sshd:sshd-core:2.21.0'
+    runtimeOnly 'net.i2p.crypto:eddsa:0.3.0' // Ed25519 keys for sshd
+
+    // The browser side: served from /webjars, no npm build
+    runtimeOnly 'org.webjars:webjars-locator-lite'
+    runtimeOnly 'org.webjars.npm:xterm__xterm:5.5.0'
+    runtimeOnly('org.webjars.npm:xterm__addon-fit:0.10.0') { transitive = false }
+
+    // Error Prone 2.42 is the last that runs on Java 17
+    errorprone "com.google.errorprone:error_prone_core:2.42.0"
+    errorprone "com.uber.nullaway:nullaway:0.14.4"
     compileOnly "com.google.code.findbugs:jsr305:3.0.2"
-    errorprone "com.google.errorprone:error_prone_core:2.10.0"
-    errorproneJavac "com.google.errorprone:javac:9+181-r4173-1"
 
     testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
@@ -86,6 +105,8 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    maxParallelForks = 3
+    // GatewayIT runs only when TERMINALIA_MYSQL_HOST is set
 }
 
 import net.ltgt.gradle.errorprone.CheckSeverity
@@ -101,6 +122,7 @@ tasks.withType(JavaCompile) {
         }
     } else {
         options.errorprone {
+            disable("NullAway")
             check("DoNotMock", CheckSeverity.WARN)
         }
     }

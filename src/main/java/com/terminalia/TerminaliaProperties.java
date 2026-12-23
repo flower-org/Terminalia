@@ -1,0 +1,86 @@
+package com.terminalia;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import org.jspecify.annotations.Nullable;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+
+/** The settings, all of which start with "terminalia."; see application.yml. */
+@ConfigurationProperties("terminalia")
+public record TerminaliaProperties(
+    @DefaultValue Identity identity,
+    @DefaultValue Database database,
+    @DefaultValue Terminals terminals,
+    @DefaultValue Local local,
+    @DefaultValue Ssh ssh,
+    @DefaultValue Podman podman,
+    @DefaultValue Secrets secrets,
+    @DefaultValue Recordings recordings) {
+
+  public enum SanType { EMAIL, URI }
+
+  /** Which Subject Alternative Name entry names the user. */
+  public record Identity(@DefaultValue("EMAIL") SanType sanType) {}
+
+  /**
+   * The database.
+   *
+   * @param hosts the server, or the Galera members, as host or host:port
+   * @param galera whether it's a Galera cluster: reads then wait for what other members have committed
+   */
+  public record Database(
+      @DefaultValue("localhost") List<String> hosts,
+      @DefaultValue("terminalia") String name,
+      @DefaultValue("terminalia") String user,
+      @DefaultValue("") String password,
+      @DefaultValue("8") int poolSize,
+      @DefaultValue("false") boolean galera,
+      @DefaultValue("false") boolean createSchema) {}
+
+  public record Terminals(
+      @DefaultValue("5") int maxPerUser,
+      @DefaultValue("100") int maxTotal,
+      @DefaultValue("15m") Duration idleTimeout,
+      @DefaultValue("8h") Duration maxDuration,
+      @DefaultValue("2m") Duration detachGrace,
+      @DefaultValue("5s") Duration killDelay) {}
+
+  /**
+   * Tools on the gateway's host.
+   *
+   * @param launcher the command that runs what follows it as {@code {runAs}}. A part with
+   *     {@code {env}}, the names of the environment variables to pass on, is left out if there are none
+   * @param allowGatewayAccount whether tools may run as the gateway's own account, without the launcher. For
+   *     development: such a tool can read the gateway's keys and database password
+   */
+  public record Local(
+      @DefaultValue({"/usr/bin/sudo", "-n", "-u", "{runAs}", "--preserve-env={env}", "--"}) List<String> launcher,
+      @DefaultValue("false") boolean allowGatewayAccount) {}
+
+  /**
+   * Tools on other hosts.
+   *
+   * @param knownHosts pinned host keys, in OpenSSH's format. Other hosts are refused
+   * @param keyDirectory private keys, one per remote account, named {@code user@host}
+   */
+  public record Ssh(@Nullable Path knownHosts, @Nullable Path keyDirectory, @DefaultValue("15s") Duration connectTimeout) {}
+
+  public record Podman(@DefaultValue("/usr/bin/podman") String executable) {}
+
+  /**
+   * Secrets for tools.
+   *
+   * @param directory one file per secret, named by it, that only the gateway's account can read
+   */
+  public record Secrets(@Nullable Path directory) {}
+
+  /**
+   * Recordings.
+   *
+   * @param key 32 random bytes in Base64, which recordings are encrypted with
+   */
+  public record Recordings(
+      @DefaultValue("recordings") Path directory, @Nullable String key, @DefaultValue("30d") Duration retention) {}
+}

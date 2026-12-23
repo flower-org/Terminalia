@@ -1,0 +1,22 @@
+# Every setting can also come from the environment, e.g. TERMINALIA_DATABASE_PASSWORD.
+# All of them, with their defaults: com.terminalia.TerminaliaProperties
+spring:
+  application:
+    name: terminalia
+  ssl:
+    bundle:
+      pem:
+        gateway:
+          keystore:
+            certificate: ${TERMINALIA_TLS_CERTIFICATE:file:dev/server.crt}
+            private-key: ${TERMINALIA_TLS_KEY:file:dev/server.key}
+          truststore:
+            # The CA that issues the users' certificates, and only it
+            certificate: ${TERMINALIA_TLS_CLIENT_CA:file:dev/client-ca.crt}
+
+server:
+  port: 8443
+  ssl:
+    bundle: gateway
+    client-auth: need
+    enabled-protocols: TLSv1.3,TLSv1.2

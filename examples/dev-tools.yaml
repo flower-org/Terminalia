@@ -1,0 +1,42 @@
+# For development: tools that run as your own account, @ACCOUNT@.
+roles:
+  everyone: { description: Harmless tools }
+  auditor: { description: Sees everyone's recordings, viewRecordings: true }
+  admin: { description: Ends everyone's terminals, manageTerminals: true }
+
+users:
+  - { certIdentity: alice@example.com, displayName: Alice, roles: [everyone, auditor, admin] }
+  - { certIdentity: bob@example.com, displayName: Bob, roles: [everyone] }
+
+tools:
+  - id: top
+    name: Processes
+    description: Shows what's running on this machine.
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/top
+  - id: read-file
+    name: Read a system file
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/head
+    args: ["-n", "{lines}", "/etc/{file}"]
+    params:
+      file: { type: enum, label: File, values: [os-release, hosts, services] }
+      lines: { type: integer, label: Lines, min: 1, max: 1000, default: 20 }
+  - id: cat
+    name: Echo
+    description: Repeats what you type. End it with Ctrl+D.
+    runAs: "@ACCOUNT@"
+    executable: /bin/cat
+  - id: environment
+    name: Environment
+    description: Prints its environment. It has a secret token in it, which you won't see.
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/env
+    env: { DEMO_TOKEN: "{secret:demo-token}" }
+
+permissions:
+  - { role: everyone, tool: read-file, constraints: { file: [os-release, hosts] } }
+  - { role: everyone, tool: cat }
+  - { role: everyone, tool: environment }
+  - { role: admin, tool: read-file }
+  - { role: admin, tool: top }

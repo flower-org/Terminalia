@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recording</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/webjars/xterm__xterm/css/xterm.css">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/webjars/xterm__xterm/lib/xterm.js"></script>
+  <script type="module" src="/replay.js"></script>
+</head>
+<body class="terminal">
+  <header class="bar">
+    <a href="/">Terminalia</a>
+    <h1 id="title" class="grow">Recording</h1>
+    <span id="status" class="soft" role="status">Loading</span>
+  </header>
+  <div class="bar">
+    <button id="play" type="button" disabled>Play</button>
+    <input id="position" class="grow" type="range" min="0" value="0" step="any" aria-label="Position" disabled>
+    <select id="speed" aria-label="Speed" style="width: auto">
+      <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>
+      <option value="4">4×</option><option value="16">16×</option>
+    </select>
+  </div>
+  <div id="terminal"></div>
+</body>
+</html>

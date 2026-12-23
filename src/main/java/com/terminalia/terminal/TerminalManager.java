@@ -1,0 +1,458 @@
+package com.terminalia.terminal;
+
+import com.terminalia.TerminaliaProperties;
+import com.terminalia.api.model.TerminalState;
+import com.terminalia.api.model.TerminationReason;
+import com.terminalia.db.Audit;
+import com.terminalia.db.Audit.Actor;
+import com.terminalia.db.Audit.Outcome;
+import com.terminalia.db.Database;
+import com.terminalia.db.Json;
+import com.terminalia.db.Page;
+import com.terminalia.db.TerminalStore;
+import com.terminalia.db.TerminalStore.NewTerminal;
+import com.terminalia.db.TerminalStore.TerminalRow;
+import com.terminalia.db.ToolStore;
+import com.terminalia.db.UserStore;
+import com.terminalia.recording.Recorder;
+import com.terminalia.recording.Recordings;
+import com.terminalia.tool.CommandResolver;
+import com.terminalia.tool.Secrets;
+import com.terminalia.tool.Tool;
+import com.terminalia.tool.ToolAccess;
+import com.terminalia.web.ApiException;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.jspecify.annotations.Nullable;
+import org.springframework.http.HttpStatus;
+
+/** Starts, tracks and ends terminals. */
+public final class TerminalManager implements AutoCloseable {
+  private static final Logger LOGGER = LogManager.getLogger(TerminalManager.class);
+
+  private final TerminaliaProperties config;
+  private final ToolStore tools;
+  private final UserStore users;
+  private final TerminalStore store;
+  private final Audit audit;
+  private final Recordings recordings;
+  private final Executor executor;
+  private final Secrets secrets;
+  private final Map<Tool.Backend, TerminalBackend> backends = new EnumMap<>(Tool.Backend.class);
+  private final PodmanBackend podman;
+  private final SshBackend ssh;
+  private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "terminal-timer"));
+
+  /** By id: the running ones, and those that ended a moment ago, for a client that's about to attach. */
+  private final Map<String, RunningTerminal> terminals = new ConcurrentHashMap<>();
+
+  // Guarded by itself
+  private final Map<String, Integer> slots = new HashMap<>();
+  private volatile boolean started;
+  private volatile boolean closing;
+
+  public TerminalManager(
+      TerminaliaProperties config,
+      ToolStore tools,
+      UserStore users,
+      TerminalStore store,
+      Audit audit,
+      Recordings recordings,
+      Executor executor) {
+    this.config = config;
+    this.tools = tools;
+    this.users = users;
+    this.store = store;
+    this.audit = audit;
+    this.recordings = recordings;
+    this.executor = executor;
+    this.secrets = new Secrets(config.secrets().directory());
+    LocalProcesses processes = new LocalProcesses(config.local());
+    podman = new PodmanBackend(processes, config.podman().executable());
+    ssh = new SshBackend(config.ssh());
+    backends.put(Tool.Backend.LOCAL, new LocalBackend(processes));
+    backends.put(Tool.Backend.PODMAN, podman);
+    backends.put(Tool.Backend.SSH, ssh);
+  }
+
+  private static Thread daemon(Runnable body, String name) {
+    Thread thread = new Thread(body, name);
+    thread.setDaemon(true);
+    return thread;
+  }
+
+  /** Cleans up after an earlier run, then allows launches and starts enforcing limits. */
+  public void start() {
+    int leftovers = store.endLeftovers().join();
+    if (leftovers > 0) {
+      LOGGER.info("Marked {} terminals of an earlier run as terminated", leftovers);
+    }
+    tools.podmanAccounts().join().forEach(podman::removeLeftovers);
+    started = true;
+    var unused = timer.scheduleWithFixedDelay(guarded(this::tick), 1, 1, TimeUnit.SECONDS);
+    unused = timer.scheduleWithFixedDelay(guarded(this::endThoseOfDisabledUsers), 5, 5, TimeUnit.SECONDS);
+    unused = timer.scheduleWithFixedDelay(guarded(this::deleteExpiredRecordings), 1, 60, TimeUnit.MINUTES);
+  }
+
+  /** A scheduled task that throws wouldn't run again. */
+  private static Runnable guarded(Runnable task) {
+    return () -> {
+      try {
+        task.run();
+      } catch (RuntimeException e) {
+        LOGGER.error("Scheduled task failed", e);
+      }
+    };
+  }
+
+  public record User(String id, boolean manageTerminals, Actor actor) {}
+
+  /** Starts a tool, if one of the user's permissions allows it. */
+  public CompletableFuture<TerminalRow> launch(User user, String toolId, Map<String, ?> params, int cols, int rows) {
+    return tools
+        .permitted(user.id(), toolId)
+        .thenCompose(
+            access -> {
+              try {
+                ToolAccess found = access.orElseThrow(() -> ApiException.denied("You may not run this tool"));
+                return launch(user, found, CommandResolver.resolve(found, params, secrets), cols, rows);
+              } catch (IOException e) {
+                LOGGER.error("Secrets of tool {} can't be read", toolId, e);
+                throw startFailed();
+              } catch (ApiException e) {
+                audit.record(
+                    new Audit.Event(Audit.Type.LAUNCH, Outcome.DENIED, user.actor(), null, toolId, e.getMessage()));
+                throw e;
+              }
+            });
+  }
+
+  private CompletableFuture<TerminalRow> launch(
+      User user, ToolAccess access, CommandResolver.Resolved command, int cols, int rows) {
+    Tool tool = access.tool();
+    String id = UUID.randomUUID().toString();
+    Instant now = Instant.now();
+    boolean recorded = tool.recording() != Tool.Recording.OFF;
+    List<String> masked = new ArrayList<>();
+    if (tool.executable() != null) {
+      masked.add(tool.executable());
+    }
+    masked.addAll(command.maskedArgs());
+    String commandText = Json.write(masked);
+    NewTerminal terminal =
+        new NewTerminal(
+            id, user.id(), tool.id(), tool.name(), access.version(), tool.backend().name().toLowerCase(Locale.ROOT),
+            tool.host(), commandText, now, recorded ? UUID.randomUUID().toString() : null,
+            now.plus(config.recordings().retention()));
+
+    takeSlot(user.id());
+    return store
+        .insert(terminal, new Audit.Event(Audit.Type.LAUNCH, Outcome.ALLOWED, user.actor(), id, tool.id(), commandText))
+        .whenComplete(
+            (ignored, error) -> {
+              if (error != null) {
+                releaseSlot(user.id());
+              }
+            })
+        .thenApplyAsync(
+            ignored -> {
+              RunningTerminal running = start(terminal, tool, command, cols, rows);
+              return row(running);
+            },
+            executor);
+  }
+
+  /** Blocks until the tool has started. The slot and the database row are cleaned up if it fails to. */
+  private RunningTerminal start(NewTerminal info, Tool tool, CommandResolver.Resolved command, int cols, int rows) {
+    Recorder recorder = null;
+    try {
+      if (info.recordingId() != null) {
+        try {
+          recorder = recordings.start(info.recordingId(), tool.name(), cols, rows);
+        } catch (IOException e) {
+          if (tool.recording() == Tool.Recording.REQUIRED) {
+            throw e;
+          }
+          LOGGER.error("Recording {} failed to start", info.id(), e);
+          discardRecording(info, null);
+        }
+      }
+      TerminalBackend backend = java.util.Objects.requireNonNull(backends.get(tool.backend()));
+      TerminalProcess process = backend.start(
+              new TerminalBackend.Launch(info.id(), tool, command.args(), command.env(), cols, rows));
+      RunningTerminal running =
+          new RunningTerminal(info, process, command.masker(), tool.recording(), recorder, this::ended);
+      terminals.put(info.id(), running);
+      // Written before the threads start, so the row's end can't be written first
+      persist(info.id(), () -> store.started(info.id())).join();
+      running.start();
+      if (closing) {
+        running.terminate(TerminationReason.GATEWAY_RESTART);
+      }
+      return running;
+    } catch (IOException | RuntimeException e) {
+      // The message may quote the command. Its cause isn't logged, as it can't be masked
+      String message = command.masker().mask(String.valueOf(e));
+      LOGGER.error("Tool {} failed to start: {}", tool.id(), message);
+      releaseSlot(info.userId());
+      if (info.recordingId() != null) {
+        discardRecording(info, recorder);
+      }
+      Audit.Event event =
+          new Audit.Event(Audit.Type.END, Outcome.FAILED, Actor.GATEWAY, info.id(), tool.id(), message);
+      var unused = persist(info.id(), () -> store.ended(info.id(), TerminalState.FAILED, null, null, Instant.now(), event));
+      throw startFailed();
+    }
+  }
+
+  private static ApiException startFailed() {
+    return new ApiException(HttpStatus.BAD_GATEWAY, "start_failed", "The tool could not be started");
+  }
+
+  private void discardRecording(NewTerminal info, @Nullable Recorder recorder) {
+    String id = java.util.Objects.requireNonNull(info.recordingId());
+    try {
+      if (recorder != null) {
+        recorder.close();
+      }
+      recordings.delete(id);
+    } catch (IOException e) {
+      LOGGER.warn("Couldn't delete recording {}", id, e);
+    }
+    var unused = persist(info.id(), () -> store.deleteRecording(id));
+  }
+
+  private interface Write {
+    CompletableFuture<Void> run();
+  }
+
+  /** Logs a write that failed even after its retries: the next start of the gateway corrects the row. */
+  private static CompletableFuture<Void> persist(String id, Write write) {
+    return write
+        .run()
+        .exceptionally(
+            error -> {
+              LOGGER.error("Couldn't save the state of terminal {}", id, error);
+              return null;
+            });
+  }
+
+  private void takeSlot(String userId) {
+    synchronized (slots) {
+      if (closing || !started) {
+        throw new ApiException(
+            HttpStatus.SERVICE_UNAVAILABLE, "not_ready", "The gateway is starting or shutting down");
+      }
+      int own = slots.getOrDefault(userId, 0);
+      int total = slots.values().stream().mapToInt(Integer::intValue).sum();
+      if (own >= config.terminals().maxPerUser()) {
+        throw new ApiException(
+            HttpStatus.TOO_MANY_REQUESTS, "too_many_terminals", "You already have " + own + " terminals running");
+      }
+      if (total >= config.terminals().maxTotal()) {
+        throw new ApiException(
+            HttpStatus.TOO_MANY_REQUESTS, "gateway_full", "The gateway is running as many terminals as it can");
+      }
+      slots.put(userId, own + 1);
+    }
+  }
+
+  private void releaseSlot(String userId) {
+    synchronized (slots) {
+      slots.computeIfPresent(userId, (id, count) -> count == 1 ? null : count - 1);
+    }
+  }
+
+  private void ended(RunningTerminal terminal) {
+    NewTerminal info = terminal.info;
+    releaseSlot(info.userId());
+    TerminationReason reason = terminal.reason();
+    Instant endedAt = java.util.Objects.requireNonNull(terminal.endedAt());
+    Audit.Event event =
+        new Audit.Event(
+            Audit.Type.END, Outcome.ALLOWED, Actor.GATEWAY, info.id(), info.toolId(),
+            reason == null ? "exit code " + terminal.exitCode() : reason.getValue());
+    CompletableFuture<Void> saved =
+        persist(info.id(), () -> store.ended(info.id(), terminal.state(), reason, terminal.exitCode(), endedAt, event));
+    Recorder recorder = terminal.recorder();
+    if (recorder != null) {
+      String recordingId = java.util.Objects.requireNonNull(info.recordingId());
+      long millis = java.time.Duration.between(info.createdAt(), endedAt).toMillis();
+      saved = saved.thenCombine(
+          persist(info.id(), () -> store.recordingFinished(recordingId, recorder.size(), millis)), (a, b) -> null);
+    }
+    if (closing) {
+      saved.join();
+    }
+  }
+
+  private void tick() {
+    terminals.values().removeIf(t -> t.isForgotten(config.terminals().detachGrace()));
+    // Signals wait for a process, and must not delay the other terminals
+    terminals.values().forEach(t -> executor.execute(() -> t.tick(config.terminals())));
+  }
+
+  private List<RunningTerminal> running() {
+    return terminals.values().stream().filter(t -> t.endedAt() == null).toList();
+  }
+
+  private void endThoseOfDisabledUsers() {
+    Set<String> owners = running().stream().map(t -> t.info.userId()).collect(Collectors.toSet());
+    if (owners.isEmpty()) {
+      return;
+    }
+    users
+        .disabled(owners)
+        .thenAccept(
+            disabled ->
+                running().stream()
+                    .filter(t -> disabled.contains(t.info.userId()))
+                    .forEach(t -> t.terminate(TerminationReason.USER_DISABLED)))
+        .exceptionally(
+            error -> {
+              LOGGER.warn("Couldn't check for disabled users", error);
+              return null;
+            });
+  }
+
+  private void deleteExpiredRecordings() {
+    store
+        .expiredRecordings()
+        .thenAccept(
+            ids -> {
+              for (String id : ids) {
+                try {
+                  recordings.delete(id);
+                  store.deleteRecording(id).join();
+                } catch (IOException | CompletionException e) {
+                  LOGGER.error("Couldn't delete expired recording {}", id, e);
+                }
+              }
+            })
+        .exceptionally(
+            error -> {
+              LOGGER.warn("Couldn't look for expired recordings", error);
+              return null;
+            });
+  }
+
+  /** The user's terminal; to those who may manage terminals, anyone's. Otherwise it's as if it didn't exist. */
+  public CompletableFuture<TerminalRow> get(User user, String id) {
+    return store
+        .get(id)
+        .thenApply(
+            found ->
+                found
+                    .filter(t -> t.userId().equals(user.id()) || user.manageTerminals())
+                    .map(this::current)
+                    .orElseThrow(ApiException::notFound));
+  }
+
+  public CompletableFuture<Page<TerminalRow>> list(
+      User user, Set<TerminalState> states, Page.@Nullable Cursor after, int limit) {
+    // The database doesn't know who's attached: the three states of an unfinished terminal are told apart here
+    Set<TerminalState> unfinished =
+        EnumSet.of(TerminalState.STARTING, TerminalState.RUNNING, TerminalState.DETACHED);
+    Set<TerminalState> stored = EnumSet.noneOf(TerminalState.class);
+    stored.addAll(states);
+    if (states.stream().anyMatch(unfinished::contains)) {
+      stored.addAll(unfinished);
+    }
+    return store
+        .list(user.id(), stored, after, limit)
+        .thenApply(
+            page ->
+                new Page<>(
+                    page.items().stream()
+                        .map(this::current)
+                        .filter(t -> states.isEmpty() || states.contains(t.state()))
+                        .toList(),
+                    page.next()));
+  }
+
+  private TerminalRow current(TerminalRow stored) {
+    RunningTerminal running = terminals.get(stored.id());
+    return running == null ? stored : row(running);
+  }
+
+  private static TerminalRow row(RunningTerminal t) {
+    NewTerminal info = t.info;
+    Instant endedAt = t.endedAt();
+    return new TerminalRow(
+        info.id(), info.userId(), info.toolId(), info.toolName(), t.state(), endedAt == null ? null : t.reason(),
+        t.exitCode(), Database.utc(info.createdAt()), endedAt == null ? null : Database.utc(endedAt),
+        t.recorder() == null ? null : info.recordingId());
+  }
+
+  /** Asks the terminal to end, and returns without waiting for that. */
+  public CompletableFuture<TerminalRow> terminate(User user, String id) {
+    return get(user, id)
+        .thenApplyAsync(
+            row -> {
+              RunningTerminal running = terminals.get(id);
+              boolean own = row.userId().equals(user.id());
+              if (running != null
+                  && running.terminate(own ? TerminationReason.USER_REQUEST : TerminationReason.ADMIN_REQUEST)) {
+                audit.record(
+                    new Audit.Event(Audit.Type.TERMINATE, Outcome.ALLOWED, user.actor(), id, row.toolId(), null));
+              }
+              return current(row);
+            },
+            executor);
+  }
+
+  /** Attaches to the user's own terminal: not even those who may manage terminals can attach to others'. */
+  Optional<RunningTerminal.Attachment> attach(User user, String id, TerminalClient client) {
+    RunningTerminal running = terminals.get(id);
+    if (running == null || !running.info.userId().equals(user.id())) {
+      audit.record(
+          new Audit.Event(Audit.Type.ATTACH, Outcome.DENIED, user.actor(), null, null, "terminal " + id));
+      return Optional.empty();
+    }
+    RunningTerminal.Attachment attachment = running.attach(client);
+    audit.record(
+        new Audit.Event(Audit.Type.ATTACH, Outcome.ALLOWED, user.actor(), id, running.info.toolId(), null));
+    return Optional.of(attachment);
+  }
+
+  void detached(User user, String id) {
+    audit.record(new Audit.Event(Audit.Type.DETACH, Outcome.ALLOWED, user.actor(), id, null, null));
+  }
+
+  /** Ends all terminals, and waits a moment for that. */
+  @Override
+  public void close() throws InterruptedException {
+    synchronized (slots) {
+      closing = true;
+    }
+    timer.shutdownNow();
+    running().forEach(t -> t.terminate(TerminationReason.GATEWAY_RESTART));
+    long deadline = System.nanoTime() + config.terminals().killDelay().toNanos();
+    while (!running().isEmpty() && System.nanoTime() < deadline) {
+      Thread.sleep(50);
+    }
+    running().forEach(t -> t.tick(config.terminals()));
+    Thread.sleep(running().isEmpty() ? 100 : 500);
+    ssh.close();
+  }
+}

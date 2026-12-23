@@ -1,0 +1,197 @@
+import { call, element, formatDuration, formatTime, get } from '/api.js';
+
+const byId = (id) => document.getElementById(id);
+let me;
+
+function showError(error) {
+  byId('error').textContent = error ? error.message : '';
+  byId('error').hidden = !error;
+}
+
+function field(parameter, id) {
+  const { name, type, allowedValues, defaultValue } = parameter;
+  let input;
+  if (type === 'BOOLEAN') {
+    input = element('input', { type: 'checkbox', checked: defaultValue === true });
+  } else if (allowedValues) {
+    input = element('select', {}, ...allowedValues.map((v) => element('option', { value: v, textContent: v })));
+    if (!parameter.required) input.prepend(element('option', { value: '', textContent: '' }));
+    if (allowedValues.includes(String(defaultValue))) input.value = String(defaultValue);
+  } else if (type === 'INTEGER') {
+    input = element('input', { type: 'number', step: 1, min: parameter.minimum ?? '', max: parameter.maximum ?? '' });
+    input.value = defaultValue ?? '';
+  } else {
+    input = element('input', { type: parameter.sensitive ? 'password' : 'text', autocomplete: 'off', spellcheck: false });
+    if (parameter.maxLength) input.maxLength = parameter.maxLength;
+    input.value = defaultValue ?? '';
+  }
+  input.name = name;
+  input.id = id;
+  input.required = parameter.required && type !== 'BOOLEAN';
+  const caption = element('span', {}, parameter.label ?? name);
+  const hint = parameter.description && element('small', { className: 'soft', textContent: parameter.description });
+  const problem = element('small', { className: 'error' });
+  problem.dataset.field = `params.${name}`;
+  return type === 'BOOLEAN'
+    ? element('div', {}, element('label', { className: 'check' }, input, caption), hint, problem)
+    : element('label', {}, caption, input, hint, problem);
+}
+
+function values(form, parameters) {
+  const params = {};
+  for (const { name, type } of parameters) {
+    const input = form.elements.namedItem(name);
+    if (type === 'BOOLEAN') params[name] = input.checked;
+    else if (input.value !== '') params[name] = type === 'INTEGER' ? Number(input.value) : input.value;
+  }
+  return params;
+}
+
+async function launch(tool, form, button) {
+  // Opened before the request: browsers block tabs opened later as pop-ups
+  const tab = window.open('about:blank', '_blank');
+  button.disabled = true;
+  form.querySelectorAll('[data-field]').forEach((e) => (e.textContent = ''));
+  showError(null);
+  try {
+    const response = await call('POST', '/terminals', {
+      toolId: tool.id,
+      params: values(form, tool.parameters),
+      size: { cols: 80, rows: 24 },
+    });
+    const url = `/terminals/${(await response.json()).id}`;
+    if (tab) tab.location.replace(url);
+    else window.location.assign(url);
+    await refresh();
+  } catch (error) {
+    tab?.close();
+    const elsewhere = (error.fields ?? []).filter(({ field: name, message }) => {
+      const target = [...form.querySelectorAll('[data-field]')].find((e) => e.dataset.field === name);
+      if (target) target.textContent = message;
+      return !target;
+    });
+    if (!error.fields?.length || elsewhere.length) showError(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function toolItem(tool) {
+  const button = element('button', { type: 'submit', className: 'main', textContent: 'Start' });
+  button.setAttribute('aria-label', `Start ${tool.name}`);
+  const form = element('form', {}, ...tool.parameters.map((p) => field(p, `${tool.id}-${p.name}`)));
+  form.id = `form-${tool.id}`;
+  button.setAttribute('form', form.id);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    launch(tool, form, button);
+  });
+  const about = [tool.description, tool.recorded ? 'This tool is recorded.' : null].filter(Boolean).join(' ');
+  return element(
+    'li',
+    {},
+    element(
+      'div',
+      { className: 'row' },
+      element('div', {}, element('strong', { textContent: tool.name }), element('p', { className: 'soft', textContent: about })),
+      element('div', { className: 'actions' }, button),
+    ),
+    form,
+  );
+}
+
+function runningItem(terminal) {
+  const end = element('button', { type: 'button', textContent: 'End' });
+  end.addEventListener('click', async () => {
+    end.disabled = true;
+    try {
+      await call('DELETE', `/terminals/${terminal.id}`);
+      setTimeout(refresh, 500);
+    } catch (error) {
+      end.disabled = false;
+      showError(error);
+    }
+  });
+  const state = terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
+  return element(
+    'li',
+    { className: 'row' },
+    element(
+      'div',
+      {},
+      element('strong', { textContent: terminal.toolName }),
+      element('p', { className: 'soft', textContent: `Started ${formatTime(terminal.createdAt)}, ${state}` }),
+    ),
+    element(
+      'div',
+      { className: 'actions' },
+      element('a', { className: 'button', href: `/terminals/${terminal.id}`, target: '_blank', textContent: 'Open' }),
+      end,
+    ),
+  );
+}
+
+function recordingItem(recording) {
+  const done = recording.durationMillis != null;
+  const length = done ? formatDuration(recording.durationMillis) : 'still recording';
+  const whose = recording.userId === me.id ? '' : `, user ${recording.userId}`;
+  return element(
+    'li',
+    { className: 'row' },
+    element(
+      'div',
+      {},
+      element('strong', { textContent: recording.toolName }),
+      element('p', { className: 'soft', textContent: `${formatTime(recording.startedAt)}, ${length}${whose}` }),
+    ),
+    element(
+      'div',
+      { className: 'actions' },
+      done ? element('a', { className: 'button', href: `/recordings/${recording.id}`, textContent: 'Replay' }) : null,
+    ),
+  );
+}
+
+async function refresh() {
+  try {
+    const [running, recordings] = await Promise.all([
+      get('/terminals?state=STARTING&state=RUNNING&state=DETACHED'),
+      get('/recordings?limit=20'),
+    ]);
+    byId('running').replaceChildren(...running.items.map(runningItem));
+    byId('running-section').hidden = running.items.length === 0;
+    byId('recordings').replaceChildren(...recordings.items.map(recordingItem));
+    byId('recordings-section').hidden = recordings.items.length === 0;
+    showMore(recordings.nextCursor);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function showMore(cursor) {
+  byId('more').hidden = !cursor;
+  byId('more').onclick = async () => {
+    try {
+      const page = await get(`/recordings?limit=20&cursor=${encodeURIComponent(cursor)}`);
+      byId('recordings').append(...page.items.map(recordingItem));
+      showMore(page.nextCursor);
+    } catch (error) {
+      showError(error);
+    }
+  };
+}
+
+try {
+  me = await get('/me');
+  byId('user').textContent = me.displayName;
+  const tools = (await get('/tools')).items;
+  byId('tools').replaceChildren(...tools.map(toolItem));
+  if (tools.length === 0) {
+    byId('tools').append(element('li', { className: 'soft', textContent: 'You have no permission to run any tool yet.' }));
+  }
+  await refresh();
+  // Terminals end, and tabs close, without this page knowing
+  document.addEventListener('visibilitychange', () => document.hidden || refresh());
+} catch (error) {
+  showError(error);
+}

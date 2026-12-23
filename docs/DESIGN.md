@@ -1,6 +1,8 @@
 # Terminalia design
 
-Status: draft, 2026-12-22
+![Terminalia catappa L.jpg](Terminalia%20catappa%20L.jpg)
+
+Status: first version built, 2026-12-22
 
 Terminalia makes selected command-line tools available in a browser. A user authenticates with a client certificate, sees only the tools they are allowed to run, and gets a live terminal for each one. The original outline is in [Terminalia.pdf](../Terminalia.pdf).
 
@@ -9,7 +11,7 @@ Terminalia makes selected command-line tools available in a browser. A user auth
 In scope:
 
 - Run an approved command in a browser terminal built on [xterm.js](https://xtermjs.org), the terminal VS Code uses.
-- Run it on the gateway host through pty4j, or on a remote host through Apache MINA SSHD.
+- Run it on the gateway host through pty4j, in a local Podman container, or on a remote host through Apache MINA SSHD.
 - Authenticate every connection with mTLS and take the user's identity from the certificate.
 - Authorize each launch by user, tool and command-line arguments.
 - Record terminals and replay them for debugging.
@@ -52,29 +54,31 @@ flowchart LR
     UI -- HTTPS --> TLS
     X -- WSS --> TLS
     BE <--> L[pty4j: local PTY]
+    BE <--> P[Podman container on a local PTY]
     BE <--> S[MINA SSHD client: remote PTY]
     REC --> FS[(Recordings)]
 ```
 
 REST handles everything that is request and response: listing tools, starting and ending terminals, fetching recordings. A WebSocket carries the terminal bytes, because OpenAPI does not describe a bidirectional stream.
 
-Both ways of running a command sit behind one interface, so terminals, policy and recording do not depend on where the process runs:
+All ways of running a command sit behind one interface, so terminals, policy and recording do not depend on where the process runs:
 
 ```java
 interface TerminalBackend {
-    CompletableFuture<TerminalProcess> start(ResolvedCommand command, TerminalSize size);
+  TerminalProcess start(Launch launch) throws IOException; // may block
 }
 
 interface TerminalProcess {
-    InputStream output();
-    OutputStream input();
-    void resize(TerminalSize size);
-    CompletableFuture<Integer> exit();
-    void terminate();
+  InputStream output();
+  OutputStream input();
+  void resize(int cols, int rows) throws IOException;
+  int waitFor() throws InterruptedException;
+  void hangUp();
+  void kill();
 }
 ```
 
-### Proposed stack
+### Stack
 
 | Part | Choice |
 | --- | --- |
@@ -83,12 +87,13 @@ interface TerminalProcess {
 | API generation | OpenAPI Generator, `spring` generator |
 | Local PTY | pty4j |
 | Remote PTY | Apache MINA SSHD client |
-| Browser terminal | `@xterm/xterm` with the fit addon |
+| Containers | Podman, rootless |
+| Browser terminal | xterm.js with the fit addon, served by the gateway from WebJars: no CDN, no npm build |
 | Database | MySQL, MariaDB or Percona, standalone or on Galera |
 | Database access | Vert.x MySQL client, with `flower-mysql-transactions` |
 | Recordings | Files on disk, asciicast v2 |
 
-**Netty version.** Vert.x 4.5 is built for Netty 4.1, but Spring Boot's dependency management raises it to 4.2. The gateway serves HTTP with Tomcat, so Netty can be pinned to 4.1 when the database client is added.
+**Netty version.** Vert.x 4.5 is built for Netty 4.1, but Spring Boot's dependency management raises it to 4.2. The gateway serves HTTP with Tomcat, so the build pins Netty to 4.1.
 
 ## API
 
@@ -138,7 +143,7 @@ Rules for working with these methods:
 3. **Map errors in one place.** An exception handler unwraps `CompletionException` and returns `application/problem+json`.
 4. **Set timeouts.** A client that disconnects does not cancel the future, so a terminal nobody attaches to is terminated.
 
-Futures free the request thread, but do not make blocking work non-blocking. The Vert.x MySQL client is non-blocking, and its results convert with `toCompletionStage().toCompletableFuture()`. Code that continues from such a result runs on a Vert.x event loop, so it must not block there. Process and SSH setup run on their own bounded thread pools. Java 17 has no virtual threads, so each running terminal also needs a thread to read its output. The per-user limit and a gateway-wide limit keep that number bounded.
+Futures free the request thread, but do not make blocking work non-blocking. The Vert.x MySQL client is non-blocking. `Database` turns its results into `CompletableFuture`s that complete on the gateway's own bounded pool, never on a Vert.x event loop, so code that follows them may block. Starting a tool runs on the same pool. Java 17 has no virtual threads, so each running terminal also has a thread for its output and one for its input. The per-user limit and a gateway-wide limit keep that number bounded.
 
 ### Terminal WebSocket
 
@@ -159,7 +164,7 @@ The handshake uses mTLS like any other request. The gateway checks that the user
 
 Points that need care:
 
-- **Revocation.** Use short-lived certificates, CRL/OCSP checks, or both. Disabling a user in Terminalia takes effect at once and ends their running terminals.
+- **Revocation.** Use short-lived certificates. Disabling a user takes effect on their next request, and ends their running terminals within seconds. CRL and OCSP checks are not implemented.
 - **TLS termination.** The first version terminates TLS in the gateway. If a proxy is added later, the gateway may accept a forwarded certificate only from that proxy over an authenticated connection; otherwise anyone could forge the header.
 - **Cross-site requests.** Browsers attach client certificates automatically, much like cookies. The gateway therefore requires its own `Origin` on the WebSocket handshake and applies CSRF protection to state-changing requests.
 - **Logout.** There is no login session: the certificate identifies the user on every request. A browser keeps using a selected certificate, so there is no dependable logout button. Idle timeouts cover this.
@@ -196,6 +201,12 @@ tools:
     params:
       database: { type: enum, values: [orders, reporting] }
 
+  - id: queue-status
+    name: Queue status
+    runAs: queue-reader
+    executable: /usr/local/bin/queue-status
+    env: { QUEUE_TOKEN: "{secret:queue-token}" }
+
 permissions:
   - role: support
     tool: tail-app-log
@@ -203,6 +214,8 @@ permissions:
       service: [billing, orders]
   - role: dba
     tool: db-console
+  - role: support
+    tool: queue-status
 ```
 
 Launch rules:
@@ -218,11 +231,43 @@ Launch rules:
 
 **Write access to the tool tables amounts to running commands on the gateway.** Only the import command's database account can change them; the gateway's own account can only read them. The privileged launcher also keeps its own list of permitted `runAs` accounts on the host, so a changed row cannot select `root`.
 
+## Secrets
+
+Some tools need a password or token that their users must not see.
+
+- **A tool refers to a secret by name**, as `{secret:name}` in `env` or `args`. The value is a file in `terminalia.secrets.directory` that only the gateway's account can read. It is never in the import file, the database or the API.
+- **A value a user types is never expanded**, so typing `{secret:name}` into a parameter gives just that text.
+- **Values are masked** as `****` in everything a tool prints, before the browser, the reconnect buffer or the recording gets it. They are also masked in the stored command, the audit log and error messages. The same goes for parameters marked `sensitive`.
+- **Prefer `env` to `args`.** Every account on a host can read other processes' arguments, for example with `ps`. Podman gets only the variable's name as an argument.
+
+**Masking hides values from view; it is not a security boundary.** It finds exact text. A user whose tool can run other programs, or print the value encoded, reversed or in pieces, can still get it. Give a secret only to tools whose users cannot make them do that, and give the account behind it as few rights as possible.
+
+Two rules avoid leaks through the masking itself. Secrets need at least 8 characters, because shorter ones would turn up in ordinary output. The last few bytes of output are held back for up to 20 ms whatever they are, so timing does not reveal whether the start of a secret was typed.
+
+Passing `env` on needs support from what runs the tool:
+
+- **Local and Podman tools under another account:** the `sudo` rule needs the `SETENV` tag.
+- **SSH:** the remote `sshd` needs the variable in `AcceptEnv`, and silently ignores it otherwise.
+
 ## Running commands
 
 ### Local: pty4j
 
-pty4j starts the process under the gateway's own account. Switching to `runAs` needs a small privileged launcher, for example a tightly limited `sudo` rule or `systemd-run`. The gateway itself does not run as root.
+pty4j starts processes under the gateway's own account, which must not be `root`. A launcher switches to the tool's `runAs` account. By default it is `sudo -n -u {runAs} --preserve-env={env} --`, and the `sudoers` file must allow exactly the tools' executables, and `/bin/kill` for ending them. Tools do not inherit the gateway's environment.
+
+### Containers: Podman
+
+A tool can run in a rootless Podman container on the gateway host, attached to a local PTY.
+
+**The gateway cannot pull images.** It only runs images that an administrator has installed for the `runAs` account:
+
+- Before each launch it checks that the image exists locally, and refuses the launch if not.
+- Every run uses `--pull=never`, and the gateway has no code that pulls.
+- An image must be a plain name. Forms that could fetch one, such as `docker://`, are refused at import.
+
+By default a container has no network, no capabilities, a read-only root file system and a writable `/tmp`. A tool can name a network, mounts (read-only unless stated), and memory and process limits. The host's network is not allowed. Containers are removed when they end, and leftovers from a crash are removed at startup.
+
+*Status: a prototype. The command it builds is tested, but it has not yet run against Podman itself. Rootless Podman under another account also needs `loginctl enable-linger` for that account.*
 
 ### Remote: MINA SSHD
 
@@ -238,7 +283,7 @@ The gateway opens an SSH channel with a PTY and runs the command there. Host key
 | Short-lived SSH certificates | Brief exposure; the user's name can appear in remote logs | Needs an SSH CA and host configuration |
 | OpenSSH client run under pty4j | OpenSSH supports PKCS#11 | A second remote path; harder error handling |
 
-Recommendation: start with a gateway key per remote account, restricted on the remote host, and move to short-lived certificates. Use the OpenSSH option only if hardware-held keys are required.
+The first option is built: `terminalia.ssh.key-directory` holds one key per remote account, named `user@host`. Restrict each key on the remote host. Short-lived certificates are the next step. Use the OpenSSH option only if hardware-held keys are required.
 
 ## Terminal lifecycle
 
@@ -263,18 +308,19 @@ stateDiagram-v2
 - A new terminal is detached until its first WebSocket connects.
 - A disconnected terminal survives for 2 minutes. A bounded buffer of recent output is replayed on reattach.
 - Only the owner can attach, and only one connection is active at a time.
-- Proposed limits, adjustable per tool: 15 minutes idle, 8 hours total, 5 terminals per user.
-- Termination sends `SIGHUP`, then `SIGKILL` after 5 seconds, to the whole process group.
-- Terminals do not survive a gateway restart. On startup, leftover terminals are marked terminated and orphaned processes are cleaned up.
+- Default limits, the same for all tools: 15 minutes idle, 8 hours total, 5 terminals per user.
+- Termination sends `SIGHUP`, then `SIGKILL` after 5 seconds, to the tool and all its child processes. Over SSH, closing the channel makes the remote server send `SIGHUP`; there is no way to force a remote process to end.
+- A tool that has just ended keeps its last output for the same 2 minutes, so a quick one can still be read.
+- Terminals do not survive a gateway restart. Stopping the gateway ends them. After a crash, the next start marks them terminated; the kernel hangs up their PTYs when the gateway dies.
 
 ## Recording and replay
 
 Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/): a JSON header followed by one timestamped event per line. It is easy to stream to disk, and existing asciinema tools can play it. The web UI replays recordings through xterm.js with pause, seek and speed controls.
 
-- Output and resize events are recorded. **Input is off by default**, because it captures passwords that are never shown on screen.
-- Output can also contain secrets. Recordings are encrypted at rest, expire after 30 days by default, and need a separate permission to view. Each view is audited.
+- Output and resize events are recorded. **Input is not recorded**, because it would capture passwords that are never shown on screen.
+- Output can also contain secrets. Recordings are encrypted with AES-256-GCM and expire after 30 days by default. Users can replay their own; a role with `viewRecordings` can replay everyone's. Each view is audited.
 - Replay shows what appeared on the terminal. It does not run the command again.
-- Each tool sets what happens if recording fails: end the terminal, or continue with a warning.
+- Each tool sets `recording`: `required` (the default) ends the terminal if recording fails, `best_effort` continues, and `off` does not record.
 
 ## Audit
 
@@ -311,20 +357,15 @@ erDiagram
     roles {
         varchar id PK "such as support or dba"
         varchar description
+        boolean view_recordings "everyone's, not only their own"
+        boolean manage_terminals "may end everyone's"
     }
     tools {
         varchar id PK "such as tail-app-log"
         varchar name
-        varchar description
         boolean enabled
         bigint version "increases with every change"
-        varchar backend "local or ssh"
-        varchar host "null for local"
-        varchar run_as "local or remote account"
-        varchar executable "absolute path"
-        json args "with placeholders"
-        json parameters "names, types and limits"
-        varchar recording_policy "off, best effort or required"
+        json definition "backend, executable, arguments, parameters"
         datetime updated_at
     }
     tool_permissions {
@@ -338,8 +379,8 @@ erDiagram
         varchar tool_id FK
         varchar tool_name "as it was at launch"
         bigint tool_version "as it was at launch"
-        varchar backend "local or ssh"
-        varchar host "null for local"
+        varchar backend "local, ssh or podman"
+        varchar host "only for ssh"
         json command "executable and arguments, sensitive values masked"
         varchar state
         varchar termination_reason "null unless terminated"
@@ -351,7 +392,6 @@ erDiagram
         varchar id PK
         varchar user_id FK "the user who ran the terminal"
         varchar terminal_id FK, UK
-        varchar file_path
         boolean input_recorded
         bigint size_bytes "null while recording"
         bigint duration_millis "null while recording"
@@ -378,6 +418,7 @@ Conventions, following Poplavok's Ephemra schema:
 - IDs are UUIDs generated by the gateway, so nothing depends on how `AUTO_INCREMENT` behaves on Galera.
 - ID columns use a binary collation, so they match exactly. So does `cert_identity`: a case-insensitive match could confuse two users.
 - Times are `DATETIME(3)` in UTC.
+- JSON is stored as `TEXT`, because MySQL and MariaDB implement a JSON column differently.
 - States are `VARCHAR`, not `ENUM`, so adding one needs no table rebuild.
 
 Rules for the tables:
@@ -394,16 +435,20 @@ Rules for the tables:
 - **Conflicts are retried** a few times with a short delay. The transaction body only touches the database, so running it again is safe.
 - **A launch commits before the process starts.** The `STARTING` row and its audit entry are written in one transaction. If that fails, nothing runs.
 - **An unknown commit outcome is resolved by reading.** After `CommitOutcomeUnknownException`, the gateway looks the row up by its ID before it continues.
-- **Reads that must see the latest write**, such as that lookup or the check that a user is still enabled, set `wsrep_sync_wait = 1` on Galera. Another member may not have applied the write yet.
+- **Reads that must see the latest write**, such as that lookup or the check that a user is still enabled, matter on Galera because another member may not have applied the write yet. With `terminalia.database.galera` set, every connection uses `wsrep_sync_wait = 1`.
 - **Per-user limits are checked in the gateway's memory**, which works because there is one gateway. Several gateways would need a row that competing launches both update.
 
-## Milestones
+## Status
 
-1. **Local terminal:** OpenAPI build with `CompletableFuture` controllers, one hard-coded tool, pty4j, WebSocket and xterm.js. Bound to localhost only.
-2. **Identity and policy:** mTLS, user lookup, tools and permissions, audit log, `runAs`.
-3. **Record and replay:** asciicast writer, replay page, retention.
-4. **Remote commands:** MINA SSHD backend, host key pinning, quoting tests.
-5. **Hardening:** limits, reconnect, sandboxing, load test, security review.
+Built and tested end to end over mTLS against MariaDB: the API, local tools, WebSocket streaming, permissions, secrets, recording, replay and the browser UI. The SSH backend is tested against an embedded server.
+
+Not yet tested or built:
+
+1. Podman: a prototype, see above.
+2. The `sudo` launcher: tested only as far as the command it builds.
+3. Galera: tested only against a single MariaDB server.
+4. Short-lived SSH certificates, CRL and OCSP checks, admin screens.
+5. A load test and a security review, before any production use.
 
 ## Open questions
 

@@ -1,0 +1,67 @@
+# The complete list of users, roles, tools and permissions. Import it with: java -jar Terminalia.jar import tools.yaml
+# Users and tools that aren't in the file are disabled.
+roles:
+  support: { description: First-line support }
+  dba: { description: Database administrators }
+  auditor: { viewRecordings: true }
+
+users:
+  - { certIdentity: alice@example.com, displayName: Alice, roles: [support, dba] }
+  - { certIdentity: bob@example.com, displayName: Bob, roles: [support] }
+  - { certIdentity: carol@example.com, displayName: Carol, roles: [auditor], enabled: false }
+
+tools:
+  - id: tail-app-log
+    name: Follow an application log
+    backend: local
+    runAs: logs-reader
+    executable: /usr/bin/tail
+    args: ["-n", "{lines}", "-F", "/var/log/apps/{service}.log"]
+    params:
+      lines: { type: integer, min: 1, max: 10000, default: 100 }
+      service: { type: enum, values: [billing, orders, auth] }
+
+  - id: db-console
+    name: Database console
+    description: Read-only access to the reporting databases.
+    backend: ssh
+    host: db-1.internal
+    remoteUser: dbread
+    executable: /usr/bin/psql
+    args: ["--dbname", "{database}"]
+    params:
+      database: { type: enum, values: [orders, reporting] }
+    recording: required # the default; or best_effort, off
+
+  # The image must already be installed for the account in runAs: Terminalia never pulls images
+  - id: python
+    name: Python
+    backend: podman
+    runAs: sandbox
+    executable: /usr/local/bin/python3
+    container:
+      image: docker.io/library/python:3.13-slim
+      network: none # the default
+      memory: 256m
+      pids: 64
+      mounts:
+        - { source: /srv/datasets, target: /data } # read-only unless writable: true
+
+  - id: queue-status
+    name: Queue status
+    runAs: queue-reader
+    executable: /usr/local/bin/queue-status
+    # A file in terminalia.secrets.directory. The value is masked in output, recordings and the audit log. Not for
+    # tools that can open a shell, as psql can: their users could get at the value
+    env: { QUEUE_TOKEN: "{secret:queue-token}" }
+
+permissions:
+  - role: support
+    tool: tail-app-log
+    constraints:
+      service: [billing, orders]
+      lines: { max: 1000 }
+  - { role: dba, tool: tail-app-log }
+  - { role: dba, tool: db-console }
+  - { role: dba, tool: python }
+  - { role: support, tool: queue-status }

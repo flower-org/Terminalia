@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terminal</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/webjars/xterm__xterm/css/xterm.css">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/webjars/xterm__xterm/lib/xterm.js"></script>
+  <script src="/webjars/xterm__addon-fit/lib/addon-fit.js"></script>
+  <script type="module" src="/terminal.js"></script>
+</head>
+<body class="terminal">
+  <header class="bar">
+    <h1 id="title" class="grow">Terminal</h1>
+    <span id="status" class="soft" role="status">Connecting</span>
+    <button id="end" type="button" hidden>End</button>
+  </header>
+  <div id="terminal" class="fits"></div>
+</body>
+</html>

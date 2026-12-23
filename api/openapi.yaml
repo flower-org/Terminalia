@@ -55,7 +55,7 @@ paths:
       operationId: listTools
       summary: List the tools the caller may run
       description: >
-        Parameter limits already reflect the caller's grants. For example, an
+        Parameter limits already reflect the caller's permissions. For example, an
         enum lists only the values this caller may use.
       responses:
         "200":

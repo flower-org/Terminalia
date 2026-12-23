@@ -1,0 +1,156 @@
+package com.terminalia.tool;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.terminalia.web.ApiException;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/** The import file, and the commands its tools resolve to. */
+class ToolsTest {
+  private static final String FILE =
+      """
+      roles: { support: {}, dba: {} }
+      tools:
+        - id: t
+          runAs: nobody
+          executable: /bin/echo
+          args: ["-n", "{lines}", "/logs/{service}.log", "{text}", "{secret}"]
+          params:
+            lines: { type: integer, min: 1, max: 100, default: 10 }
+            service: { type: enum, values: [billing, orders, auth] }
+            text: { type: string, pattern: "[^;]*", default: "" }
+            secret: { type: string, sensitive: true, default: hidden }
+      permissions:
+        - { role: support, tool: t, constraints: { service: [billing], lines: { max: 20 } } }
+        - { role: dba, tool: t, constraints: { service: [orders] } }
+      """;
+
+  private static ToolAccess access(String yaml) {
+    ImportFile file = ImportFile.parse(yaml);
+    return new ToolAccess(file.tools().get(0), 1, file.permissions().stream().map(p -> p.constraints()).toList());
+  }
+
+  private static CommandResolver.Resolved resolve(Object... params) throws IOException {
+    Map<String, Object> given = new HashMap<>();
+    for (int i = 0; i < params.length; i += 2) {
+      given.put((String) params[i], params[i + 1]);
+    }
+    return CommandResolver.resolve(access(FILE), given, new Secrets(null));
+  }
+
+  private static ApiException refused(Object... params) {
+    return assertThrows(ApiException.class, () -> resolve(params));
+  }
+
+  @Test
+  void expandsPlaceholdersWithinTheirArguments() throws IOException {
+    var resolved = resolve("service", "billing", "lines", 5, "text", "a b $(id) `id` {lines} \\ $1");
+    assertEquals(List.of("-n", "5", "/logs/billing.log", "a b $(id) `id` {lines} \\ $1", "hidden"), resolved.args());
+    assertEquals("****", resolved.maskedArgs().get(4));
+  }
+
+  @Test
+  void putsSecretsInArgumentsAndEnvironmentButNotFromParameters(@TempDir Path directory) throws IOException {
+    Files.writeString(directory.resolve("db-password"), "hunter2hunter2\n");
+    ToolAccess access =
+        access(
+            """
+            roles: { r: {} }
+            tools:
+              - id: t
+                runAs: nobody
+                executable: /bin/echo
+                args: ["--password={secret:db-password}", "{text}"]
+                env: { TOKEN: "Bearer {secret:db-password}", MODE: fast }
+                params: { text: { type: string } }
+            permissions: [{ role: r, tool: t }]
+            """);
+    Secrets secrets = new Secrets(directory);
+    var resolved = CommandResolver.resolve(access, Map.of("text", "{secret:db-password}"), secrets);
+    assertEquals(List.of("--password=hunter2hunter2", "{secret:db-password}"), resolved.args());
+    assertEquals(List.of("--password=****", "{secret:db-password}"), resolved.maskedArgs());
+    assertEquals(Map.of("TOKEN", "Bearer hunter2hunter2", "MODE", "fast"), resolved.env());
+    assertEquals("x****y", resolved.masker().mask("xhunter2hunter2y"));
+    Files.writeString(directory.resolve("db-password"), "short");
+    assertThrows(IOException.class, () -> CommandResolver.resolve(access, Map.of("text", ""), secrets));
+  }
+
+  @Test
+  void refusesInvalidValues() {
+    assertEquals(400, refused().status().value(), "service is required");
+    assertEquals(400, refused("service", "../../etc/passwd").status().value());
+    assertEquals(400, refused("service", "billing", "lines", 0).status().value());
+    assertEquals(400, refused("service", "billing", "lines", "5").status().value());
+    assertEquals(400, refused("service", "billing", "lines", 1.5).status().value());
+    assertEquals(400, refused("service", "billing", "text", "-rf").status().value());
+    assertEquals(400, refused("service", "billing", "text", "a;b").status().value());
+    assertEquals(400, refused("service", "billing", "text", "a\nb").status().value());
+    assertEquals(400, refused("service", "billing", "text", List.of("a")).status().value());
+    assertEquals(400, refused("service", "billing", "other", "x").status().value());
+  }
+
+  @Test
+  void oneOfThePermissionsMustAllowTheWholeLaunch() throws IOException {
+    assertEquals("20", resolve("service", "billing", "lines", 20).args().get(1));
+    assertEquals("100", resolve("service", "orders", "lines", 100).args().get(1));
+    // Each limit is met by one of the roles, but both by neither
+    assertEquals(403, refused("service", "billing", "lines", 21).status().value());
+    assertEquals(403, refused("service", "auth").status().value());
+  }
+
+  @Test
+  void readsTheExamples() throws Exception {
+    ImportFile file = ImportFile.parse(Files.readString(Path.of("examples/tools.yaml")));
+    assertEquals(4, file.tools().size());
+    assertEquals("dbread", file.tools().get(1).runAs());
+    ImportFile.parse(Files.readString(Path.of("examples/dev-tools.yaml")).replace("@ACCOUNT@", "dev"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "runAs: nobody=>runAs: root",
+        "executable: /bin/echo=>executable: echo",
+        "{text}=>{unknown}",
+        "max: 100,=>maks: 100,",
+        ", default: 10 }=>, default: 1000 }",
+        "[billing]=>[billling]",
+        "role: dba,=>role: nobody,",
+        "text: { type: string, pattern: \"[^;]*\", default=>text: { type: string, required: false, description",
+        "runAs: nobody=>runAs: nobody\n    host: example.com",
+      })
+  void refusesMistakes(String change) {
+    String[] parts = change.split("=>", 2);
+    String changed = FILE.replace(parts[0], parts[1]);
+    assertTrue(!changed.equals(FILE));
+    assertThrows(RuntimeException.class, () -> ImportFile.parse(changed));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"docker://alpine", "docker-archive:/tmp/x.tar", "oci:/tmp/x", "dir:/tmp/x", "--pull=always", "https://x/y", "a b"})
+  void refusesImagesThatArentPlainNames(String image) {
+    assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(container(image)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"alpine", "localhost/tool:1.2", "docker.io/library/python:3.13-slim", "localhost:5000/a/b_c:v1"})
+  void acceptsImageNames(String image) {
+    assertEquals(1, ImportFile.parse(container(image)).tools().size());
+  }
+
+  private static String container(String image) {
+    return "tools: [{ id: c, backend: podman, runAs: nobody, container: { image: '" + image + "' } }]";
+  }
+}
