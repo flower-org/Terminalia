@@ -1,0 +1,107 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.2.1'
+    id 'org.openapi.generator' version '7.28.0'
+    id "net.ltgt.errorprone" version "3.0.1"
+}
+
+group 'com.terminalia'
+version '0.1.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+// Spring interfaces and models are generated from the spec on every build and never checked in.
+def generatedDir = layout.buildDirectory.dir('generated/openapi')
+
+openApiGenerate {
+    generatorName = 'spring'
+    inputSpec = file('api/openapi.yaml').absolutePath
+    outputDir = generatedDir
+    cleanupOutput = true
+    apiPackage = 'com.terminalia.api'
+    modelPackage = 'com.terminalia.api.model'
+    // Only the sources: no pom.xml, README, docs or tests
+    globalProperties = [apis: '', models: '', supportingFiles: 'ApiUtil.java', apiDocs: 'false', modelDocs: 'false', apiTests: 'false', modelTests: 'false']
+    configOptions = [
+            useSpringBoot4         : 'true',
+            useJackson3            : 'true',
+            useJspecify            : 'true',
+            async                  : 'true', // methods return CompletableFuture<ResponseEntity<T>>
+            interfaceOnly          : 'true',
+            skipDefaultInterface   : 'true', // a missing controller method fails the build
+            useTags                : 'true',
+            requestMappingMode     : 'api_interface', // keeps the /api/v1 prefix from the spec
+            generateJsonIncludeAnnotations    : 'true', // optional fields are left out, not sent as null
+            generateJsonSetterNullsAnnotations: 'false',
+            useSpringBuiltInValidation: 'true', // invalid parameters return 400, not 500
+            openApiNullable        : 'false',
+            documentationProvider  : 'none',
+            annotationLibrary      : 'none',
+            hideGenerationTimestamp: 'true',
+    ]
+}
+
+sourceSets {
+    main { java { srcDir tasks.named('openApiGenerate').map { generatedDir.get().dir('src/main/java') } } }
+}
+
+compileJava {
+    options.compilerArgs << '-parameters'
+}
+compileTestJava {
+    options.compilerArgs << '-parameters'
+}
+
+tasks.withType(JavaCompile) {
+    options.encoding = 'UTF-8'
+}
+
+configurations.configureEach {
+    // Log4j2 instead of Logback
+    exclude group: 'org.springframework.boot', module: 'spring-boot-starter-logging'
+}
+
+dependencies {
+    implementation platform(org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES)
+    implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation 'org.springframework.boot:spring-boot-starter-log4j2'
+
+    annotationProcessor "com.uber.nullaway:nullaway:0.10.26"
+    compileOnly "com.google.code.findbugs:jsr305:3.0.2"
+    errorprone "com.google.errorprone:error_prone_core:2.10.0"
+    errorproneJavac "com.google.errorprone:javac:9+181-r4173-1"
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+import net.ltgt.gradle.errorprone.CheckSeverity
+
+tasks.withType(JavaCompile) {
+    // remove the if condition if you want to run NullAway on test code
+    if (!name.toLowerCase().contains("test")) {
+        options.errorprone {
+            // Exclude OpenAPI generated code
+            excludedPaths.set(".*/build/generated/.*")
+            check("NullAway", CheckSeverity.ERROR)
+            option("NullAway:AnnotatedPackages", "com.terminalia")
+        }
+    } else {
+        options.errorprone {
+            check("DoNotMock", CheckSeverity.WARN)
+        }
+    }
+}

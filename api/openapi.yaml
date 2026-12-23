@@ -1,0 +1,488 @@
+# 3.0.3 rather than 3.1: the Spring generator's support for it is more mature.
+# 3.0 has no mutualTLS security scheme, so mTLS is described in the text below.
+openapi: 3.0.3
+
+info:
+  title: Terminalia API
+  version: 0.1.0
+  description: |
+    Lists the command-line tools a user may run, starts and ends
+    terminals, and serves their recordings. A terminal is one running tool and its PTY.
+
+    **Authentication.** Every request needs a client certificate (mTLS). The
+    user's identity comes from the certificate. A connection without a trusted
+    certificate fails in the TLS handshake, before it reaches this API.
+
+    **CSRF.** Browsers attach client certificates automatically, so POST and
+    DELETE requests must send the value of the `XSRF-TOKEN` cookie in the
+    `X-XSRF-TOKEN` header. `GET /me` sets the cookie.
+
+    **Terminal stream.** Terminal bytes travel over a WebSocket, which OpenAPI
+    does not describe. Clients attach at `/ws/terminals/{terminalId}`, also over
+    mTLS. See docs/DESIGN.md.
+
+servers:
+  - url: /api/v1
+
+tags:
+  - name: Identity
+    description: The current user
+  - name: Tools
+    description: Tools the current user may run
+  - name: Terminals
+    description: Running tools and their lifecycle
+  - name: Recordings
+    description: Recorded terminals, for replay
+
+paths:
+  /me:
+    get:
+      tags: [Identity]
+      operationId: getCurrentUser
+      summary: Get the current user
+      responses:
+        "200":
+          description: The user the client certificate belongs to
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CurrentUser" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /tools:
+    get:
+      tags: [Tools]
+      operationId: listTools
+      summary: List the tools the caller may run
+      description: >
+        Parameter limits already reflect the caller's grants. For example, an
+        enum lists only the values this caller may use.
+      responses:
+        "200":
+          description: Permitted tools, ordered by name
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ToolList" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /terminals:
+    get:
+      tags: [Terminals]
+      operationId: listTerminals
+      summary: List the caller's terminals, newest first
+      parameters:
+        - name: state
+          in: query
+          description: Return only terminals in these states
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/TerminalState" }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: One page of terminals
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TerminalPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+    post:
+      tags: [Terminals]
+      operationId: createTerminal
+      summary: Authorize and start a tool
+      description: >
+        Responds once the process has started or failed to start. The new terminal
+        is `DETACHED` until a client connects to its WebSocket.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTerminalRequest" }
+      responses:
+        "201":
+          description: The tool is running
+          headers:
+            Location:
+              description: URL of the new terminal
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Terminal" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Denied by policy. An unknown tool gets the same response as a
+            forbidden one, so callers cannot discover tools they may not run.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "429":
+          description: The caller has reached their limit of running terminals
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "502":
+          description: The tool could not be started, locally or on the remote host
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /terminals/{terminalId}:
+    parameters:
+      - $ref: "#/components/parameters/TerminalId"
+    get:
+      tags: [Terminals]
+      operationId: getTerminal
+      summary: Get a terminal's state and exit code
+      responses:
+        "200":
+          description: The terminal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Terminal" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+    delete:
+      tags: [Terminals]
+      operationId: terminateTerminal
+      summary: Terminate a terminal
+      description: >
+        Sends SIGHUP, then SIGKILL if the process is still running after a short
+        wait. Responds without waiting for the process to exit. Terminating a
+        terminal that has already ended changes nothing and also returns 202.
+      responses:
+        "202":
+          description: Termination requested, or the terminal had already ended
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Terminal" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /recordings:
+    get:
+      tags: [Recordings]
+      operationId: listRecordings
+      summary: List recordings the caller may view, newest first
+      parameters:
+        - name: toolId
+          in: query
+          schema: { $ref: "#/components/schemas/ToolId" }
+        - name: userId
+          in: query
+          description: Return only recordings of this user's terminals
+          schema: { type: string }
+        - name: startedAfter
+          in: query
+          description: Inclusive
+          schema: { type: string, format: date-time }
+        - name: startedBefore
+          in: query
+          description: Exclusive
+          schema: { type: string, format: date-time }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: One page of recordings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecordingPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /recordings/{recordingId}/content:
+    get:
+      tags: [Recordings]
+      operationId: getRecordingContent
+      summary: Download a recording for replay
+      description: Each download is written to the audit log.
+      parameters:
+        - name: recordingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The recording in asciicast v2 format
+          content:
+            application/x-asciicast:
+              schema: { type: string, format: binary }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The terminal is still being recorded
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+components:
+  parameters:
+    TerminalId:
+      name: terminalId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Cursor:
+      name: cursor
+      in: query
+      description: The `nextCursor` of the previous page. Omit for the first page.
+      schema: { type: string, maxLength: 512 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, format: int32, minimum: 1, maximum: 200, default: 50 }
+
+  responses:
+    BadRequest:
+      description: The request is malformed or a value is not valid
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: The user is unknown, disabled or not permitted, or the CSRF token is missing
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: It does not exist, or the caller may not see it
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    UnexpectedError:
+      description: Unexpected error
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    CurrentUser:
+      type: object
+      required: [id, displayName, roles, certificateExpiresAt]
+      properties:
+        id: { type: string }
+        displayName: { type: string }
+        roles:
+          type: array
+          items: { type: string }
+        certificateExpiresAt: { type: string, format: date-time }
+
+    ToolId:
+      type: string
+      pattern: "^[a-z0-9][a-z0-9-]{0,63}$"
+      example: tail-app-log
+
+    ToolList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Tool" }
+
+    Tool:
+      type: object
+      required: [id, name, parameters, recorded]
+      properties:
+        id: { $ref: "#/components/schemas/ToolId" }
+        name: { type: string, example: Tail application log }
+        description: { type: string }
+        parameters:
+          type: array
+          description: In the order a form should show them
+          items: { $ref: "#/components/schemas/ToolParameter" }
+        recorded:
+          type: boolean
+          description: Whether terminals are recorded, so the UI can tell the user before launch
+
+    ToolParameter:
+      type: object
+      description: >
+        Describes one input so the UI can build a form. The gateway validates
+        values again at launch.
+      required: [name, type, required, sensitive]
+      properties:
+        name: { type: string, example: service }
+        label: { type: string }
+        description: { type: string }
+        type: { $ref: "#/components/schemas/ToolParameterType" }
+        required: { type: boolean }
+        sensitive:
+          type: boolean
+          description: Mask the value in the UI. It is also masked in the audit log.
+        defaultValue:
+          description: Used when the parameter is omitted. Its JSON type matches `type`.
+        minimum:
+          type: integer
+          format: int64
+          description: For INTEGER
+        maximum:
+          type: integer
+          format: int64
+          description: For INTEGER
+        maxLength:
+          type: integer
+          format: int32
+          description: For STRING
+        pattern:
+          type: string
+          description: For STRING. The whole value must match.
+        allowedValues:
+          type: array
+          description: For ENUM
+          items: { type: string }
+
+    ToolParameterType:
+      type: string
+      enum: [STRING, INTEGER, BOOLEAN, ENUM]
+
+    TerminalSize:
+      type: object
+      required: [cols, rows]
+      properties:
+        cols: { type: integer, format: int32, minimum: 1, maximum: 1000, example: 120 }
+        rows: { type: integer, format: int32, minimum: 1, maximum: 1000, example: 40 }
+
+    CreateTerminalRequest:
+      type: object
+      required: [toolId, size]
+      properties:
+        toolId: { $ref: "#/components/schemas/ToolId" }
+        params:
+          type: object
+          description: >
+            Values by parameter name. Each is a string, integer or boolean, as
+            the tool's parameter requires. Unknown names are rejected.
+          additionalProperties: true
+          maxProperties: 64
+          example: { service: billing, lines: 200 }
+        size: { $ref: "#/components/schemas/TerminalSize" }
+
+    TerminalState:
+      type: string
+      description: |
+        - `STARTING`: authorized, process not started yet
+        - `RUNNING`: a client is attached
+        - `DETACHED`: running with no client attached
+        - `EXITED`: the process ended by itself
+        - `TERMINATED`: ended by a user, an administrator or a limit
+        - `FAILED`: the process could not be started
+      enum: [STARTING, RUNNING, DETACHED, EXITED, TERMINATED, FAILED]
+
+    TerminationReason:
+      type: string
+      enum:
+        - USER_REQUEST
+        - ADMIN_REQUEST
+        - IDLE_TIMEOUT
+        - MAX_DURATION
+        - DETACH_TIMEOUT
+        - USER_DISABLED
+        - RECORDING_FAILED
+        - GATEWAY_RESTART
+
+    Terminal:
+      type: object
+      required: [id, toolId, toolName, state, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        toolId: { $ref: "#/components/schemas/ToolId" }
+        toolName: { type: string }
+        state: { $ref: "#/components/schemas/TerminalState" }
+        createdAt: { type: string, format: date-time }
+        endedAt:
+          type: string
+          format: date-time
+          description: Present once the terminal has ended
+        exitCode:
+          type: integer
+          format: int32
+          description: Present when state is EXITED
+        terminationReason: { $ref: "#/components/schemas/TerminationReason" }
+        recordingId:
+          type: string
+          format: uuid
+          description: Present when the terminal is recorded and the caller may view the recording
+
+    TerminalPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Terminal" }
+        nextCursor:
+          type: string
+          description: Absent on the last page
+
+    Recording:
+      type: object
+      required: [id, terminalId, toolId, toolName, userId, startedAt, inputRecorded, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        terminalId: { type: string, format: uuid }
+        toolId: { $ref: "#/components/schemas/ToolId" }
+        toolName: { type: string }
+        userId:
+          type: string
+          description: The user who ran the tool
+        startedAt: { type: string, format: date-time }
+        durationMillis:
+          type: integer
+          format: int64
+          description: Absent while still recording
+        sizeBytes:
+          type: integer
+          format: int64
+          description: Absent while still recording
+        inputRecorded:
+          type: boolean
+          description: Whether keystrokes were recorded as well as output
+        expiresAt:
+          type: string
+          format: date-time
+          description: When the recording will be deleted
+
+    RecordingPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Recording" }
+        nextCursor:
+          type: string
+          description: Absent on the last page
+
+    Problem:
+      type: object
+      description: RFC 9457 problem details, with a stable code and per-field errors
+      required: [title, status, code]
+      properties:
+        type: { type: string, format: uri-reference, default: "about:blank" }
+        title: { type: string }
+        status: { type: integer, format: int32 }
+        detail: { type: string }
+        instance: { type: string, format: uri-reference }
+        code:
+          type: string
+          description: Stable identifier for clients to act on
+          example: invalid_parameter
+        errors:
+          type: array
+          items: { $ref: "#/components/schemas/FieldError" }
+
+    FieldError:
+      type: object
+      required: [field, message]
+      properties:
+        field: { type: string, example: params.lines }
+        message: { type: string, example: must be at most 10000 }
