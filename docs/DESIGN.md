@@ -21,6 +21,18 @@ Out of scope for the first version:
 - Shared terminals with several people typing
 - More than one gateway instance
 
+## User flow
+
+1. The user opens Terminalia. The browser presents their certificate, so there is no login form.
+2. The start page lists the tools they have permission to run, from `GET /tools`.
+3. They select a tool and fill in its parameters, if it has any.
+4. Pressing Start opens a new browser tab and calls `POST /terminals`. The tab then goes to `/terminals/{id}` and attaches.
+5. If the launch fails, the new tab closes and the start page shows the reason.
+
+- **The tab is opened directly in the click handler**, before the API call returns. Browsers block tabs opened later as pop-ups.
+- **The tab's URL names the terminal, not the tool.** Reloading it reconnects to the same process and never starts a second one.
+- **Closing the tab detaches the terminal.** It ends after the grace period unless the user reopens it from the list of running terminals on the start page.
+
 ## Architecture
 
 ```mermaid
@@ -154,7 +166,15 @@ Points that need care:
 
 ## Access control
 
-Access is denied unless a policy allows it. A tool defines what can run, and a grant defines who can run it and with which values.
+Access is denied unless a permission allows it.
+
+- A **tool** is a program users may be allowed to run: its executable, arguments, parameters and where it runs.
+- A **permission** lets a role run one tool, optionally with limits on the parameter values.
+- A **terminal** is one running instance of a tool, started by one user.
+
+Users get permissions through their roles. If several of a user's roles permit the same tool, the launch must fit at least one of those permissions in full; limits from different roles are not combined.
+
+Tools and permissions are stored in the database. In the first version an administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction. Admin screens can come later. The format:
 
 ```yaml
 tools:
@@ -176,7 +196,7 @@ tools:
     params:
       database: { type: enum, values: [orders, reporting] }
 
-grants:
+permissions:
   - role: support
     tool: tail-app-log
     constraints:
@@ -191,9 +211,12 @@ Launch rules:
 - Every parameter is typed. Free text must match a full-string pattern, and cannot start with `-` unless the tool allows it; otherwise a value could become an option.
 - A placeholder expands within one argument and never splits into several.
 - The environment is built from an allowlist. The gateway's own environment is not inherited.
-- Policy is checked at launch. The resolved command and policy version are stored with the terminal.
+- Permissions are checked at launch. The resolved command and tool version are stored with the terminal.
+- Changing a tool or permission affects new launches only. Running terminals continue unless an administrator ends them.
 
 **The allowlist controls what starts, not what the tool does next.** Many interactive programs can open a shell: `vim`, `less`, `psql` (`\!`) and others. In the example above, `db-console` effectively grants a shell as `dbread`. The real boundary is the operating-system account the tool runs as, so each tool needs a low-privilege `runAs` user and, where practical, a sandbox. Adding a tool should include a check for shell escapes.
+
+**Write access to the tool tables amounts to running commands on the gateway.** Only the import command's database account can change them; the gateway's own account can only read them. The privileged launcher also keeps its own list of permitted `runAs` accounts on the host, so a changed row cannot select `root`.
 
 ## Running commands
 
@@ -255,16 +278,21 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 
 ## Audit
 
-The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recording views and policy changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
+The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recording views and tool and permission changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
 
 ## Data model
 
-The database holds users, terminals, recording metadata and the audit log. Tools and grants stay in the YAML policy file, and recording contents stay on disk. The tables therefore refer to tools by ID, without a foreign key.
+The database holds users, roles, tools, permissions, terminals, recording metadata and the audit log. Recording contents stay on disk.
 
 ```mermaid
 erDiagram
     users ||--o{ user_roles : has
+    roles ||--o{ user_roles : "given to"
+    roles ||--o{ tool_permissions : grants
+    tools ||--o{ tool_permissions : "permitted by"
+    tools ||--o{ terminals : "launched as"
     users ||--o{ terminals : runs
+    users ||--o{ recordings : "recorded from"
     terminals ||--o| recordings : "recorded as"
     users |o--o{ audit_events : "acts in"
     terminals |o--o{ audit_events : "subject of"
@@ -278,14 +306,38 @@ erDiagram
     }
     user_roles {
         varchar user_id PK, FK
-        varchar role PK "matches a role in the policy file"
+        varchar role_id PK, FK
+    }
+    roles {
+        varchar id PK "such as support or dba"
+        varchar description
+    }
+    tools {
+        varchar id PK "such as tail-app-log"
+        varchar name
+        varchar description
+        boolean enabled
+        bigint version "increases with every change"
+        varchar backend "local or ssh"
+        varchar host "null for local"
+        varchar run_as "local or remote account"
+        varchar executable "absolute path"
+        json args "with placeholders"
+        json parameters "names, types and limits"
+        varchar recording_policy "off, best effort or required"
+        datetime updated_at
+    }
+    tool_permissions {
+        varchar role_id PK, FK
+        varchar tool_id PK, FK
+        json constraints "narrower limits, null for none"
     }
     terminals {
         varchar id PK
         varchar user_id FK
-        varchar tool_id "from the policy file"
+        varchar tool_id FK
         varchar tool_name "as it was at launch"
-        varchar policy_version "hash of the policy file"
+        bigint tool_version "as it was at launch"
         varchar backend "local or ssh"
         varchar host "null for local"
         json command "executable and arguments, sensitive values masked"
@@ -297,6 +349,7 @@ erDiagram
     }
     recordings {
         varchar id PK
+        varchar user_id FK "the user who ran the terminal"
         varchar terminal_id FK, UK
         varchar file_path
         boolean input_recorded
@@ -329,10 +382,11 @@ Conventions, following Poplavok's Ephemra schema:
 
 Rules for the tables:
 
-- **Users are disabled, not deleted**, so terminals and audit entries always point to a real user.
+- **Users and tools are disabled, not deleted**, so terminals and audit entries always point to a real one.
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
+- **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.
 - **Expired recordings** lose both the file and the row. The terminal and its audit entries remain.
-- **Main indexes:** `terminals (user_id, created_at)`, `recordings (started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
+- **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
 
 ### Transactions on Galera
 
@@ -346,7 +400,7 @@ Rules for the tables:
 ## Milestones
 
 1. **Local terminal:** OpenAPI build with `CompletableFuture` controllers, one hard-coded tool, pty4j, WebSocket and xterm.js. Bound to localhost only.
-2. **Identity and policy:** mTLS, user lookup, tools and grants, audit log, `runAs`.
+2. **Identity and policy:** mTLS, user lookup, tools and permissions, audit log, `runAs`.
 3. **Record and replay:** asciicast writer, replay page, retention.
 4. **Remote commands:** MINA SSHD backend, host key pinning, quoting tests.
 5. **Hardening:** limits, reconnect, sandboxing, load test, security review.
@@ -355,7 +409,7 @@ Rules for the tables:
 
 1. Must SSH keys live in an HSM or smart card? This decides the remote credential approach.
 2. Who issues client certificates, and which field identifies the user?
-3. Do tools and grants live in a reviewed YAML file or in a database with an admin UI? Proposed: YAML first.
+3. Who may define tools and permissions, and does a change need a second person to approve it?
 4. Which tools come first, and do any of them need free-text arguments?
 5. Is recording mandatory for every tool, and who may watch recordings of other people's terminals?
 6. Galera keeps the database available if a member fails, but the gateway is still a single instance. Is that enough? A terminal lives on one gateway, so running several needs routing to the right one.
