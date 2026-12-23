@@ -1,0 +1,268 @@
+# Terminalia design
+
+Status: draft, 2026-12-22
+
+Terminalia makes selected command-line tools available in a browser. A user authenticates with a client certificate, sees only the tools they are allowed to run, and gets a live terminal for each one. The original outline is in [Terminalia.pdf](../Terminalia.pdf).
+
+## Scope
+
+In scope:
+
+- Run an approved command in a browser terminal built on [xterm.js](https://xtermjs.org), the terminal VS Code uses.
+- Run it on the gateway host through pty4j, or on a remote host through Apache MINA SSHD.
+- Authenticate every connection with mTLS and take the user's identity from the certificate.
+- Authorize each launch by user, tool and command-line arguments.
+- Record sessions and replay them for debugging.
+
+Out of scope for the first version:
+
+- A general-purpose login shell
+- Password or SSO login
+- Shared sessions with several people typing
+- More than one gateway instance
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser
+        UI[Tool picker] --- X[xterm.js]
+    end
+    subgraph Gateway[Spring Boot gateway]
+        TLS[mTLS and identity] --> API[REST API, generated from OpenAPI]
+        TLS --> WS[Terminal WebSocket]
+        API --> POL[Policy engine]
+        POL --> SM[Session manager]
+        WS <--> SM
+        SM --> REC[Recorder]
+        SM <--> BE{{TerminalBackend}}
+    end
+    UI -- HTTPS --> TLS
+    X -- WSS --> TLS
+    BE <--> L[pty4j: local PTY]
+    BE <--> S[MINA SSHD client: remote PTY]
+    REC --> FS[(Recordings)]
+```
+
+REST handles everything that is request and response: listing tools, creating and ending sessions, fetching recordings. A WebSocket carries the terminal bytes, because OpenAPI does not describe a bidirectional stream.
+
+Both ways of running a command sit behind one interface, so sessions, policy and recording do not depend on where the process runs:
+
+```java
+interface TerminalBackend {
+    CompletableFuture<TerminalProcess> start(ResolvedCommand command, TerminalSize size);
+}
+
+interface TerminalProcess {
+    InputStream output();
+    OutputStream input();
+    void resize(TerminalSize size);
+    CompletableFuture<Integer> exit();
+    void terminate();
+}
+```
+
+### Proposed stack
+
+| Part | Choice |
+| --- | --- |
+| Runtime | Java 25, Spring Boot 4, Spring MVC |
+| API generation | OpenAPI Generator, `spring` generator |
+| Local PTY | pty4j |
+| Remote PTY | Apache MINA SSHD client |
+| Browser terminal | `@xterm/xterm` with the fit addon |
+| Metadata | PostgreSQL |
+| Recordings | Files on disk, asciicast v2 |
+
+## API
+
+`openapi.yaml` is the source of truth. The build generates the interfaces and models from it, and generated code is not checked in.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/v1/me` | Current identity and roles |
+| `GET /api/v1/tools` | Tools the caller may run, with their parameters |
+| `POST /api/v1/sessions` | Authorize and start a tool; returns the session and an attach ticket |
+| `GET /api/v1/sessions` | The caller's sessions |
+| `GET /api/v1/sessions/{id}` | State and exit code |
+| `POST /api/v1/sessions/{id}/tickets` | New attach ticket, for reconnecting |
+| `DELETE /api/v1/sessions/{id}` | Terminate |
+| `GET /api/v1/recordings` | Recordings the caller may view |
+| `GET /api/v1/recordings/{id}/content` | The recording, for replay |
+
+A client never sends a command string. It sends a tool ID and named parameters:
+
+```json
+{
+  "toolId": "tail-app-log",
+  "params": { "service": "billing", "lines": 200 },
+  "size": { "cols": 120, "rows": 40 }
+}
+```
+
+### CompletableFuture controllers
+
+The generator's `async` option makes every method return `CompletableFuture<ResponseEntity<T>>`. Relevant generator options:
+
+```yaml
+generatorName: spring
+configOptions:
+  useSpringBoot4: "true"
+  async: "true"          # sets the response wrapper to CompletableFuture
+  interfaceOnly: "true"  # we write the controllers
+  useTags: "true"
+```
+
+`reactive` stays off: it wraps responses in Mono/Flux, which is a different programming model.
+
+Rules for working with these methods:
+
+1. **Always name an executor.** `supplyAsync(task)` without one runs on the shared common pool, where a slow SSH connection can starve unrelated work.
+2. **Read the identity on the request thread.** Spring Security keeps it in a thread-local that does not follow a future. Controllers resolve the user first and pass it on as an explicit argument.
+3. **Map errors in one place.** An exception handler unwraps `CompletionException` and returns `application/problem+json`.
+4. **Set timeouts.** A client that disconnects does not cancel the future, so a session nobody attaches to is terminated.
+
+Futures free the request thread, but do not make blocking work non-blocking. JDBC and SSH setup can use a virtual-thread executor. PTY reads block in native code, which can pin a virtual thread's carrier, so each local session uses a dedicated platform thread for output.
+
+### Terminal WebSocket
+
+`wss://<host>/ws/sessions/{id}?ticket=<ticket>`
+
+- **Binary frames** carry raw terminal bytes in both directions. Bytes are not decoded in the gateway, since a UTF-8 character can be split across reads.
+- **Text frames** carry JSON control messages: `resize` and `ack` from the client; `exit` and `error` from the server.
+
+**Flow control.** A command such as `yes` produces output faster than a browser can draw it. The client acknowledges bytes once xterm.js has processed them. The gateway stops reading the PTY when too many are outstanding, which in turn blocks the process.
+
+## Authentication
+
+1. The gateway requires a client certificate in the TLS handshake and validates it against a dedicated client CA. Public CAs are not trusted for this.
+2. The user is looked up from the certificate. Proposed key: a URI or email entry in the Subject Alternative Name, rather than parsing the CN.
+3. An unknown or disabled user is rejected, even with a valid certificate.
+
+Points that need care:
+
+- **Revocation.** Use short-lived certificates, CRL/OCSP checks, or both. Disabling a user in Terminalia takes effect at once and ends their running sessions.
+- **TLS termination.** The first version terminates TLS in the gateway. If a proxy is added later, the gateway may accept a forwarded certificate only from that proxy over an authenticated connection; otherwise anyone could forge the header.
+- **Cross-site requests.** Browsers attach client certificates automatically, much like cookies. The gateway therefore checks `Origin` on the WebSocket handshake, applies CSRF protection to state-changing requests, and requires an attach ticket.
+- **Attach tickets** are random, single-use, valid for 30 seconds, and bound to one user and session. They are kept out of access logs.
+- **Logout.** A browser keeps using a selected certificate, so there is no dependable logout button. Idle timeouts cover this.
+
+## Access control
+
+Access is denied unless a policy allows it. A tool defines what can run, and a grant defines who can run it and with which values.
+
+```yaml
+tools:
+  - id: tail-app-log
+    backend: local
+    runAs: logs-reader
+    executable: /usr/bin/tail
+    args: ["-n", "{lines}", "-F", "/var/log/apps/{service}.log"]
+    params:
+      lines:   { type: integer, min: 1, max: 10000, default: 100 }
+      service: { type: enum, values: [billing, orders, auth] }
+
+  - id: db-console
+    backend: ssh
+    host: db-1.internal
+    remoteUser: dbread
+    executable: /usr/bin/psql
+    args: ["--dbname", "{database}"]
+    params:
+      database: { type: enum, values: [orders, reporting] }
+
+grants:
+  - role: support
+    tool: tail-app-log
+    constraints:
+      service: [billing, orders]
+  - role: dba
+    tool: db-console
+```
+
+Launch rules:
+
+- The executable is an absolute path, and arguments are passed as an array. No shell is involved locally.
+- Every parameter is typed. Free text must match a full-string pattern, and cannot start with `-` unless the tool allows it; otherwise a value could become an option.
+- A placeholder expands within one argument and never splits into several.
+- The environment is built from an allowlist. The gateway's own environment is not inherited.
+- Policy is checked at launch. The resolved command and policy version are stored with the session.
+
+**The allowlist controls what starts, not what the tool does next.** Many interactive programs can open a shell: `vim`, `less`, `psql` (`\!`) and others. In the example above, `db-console` effectively grants a shell as `dbread`. The real boundary is the operating-system account the tool runs as, so each tool needs a low-privilege `runAs` user and, where practical, a sandbox. Adding a tool should include a check for shell escapes.
+
+## Running commands
+
+### Local: pty4j
+
+pty4j starts the process under the gateway's own account. Switching to `runAs` needs a small privileged launcher, for example a tightly limited `sudo` rule or `systemd-run`. The gateway itself does not run as root.
+
+### Remote: MINA SSHD
+
+The gateway opens an SSH channel with a PTY and runs the command there. Host keys are pinned, and unknown hosts are refused.
+
+**Quoting.** SSH sends a command as a single string, which the remote user's shell normally interprets. The argument array is therefore lost in transit. Each argument must be strictly quoted, or the remote side must use a forced command that validates its input.
+
+**Credentials.** The user's certificate cannot be reused for SSH: mTLS proves the user holds the private key, but never gives it to the gateway. The outline also notes that MINA SSHD has no PKCS#11 support, which affects keys held in an HSM or smart card.
+
+| Option | Benefit | Cost |
+| --- | --- | --- |
+| Gateway key per remote account | Simple | Long-lived key on the gateway; remote logs show only the gateway |
+| Short-lived SSH certificates | Brief exposure; the user's name can appear in remote logs | Needs an SSH CA and host configuration |
+| OpenSSH client run under pty4j | OpenSSH supports PKCS#11 | A second remote path; harder error handling |
+
+Recommendation: start with a gateway key per remote account, restricted on the remote host, and move to short-lived certificates. Use the OpenSSH option only if hardware-held keys are required.
+
+## Session lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> STARTING: launch authorized
+    STARTING --> RUNNING: process started
+    STARTING --> FAILED: start error
+    RUNNING --> DETACHED: browser disconnects
+    DETACHED --> RUNNING: reattach with a new ticket
+    RUNNING --> EXITED: process exits
+    DETACHED --> EXITED: process exits
+    RUNNING --> TERMINATED: user, admin or time limit
+    DETACHED --> TERMINATED: grace period ends
+    FAILED --> [*]
+    EXITED --> [*]
+    TERMINATED --> [*]
+```
+
+- A new session is detached until its first WebSocket connects.
+- A disconnected session survives for 2 minutes. A bounded buffer of recent output is replayed on reattach.
+- Only the owner can attach, and only one connection is active at a time.
+- Proposed limits, adjustable per tool: 15 minutes idle, 8 hours total, 5 sessions per user.
+- Termination sends `SIGHUP`, then `SIGKILL` after 5 seconds, to the whole process group.
+- Sessions do not survive a gateway restart. On startup, leftover sessions are marked terminated and orphaned processes are cleaned up.
+
+## Recording and replay
+
+Sessions are recorded in [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/): a JSON header followed by one timestamped event per line. It is easy to stream to disk, and existing asciinema tools can play it. The web UI replays recordings through xterm.js with pause, seek and speed controls.
+
+- Output and resize events are recorded. **Input is off by default**, because it captures passwords that are never shown on screen.
+- Output can also contain secrets. Recordings are encrypted at rest, expire after 30 days by default, and need a separate permission to view. Each view is audited.
+- Replay shows what appeared on the terminal. It does not run the command again.
+- Each tool sets what happens if recording fails: end the session, or continue with a warning.
+
+## Audit
+
+The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recording views and policy changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
+
+## Milestones
+
+1. **Local terminal:** OpenAPI build with `CompletableFuture` controllers, one hard-coded tool, pty4j, WebSocket and xterm.js. Bound to localhost only.
+2. **Identity and policy:** mTLS, user lookup, tools and grants, attach tickets, audit log, `runAs`.
+3. **Record and replay:** asciicast writer, replay page, retention.
+4. **Remote commands:** MINA SSHD backend, host key pinning, quoting tests.
+5. **Hardening:** limits, reconnect, sandboxing, load test, security review.
+
+## Open questions
+
+1. Must SSH keys live in an HSM or smart card? This decides the remote credential approach.
+2. Who issues client certificates, and which field identifies the user?
+3. Do tools and grants live in a reviewed YAML file or in a database with an admin UI? Proposed: YAML first.
+4. Which tools come first, and do any of them need free-text arguments?
+5. Is recording mandatory for every tool, and who may watch other people's sessions?
+6. Is the gateway Linux-only? The `runAs` and process-group design assumes so.
