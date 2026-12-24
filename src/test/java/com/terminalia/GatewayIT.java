@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.terminalia.api.model.TerminalState;
 import com.terminalia.db.Audit;
 import com.terminalia.db.Database;
 import com.terminalia.db.Json;
@@ -36,6 +37,7 @@ import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -677,12 +679,34 @@ class GatewayIT {
 
   private static void withManager(@Nullable String key, String failing, int launchThreads, ManagerTest test)
       throws Exception {
+    withManager(context.getBean(TerminaliaProperties.class).database(), key, failing, launchThreads, test);
+  }
+
+  private static TerminaliaProperties.Database through(DatabaseProxy proxy, int poolSize) {
+    var db = context.getBean(TerminaliaProperties.class).database();
+    return new TerminaliaProperties.Database(
+        List.of("127.0.0.1:" + proxy.port()), db.name(), db.user(), db.password(), poolSize, false, false,
+        Duration.ofSeconds(2));
+  }
+
+  /** Runs {@code test} with a manager that reaches the database through {@code proxy}. */
+  private static void withProxy(DatabaseProxy proxy, ManagerTest test) throws Exception {
+    TerminaliaProperties config = context.getBean(TerminaliaProperties.class);
+    var db = config.database();
+    withManager(
+        through(proxy, db.poolSize()),
+        config.recordings().key(), "never", 4, test);
+  }
+
+  private static void withManager(
+      TerminaliaProperties.Database db, @Nullable String key, String failing, int launchThreads, ManagerTest test)
+      throws Exception {
     TerminaliaProperties config = context.getBean(TerminaliaProperties.class);
     var files = new TerminaliaProperties.Recordings(config.recordings().directory(), key, config.recordings().retention());
     String userId = get(bob, "/me").get("id").asString();
     ExecutorService workers = Executors.newFixedThreadPool(4);
     launchers = (ThreadPoolExecutor) Executors.newFixedThreadPool(launchThreads);
-    try (Database database = new Database(config.database(), workers)) {
+    try (Database database = new Database(db, workers)) {
       var store = new TerminalStore(database);
       var recordings =
           new Recordings(files, file -> failing.equals("never") ? file : new FailingFile(file, failing));
@@ -982,6 +1006,217 @@ class GatewayIT {
         });
   }
 
+  private static DatabaseProxy proxy() throws IOException {
+    String host = env("HOST", "");
+    int colon = host.lastIndexOf(':');
+    return new DatabaseProxy(
+        colon < 0 ? host : host.substring(0, colon), colon < 0 ? 3306 : Integer.parseInt(host.substring(colon + 1)));
+  }
+
+  /** What the database has: state, reason, exit code, and the details of the end's audit entries. */
+  private static List<String> savedEnd(String id) {
+    List<String> saved =
+        new ArrayList<>(
+            strings(
+                "SELECT CONCAT_WS(' ', state, termination_reason, exit_code) FROM terminals WHERE id = ?"
+                    + " AND ended_at IS NOT NULL",
+                id));
+    saved.addAll(
+        strings("SELECT details FROM audit_events WHERE terminal_id = ? AND event_type = 'END'", id));
+    return saved;
+  }
+
+  private static String latest(String tool) {
+    return strings("SELECT id FROM terminals WHERE tool_id = ? ORDER BY created_at DESC LIMIT 1", tool).get(0);
+  }
+
+  /** The database goes away while a tool starts, and only comes back once its end couldn't be saved. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void savesEndsOnceTheDatabaseIsBack(boolean stalled) throws Exception {
+    try (DatabaseProxy proxy = proxy()) {
+      withProxy(
+          proxy,
+          (manager, user, store) -> {
+            TestBackends.onceStarted(manager, stalled ? proxy::stall : proxy::cut);
+            String id = manager.launch(user, "casual", Map.of(), 80, 24).get(20, TimeUnit.SECONDS).id();
+            await("saving its end failed", () -> TestBackends.failedSaves(manager) >= 2);
+            assertEquals(List.of(), savedEnd(id));
+            Instant back = Instant.now();
+            proxy.restore();
+            await("it's saved", () -> !savedEnd(id).isEmpty());
+            assertEquals(List.of("EXITED 0", "exit code 0"), savedEnd(id));
+            awaitRecording(id, "COMPLETE");
+            // When it ended, not when that could be saved
+            for (String time : List.of("SELECT ended_at FROM terminals WHERE id = ?",
+                "SELECT occurred_at FROM audit_events WHERE event_type = 'END' AND terminal_id = ?")) {
+              assertTrue(
+                  java.time.LocalDateTime.parse(strings(time, id).get(0)).isBefore(Database.utc(back)), time);
+            }
+            await("nothing is left to save", () -> TestBackends.failedSaves(manager) == 0);
+            // Its start may be saved after its end
+            store.started(id).get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("EXITED 0", "exit code 0"), savedEnd(id));
+          });
+    }
+  }
+
+  /** With more operations than connections: the stalled ones must fail, and give their connections back. */
+  @Test
+  void aStalledDatabaseFailsWhatWaitsForIt() throws Exception {
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try (DatabaseProxy proxy = proxy();
+        Database database = new Database(through(proxy, 2), worker)) {
+      var store = new TerminalStore(database);
+      store.unfinished().get(5, TimeUnit.SECONDS);
+      proxy.stall();
+      List<CompletableFuture<?>> stalled = new ArrayList<>();
+      for (int i = 0; i < 3; i++) {
+        stalled.add(store.unfinished());
+        stalled.add(database.transaction(c -> c.query("SELECT 1").execute()));
+      }
+      for (var operation : stalled) {
+        assertThrows(ExecutionException.class, () -> operation.get(25, TimeUnit.SECONDS));
+      }
+      proxy.restore();
+      store.unfinished().get(5, TimeUnit.SECONDS);
+      database.transaction(c -> c.query("SELECT 1").execute()).get(5, TimeUnit.SECONDS);
+    } finally {
+      worker.shutdown();
+    }
+  }
+
+  @Test
+  void savesFailedStartsOnceTheDatabaseIsBack() throws Exception {
+    try (DatabaseProxy proxy = proxy()) {
+      withProxy(
+          proxy,
+          (manager, user, store) -> {
+            TestBackends.onceStarted(
+                manager,
+                () -> {
+                  proxy.cut();
+                  throw new IllegalStateException("broken");
+                });
+            var launch = manager.launch(user, "casual", Map.of(), 80, 24);
+            assertThrows(ExecutionException.class, () -> launch.get(20, TimeUnit.SECONDS));
+            String id = latest("casual");
+            // The end, and the deletion of the recording
+            await("saving that failed", () -> TestBackends.failedSaves(manager) == 2);
+            proxy.restore();
+            await("it's saved", () -> !savedEnd(id).isEmpty());
+            assertEquals(List.of("FAILED", "java.lang.IllegalStateException: broken"), savedEnd(id));
+            await("no recording", () -> strings("SELECT 1 FROM recordings WHERE terminal_id = ?", id).isEmpty());
+          });
+    }
+  }
+
+  @Test
+  void savesFailedEndsBeforeStopping() throws Exception {
+    String[] id = new String[1];
+    try (DatabaseProxy proxy = proxy()) {
+      withProxy(
+          proxy,
+          (manager, user, store) -> {
+            TestBackends.onceStarted(manager, proxy::cut);
+            id[0] = manager.launch(user, "casual", Map.of(), 80, 24).get(20, TimeUnit.SECONDS).id();
+            // Often enough that the next try would be late
+            await("saving its end failed", () -> TestBackends.failedSaves(manager) >= 2);
+            Thread.sleep(6000);
+            assertEquals(List.of(), savedEnd(id[0]));
+            proxy.restore();
+          });
+    }
+    assertEquals(List.of("EXITED 0", "exit code 0"), savedEnd(id[0]));
+  }
+
+  /** The end is committed, but the gateway doesn't get to know: saving it again must not change or repeat anything. */
+  @Test
+  void savesAnEndOnlyOnceIfTheCommitIsNotAcknowledged() throws Exception {
+    try (DatabaseProxy proxy = proxy()) {
+      withProxy(
+          proxy,
+          (manager, user, store) -> {
+            String id = manager.launch(user, "stubborn", Map.of(), 80, 24).get(20, TimeUnit.SECONDS).id();
+            proxy.loseNextCommitReply(false);
+            manager.terminate(user, id).get(5, TimeUnit.SECONDS);
+            await("the reply is lost", proxy::hasLostReply);
+            await("it was tried again", () -> TestBackends.failedSaves(manager) == 0 && !savedEnd(id).isEmpty());
+            Thread.sleep(2500);
+            assertEquals(List.of("TERMINATED USER_REQUEST", "USER_REQUEST"), savedEnd(id));
+          });
+    }
+  }
+
+  /** The launch is committed, but the gateway can't find that out, and so doesn't start it. */
+  @Test
+  void endsLaunchesThatWereSavedWithoutItsKnowledge() throws Exception {
+    try (DatabaseProxy proxy = proxy()) {
+      withProxy(
+          proxy,
+          (manager, user, store) -> {
+            proxy.loseNextCommitReply(true);
+            var launch = manager.launch(user, "marker", Map.of(), 80, 24);
+            assertThrows(ExecutionException.class, () -> launch.get(20, TimeUnit.SECONDS));
+            String id = unfinished("marker");
+            proxy.restore();
+            await("it's ended", () -> !savedEnd(id).isEmpty());
+            assertEquals(
+                List.of("FAILED", "Never started: it wasn't known whether its launch had been saved"), savedEnd(id));
+            awaitRecording(id, "FAILED");
+            assertFalse(Files.exists(marker));
+            // Those it has are left alone
+            String running = manager.launch(user, "stubborn", Map.of(), 80, 24).get(20, TimeUnit.SECONDS).id();
+            manager.endUnknown().get(5, TimeUnit.SECONDS);
+            assertEquals(List.of(), savedEnd(running));
+          });
+    }
+  }
+
+  /** The database can be read, but the end can't be saved, and the terminal isn't in memory any more. */
+  @Test
+  void showsAnEndThatIsNotSavedYet() throws Exception {
+    withLaunchThreads(
+        1,
+        (manager, user, store) -> {
+          String id = manager.launch(user, "stubborn", Map.of(), 80, 24).get(10, TimeUnit.SECONDS).id();
+          strings("RENAME TABLE audit_events TO audit_events_away");
+          try {
+            manager.terminate(user, id).get(5, TimeUnit.SECONDS);
+            await("it's forgotten", () -> TestBackends.isForgotten(manager, id));
+            assertEquals(List.of("DETACHED"), strings("SELECT state FROM terminals WHERE id = ?", id));
+            assertEquals("TERMINATED", manager.get(user, id).get(5, TimeUnit.SECONDS).state().getValue());
+            var ended = manager.list(user, Set.of(TerminalState.TERMINATED), null, 100).get(5, TimeUnit.SECONDS);
+            assertTrue(ended.items().stream().anyMatch(t -> t.id().equals(id)));
+            var detached = manager.list(user, Set.of(TerminalState.DETACHED), null, 100).get(5, TimeUnit.SECONDS);
+            assertFalse(detached.items().stream().anyMatch(t -> t.id().equals(id)));
+            // Its recording is only shown once that's saved
+            String recording = recordingOf(id);
+            assertEquals("RECORDING", get(bob, "/recordings/" + recording).get("state").asString());
+            assertEquals(
+                409, send(bob, "GET", "/api/v1/recordings/" + recording + "/content", null, false).statusCode());
+            // Nor does it count as one that never started
+            manager.endUnknown().get(5, TimeUnit.SECONDS);
+          } finally {
+            strings("RENAME TABLE audit_events_away TO audit_events");
+          }
+          await("it's saved", () -> !savedEnd(id).isEmpty());
+          assertEquals(List.of("TERMINATED USER_REQUEST", "USER_REQUEST"), savedEnd(id));
+          awaitRecording(id, "COMPLETE");
+        });
+  }
+
+  @Test
+  void theNextStartEndsAndAuditsWhatACrashLeft() throws Exception {
+    String id = launch(bob, "casual", "{}");
+    awaitRecording(id, "COMPLETE");
+    strings("DELETE FROM audit_events WHERE terminal_id = ? AND event_type = 'END'", id);
+    strings("UPDATE terminals SET state = 'DETACHED', exit_code = NULL, ended_at = NULL WHERE id = ?", id);
+    withLaunchThreads(1, (manager, user, store) -> {});
+    assertEquals(
+        List.of("TERMINATED GATEWAY_RESTART", "GATEWAY_RESTART, found at the next start"), savedEnd(id));
+  }
+
   @Test
   void triesUnreadableRecordingsAgain() throws Exception {
     String wrongKey = unfinishedRecordings().get(0);
@@ -1013,6 +1248,34 @@ class GatewayIT {
     assertTrue(send(bob, "GET", "/api/v1" + path + "/content", null, false).body().contains("hello"));
     Files.move(elsewhere, fileOf(missing));
     withRecordings("never", (manager, user, store) -> awaitRecording(missing, "COMPLETE"));
+  }
+
+  @Test
+  void savesThatARecordingIsUnreadableOnceThatWorks() throws Exception {
+    String missing = unfinishedRecordings().get(0);
+    Path elsewhere = directory.resolve("elsewhere");
+    Files.move(fileOf(missing), elsewhere);
+    String refused = "ALTER TABLE recordings DROP CONSTRAINT refused";
+    strings(
+        "ALTER TABLE recordings ADD CONSTRAINT refused CHECK (id <> '" + recordingOf(missing)
+            + "' OR state <> 'UNREADABLE')");
+    boolean[] refusing = {true};
+    try {
+      withRecordings(
+          "never",
+          (manager, user, store) -> {
+            await("saving that failed", () -> TestBackends.failedSaves(manager) == 1);
+            awaitRecording(missing, "RECORDING");
+            strings(refused);
+            refusing[0] = false;
+            awaitRecording(missing, "UNREADABLE");
+          });
+    } finally {
+      if (refusing[0]) {
+        strings(refused);
+      }
+      Files.move(elsewhere, fileOf(missing));
+    }
   }
 
   @Test

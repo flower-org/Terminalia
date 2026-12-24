@@ -39,7 +39,19 @@ Users, roles, tools and permissions will be managed in the browser and live only
 - [ ] Test on MySQL and Percona: only MariaDB is tested so far
 - [ ] Separate database accounts with only the rights each needs
 - [ ] Decide whether there will be several gateways. They need users routed to the gateway that has their terminal,
-      limits counted across gateways, and a startup cleanup that leaves other gateways' terminals alone
+      limits counted across gateways, and cleanups that leave other gateways' terminals alone: the one at startup, and
+      the one every 5 minutes for terminals that were saved but never started
+
+## When the database is away
+
+- [ ] Let users and administrators end running terminals. The gateway can't check who they are without the database, so
+      design how to keep that check. Limits and stopping the gateway already work without it
+- [ ] Save audit entries again if that failed, as for a terminal's end: attach, detach, and requests to end a terminal
+      only go to the log now. Give each its id once, so that trying again can't save it twice
+- [ ] Refuse new launches if too many ends can't be saved, or for too long. If only those writes fail, for example for
+      lack of a permission, they pile up in memory. Never drop any
+- [ ] Retry fairly: those that failed least go first, so a steady stream of new failures could keep an old one waiting
+- [ ] Monitoring: how many changes aren't saved, since when, and how often that failed. The log has it every 30 seconds
 
 ## Before production
 

@@ -17,4 +17,14 @@ public final class TestBackends {
               return process;
             });
   }
+
+  /** How many changes couldn't be saved, and wait to be tried again. */
+  public static int failedSaves(TerminalManager manager) {
+    return manager.saves.failed();
+  }
+
+  /** Whether the terminal is no longer in the manager's memory. */
+  public static boolean isForgotten(TerminalManager manager, String id) {
+    return !manager.terminals.containsKey(id);
+  }
 }

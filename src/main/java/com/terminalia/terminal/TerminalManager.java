@@ -1,5 +1,6 @@
 package com.terminalia.terminal;
 
+import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.terminalia.TerminaliaProperties;
 import com.terminalia.api.model.RecordingProblem;
 import com.terminalia.api.model.RecordingState;
@@ -14,6 +15,7 @@ import com.terminalia.db.Page;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.TerminalStore.NewTerminal;
 import com.terminalia.db.TerminalStore.RecordingEnd;
+import com.terminalia.db.TerminalStore.TerminalEnd;
 import com.terminalia.db.TerminalStore.TerminalRow;
 import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
@@ -37,10 +39,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -62,7 +66,7 @@ import org.springframework.http.HttpStatus;
 public final class TerminalManager implements AutoCloseable {
   private static final Logger LOGGER = LogManager.getLogger(TerminalManager.class);
 
-  /** How long a client may have to wait to be told of the end, if the database is slow. */
+  /** How long a client may have to wait to be told of the end, if the database is slow, and shutting down as well. */
   private static final int SAVE_SECONDS = 5;
 
   /** How long shutting down waits for the tools it has killed, and for starts that haven't stopped yet. */
@@ -72,6 +76,7 @@ public final class TerminalManager implements AutoCloseable {
   private final ToolStore tools;
   private final UserStore users;
   private final TerminalStore store;
+  final Saves saves;
   private final Audit audit;
   private final Recordings recordings;
   private final Executor executor;
@@ -83,7 +88,7 @@ public final class TerminalManager implements AutoCloseable {
   private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "terminal-timer"));
 
   /** By id: the running ones, and those that ended a moment ago, for a client that's about to attach. */
-  private final Map<String, RunningTerminal> terminals = new ConcurrentHashMap<>();
+  final Map<String, RunningTerminal> terminals = new ConcurrentHashMap<>();
 
   /**
    * By id: those whose tool doesn't run yet. A start that succeeds is added to the terminals before it's removed here,
@@ -111,6 +116,7 @@ public final class TerminalManager implements AutoCloseable {
     this.tools = tools;
     this.users = users;
     this.store = store;
+    this.saves = new Saves(store::ended);
     this.audit = audit;
     this.recordings = recordings;
     this.executor = executor;
@@ -144,6 +150,7 @@ public final class TerminalManager implements AutoCloseable {
     var unused = timer.scheduleWithFixedDelay(guarded(this::tick), 1, 1, TimeUnit.SECONDS);
     unused = timer.scheduleWithFixedDelay(guarded(this::endThoseOfDisabledUsers), 5, 5, TimeUnit.SECONDS);
     unused = timer.scheduleWithFixedDelay(guarded(this::startDeletingExpiredRecordings), 1, 60, TimeUnit.MINUTES);
+    unused = timer.scheduleWithFixedDelay(guarded(this::startEndingUnknown), 5, 5, TimeUnit.MINUTES);
   }
 
   private CompletableFuture<Void> recoverRecordings(List<String> ids) {
@@ -166,10 +173,59 @@ public final class TerminalManager implements AutoCloseable {
       end = recordings.recover(id);
     } catch (IOException e) {
       LOGGER.error("Recording {} of an earlier run can't be read. The next start of the gateway tries again", id, e);
-      return store.recordingUnreadable(id);
+      return saves.save("that recording " + id + " is unreadable", () -> store.recordingUnreadable(id));
     }
     LOGGER.info("Recording {} of an earlier run is {}", id, end.state());
-    return store.recordingRecovered(id, end);
+    return saves.save("the state of recording " + id, () -> store.recordingRecovered(id, end));
+  }
+
+  private void startEndingUnknown() {
+    var unused = endUnknown();
+  }
+
+  /**
+   * Ends the rows of terminals that this gateway doesn't have: those whose launch failed because it wasn't known
+   * whether they had been saved, but they had. Runs every 5 minutes, and soon after such a launch.
+   */
+  public CompletableFuture<Void> endUnknown() {
+    return store
+        .unfinished()
+        .thenCompose(
+            rows -> {
+              CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
+              for (TerminalStore.Unfinished row : rows) {
+                String id = row.id();
+                // A launch is in one of these from before its row exists until its end is saved. They're looked at after
+                // the rows were read, and in the order it moves through them, so it's never missed
+                if (starting.containsKey(id) || terminals.containsKey(id) || saves.end(id) != null) {
+                  continue;
+                }
+                LOGGER.warn("Terminal {} was saved, but never started", id);
+                Audit.Event event =
+                    new Audit.Event(
+                        Audit.Type.END, Outcome.FAILED, Actor.GATEWAY, id, row.toolId(),
+                        "Never started: it wasn't known whether its launch had been saved");
+                TerminalEnd end =
+                    new TerminalEnd(
+                        id, TerminalState.FAILED, null, null, Instant.now(), row.recordingId(),
+                        new RecordingEnd(RecordingState.FAILED, RecordingProblem.NOT_STARTED, 0, 0), event);
+                done = done.thenCompose(ignored -> saves.saveEnd(end));
+              }
+              return done;
+            })
+        .exceptionally(
+            error -> {
+              LOGGER.warn("Couldn't look for terminals that never started", error);
+              return null;
+            });
+  }
+
+  private void endUnknownSoon() {
+    try {
+      var unused = timer.schedule(guarded(this::startEndingUnknown), 5, TimeUnit.SECONDS);
+    } catch (RejectedExecutionException e) {
+      LOGGER.debug("Stopping: the next start ends them", e);
+    }
   }
 
   /** A scheduled task that throws wouldn't run again. */
@@ -232,13 +288,17 @@ public final class TerminalManager implements AutoCloseable {
                 startup.finish();
                 starting.remove(id);
                 releaseSlot(user.id());
+                Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+                if (cause instanceof CommitOutcomeUnknownException) {
+                  endUnknownSoon();
+                }
               }
             })
         .thenCompose(ignored -> queue(startup, terminal, tool, command, cols, rows))
         .thenCompose(
             running ->
                 // Written before the threads start, so the row's end can't be written first
-                persist(id, () -> store.started(id))
+                saves.save("the start of terminal " + id, () -> store.started(id))
                     .thenApply(
                         ignored -> {
                           running.start();
@@ -293,9 +353,8 @@ public final class TerminalManager implements AutoCloseable {
         new Audit.Event(
             Audit.Type.END, Outcome.ALLOWED, Actor.GATEWAY, info.id(), info.toolId(),
             reason.getValue() + ", before it started");
-    return persist(
-            info.id(),
-            () -> store.ended(info.id(), TerminalState.TERMINATED, reason, null, Instant.now(), null, null, event))
+    return saves
+        .saveEnd(new TerminalEnd(info.id(), TerminalState.TERMINATED, reason, null, Instant.now(), null, null, event))
         // Only now, as shutting down waits for it
         .whenComplete((ignored, error) -> starting.remove(info.id()));
   }
@@ -323,7 +382,8 @@ public final class TerminalManager implements AutoCloseable {
           LOGGER.error("Recording {} failed to start", info.id(), e);
           deleteFile(recordingId);
           RecordingEnd nothing = new RecordingEnd(RecordingState.FAILED, RecordingProblem.NOT_STARTED, 0, 0);
-          var unused = persist(info.id(), () -> store.recordingEnded(recordingId, nothing));
+          var unused =
+              saves.save("the state of recording " + recordingId, () -> store.recordingEnded(recordingId, nothing));
         }
       }
       TerminalBackend backend = java.util.Objects.requireNonNull(backends.get(tool.backend()));
@@ -350,7 +410,6 @@ public final class TerminalManager implements AutoCloseable {
         var unused = endCancelled(startup, info, recorder);
         throw cancelled();
       }
-      starting.remove(info.id());
       // The message may quote the command. Its cause isn't logged, as it can't be masked
       String message = command.masker().mask(String.valueOf(e));
       LOGGER.error("Tool {} failed to start: {}", tool.id(), message);
@@ -360,7 +419,10 @@ public final class TerminalManager implements AutoCloseable {
       }
       Audit.Event event =
           new Audit.Event(Audit.Type.END, Outcome.FAILED, Actor.GATEWAY, info.id(), tool.id(), message);
-      var unused = persist(info.id(), () -> store.ended(info.id(), TerminalState.FAILED, null, null, Instant.now(), null, null, event));
+      var unused =
+          saves.saveEnd(new TerminalEnd(info.id(), TerminalState.FAILED, null, null, Instant.now(), null, null, event));
+      // Only now, so endUnknown() always finds it in one of them
+      starting.remove(info.id());
       throw startFailed();
     }
   }
@@ -379,7 +441,7 @@ public final class TerminalManager implements AutoCloseable {
       }
     }
     deleteFile(id);
-    var unused = persist(info.id(), () -> store.deleteRecording(id));
+    var unused = saves.save("that recording " + id + " is gone", () -> store.deleteRecording(id));
   }
 
   private void deleteFile(String recordingId) {
@@ -388,21 +450,6 @@ public final class TerminalManager implements AutoCloseable {
     } catch (IOException e) {
       LOGGER.warn("Couldn't delete recording {}", recordingId, e);
     }
-  }
-
-  private interface Write {
-    CompletableFuture<Void> run();
-  }
-
-  /** Logs a write that failed even after its retries: the next start of the gateway corrects the row. */
-  private static CompletableFuture<Void> persist(String id, Write write) {
-    return write
-        .run()
-        .exceptionally(
-            error -> {
-              LOGGER.error("Couldn't save the state of terminal {}", id, error);
-              return null;
-            });
   }
 
   /** Also registers the start, so shutting down either refuses it here or finds it. */
@@ -445,12 +492,10 @@ public final class TerminalManager implements AutoCloseable {
             Audit.Type.END, Outcome.ALLOWED, Actor.GATEWAY, info.id(), info.toolId(),
             terminal.describeEnd());
     CompletableFuture<Void> saved =
-        persist(
-            info.id(),
-            () ->
-                store.ended(
-                    info.id(), terminal.state(), reason, terminal.exitCode(), endedAt, info.recordingId(),
-                    terminal.recordingEnd(), event));
+        saves.saveEnd(
+            new TerminalEnd(
+                info.id(), terminal.state(), reason, terminal.exitCode(), endedAt, info.recordingId(),
+                terminal.recordingEnd(), event));
     // The client is told next, and may ask for the recording at once. This is the terminal's own thread, so it may wait
     try {
       saved.get(SAVE_SECONDS, TimeUnit.SECONDS);
@@ -464,6 +509,7 @@ public final class TerminalManager implements AutoCloseable {
   }
 
   private void tick() {
+    saves.tick();
     terminals.values().removeIf(t -> t.isForgotten(config.terminals().detachGrace()));
     // Signals wait for a process, and must not delay the other terminals
     terminals.values().forEach(t -> executor.execute(() -> t.tick(config.terminals())));
@@ -560,7 +606,8 @@ public final class TerminalManager implements AutoCloseable {
         EnumSet.of(TerminalState.STARTING, TerminalState.RUNNING, TerminalState.DETACHED);
     Set<TerminalState> stored = EnumSet.noneOf(TerminalState.class);
     stored.addAll(states);
-    if (states.stream().anyMatch(unfinished::contains)) {
+    // Nor of ends that couldn't be saved yet
+    if (!states.isEmpty() && (saves.hasEnds() || states.stream().anyMatch(unfinished::contains))) {
       stored.addAll(unfinished);
     }
     return store
@@ -577,7 +624,17 @@ public final class TerminalManager implements AutoCloseable {
 
   private TerminalRow current(TerminalRow stored) {
     RunningTerminal running = terminals.get(stored.id());
-    return running == null ? stored : row(running);
+    if (running != null) {
+      return row(running);
+    }
+    TerminalEnd end = saves.end(stored.id());
+    if (end == null) {
+      return stored;
+    }
+    boolean replayable = end.recording() != null && end.recording().state() != RecordingState.FAILED;
+    return new TerminalRow(
+        stored.id(), stored.userId(), stored.toolId(), stored.toolName(), end.state(), end.reason(), end.exitCode(),
+        stored.createdAt(), Database.utc(end.endedAt()), replayable ? stored.recordingId() : null);
   }
 
   private static TerminalRow row(RunningTerminal t) {
@@ -649,8 +706,9 @@ public final class TerminalManager implements AutoCloseable {
     while (!(starting.isEmpty() && running().isEmpty()) && System.nanoTime() < deadline) {
       Thread.sleep(50);
     }
-    // For the last ones to be saved
+    // The threads of the last ones are about to save them
     Thread.sleep(100);
+    saves.finish(SAVE_SECONDS);
     ssh.close();
   }
 }

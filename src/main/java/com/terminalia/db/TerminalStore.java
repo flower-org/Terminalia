@@ -65,6 +65,20 @@ public final class TerminalStore {
   public record RecordingEnd(
       RecordingState state, @Nullable RecordingProblem problem, long sizeBytes, long durationMillis) {}
 
+  /** How a terminal ended. The recording is null if it has none, or what it has is dealt with separately. */
+  public record TerminalEnd(
+      String id,
+      TerminalState state,
+      @Nullable TerminationReason reason,
+      @Nullable Integer exitCode,
+      Instant endedAt,
+      @Nullable String recordingId,
+      @Nullable RecordingEnd recording,
+      Audit.Event event) {}
+
+  /** A terminal without an end. */
+  public record Unfinished(String id, String toolId, @Nullable String recordingId) {}
+
   private static final String TERMINALS =
       "SELECT t.id, t.user_id, t.tool_id, t.tool_name, t.state, t.termination_reason, t.exit_code, t.created_at,"
           + " t.ended_at, r.id AS recording_id FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id"
@@ -81,7 +95,10 @@ public final class TerminalStore {
     this.database = database;
   }
 
-  /** Commits the STARTING terminal, its recording's metadata and its audit entry: only then may it start. */
+  /**
+   * Commits the STARTING terminal, its recording's metadata and its audit entry: only then may it start. Fails with
+   * CommitOutcomeUnknownException if they may have been committed nevertheless.
+   */
   public CompletableFuture<Void> insert(NewTerminal t, Audit.Event event) {
     Tuple row = Tuple.tuple();
     row.addString(t.id()).addString(t.userId()).addString(t.toolId()).addString(t.toolName()).addLong(t.toolVersion())
@@ -103,6 +120,7 @@ public final class TerminalStore {
             return CompletableFuture.failedFuture(cause);
           }
           return get(t.id())
+              .exceptionally(ignored -> Optional.empty())
               .thenCompose(
                   found -> found.isPresent()
                       ? CompletableFuture.<Void>completedFuture(null)
@@ -131,30 +149,34 @@ public final class TerminalStore {
                 .mapEmpty());
   }
 
-  /** Saves the terminal's end together with its recording's, so they can't contradict each other. */
-  public CompletableFuture<Void> ended(
-      String id,
-      TerminalState state,
-      @Nullable TerminationReason reason,
-      @Nullable Integer exitCode,
-      Instant endedAt,
-      @Nullable String recordingId,
-      @Nullable RecordingEnd recording,
-      Audit.Event event) {
+  /**
+   * Saves the terminal's end together with its recording's, so they can't contradict each other. Does nothing if it has
+   * an end already, or doesn't exist: so it can be repeated if it isn't known whether it was committed.
+   */
+  public CompletableFuture<Void> ended(TerminalEnd end) {
+    TerminationReason reason = end.reason();
+    String recordingId = end.recordingId();
+    RecordingEnd recording = end.recording();
     Tuple row = Tuple.tuple();
-    row.addString(state.getValue()).addString(reason == null ? null : reason.getValue()).addInteger(exitCode)
-        .addLocalDateTime(Database.utc(endedAt)).addString(id);
+    row.addString(end.state().getValue()).addString(reason == null ? null : reason.getValue())
+        .addInteger(end.exitCode()).addLocalDateTime(Database.utc(end.endedAt())).addString(end.id());
     return database.transaction(
         c ->
             c.preparedQuery(
-                    "UPDATE terminals SET state = ?, termination_reason = ?, exit_code = ?, ended_at = ? WHERE id = ?")
+                    "UPDATE terminals SET state = ?, termination_reason = ?, exit_code = ?, ended_at = ? WHERE id = ?"
+                        + " AND ended_at IS NULL")
                 .execute(row)
                 .compose(
-                    ignored ->
-                        recordingId == null || recording == null
-                            ? Future.succeededFuture()
-                            : endRecording(c, recordingId, recording, ""))
-                .compose(ignored -> Audit.insert(c, event)));
+                    updated -> {
+                      if (updated.rowCount() == 0) {
+                        return Future.succeededFuture();
+                      }
+                      Future<Void> recorded =
+                          recordingId == null || recording == null
+                              ? Future.succeededFuture()
+                              : endRecording(c, recordingId, recording, "");
+                      return recorded.compose(ignored -> Audit.insert(c, end.event(), end.endedAt()));
+                    }));
   }
 
   private static Future<Void> endRecording(SqlClient c, String id, RecordingEnd end, String condition) {
@@ -203,13 +225,37 @@ public final class TerminalStore {
 
   /** Marks the terminals an earlier run of the gateway left unfinished. Returns how many there were. */
   public CompletableFuture<Integer> endLeftovers() {
+    LocalDateTime now = Database.utc(Instant.now());
     return database.transaction(
         c ->
             c.preparedQuery(
-                    "UPDATE terminals SET state = 'TERMINATED', termination_reason = 'GATEWAY_RESTART',"
-                        + " ended_at = ? WHERE ended_at IS NULL")
-                .execute(Tuple.of(Database.utc(Instant.now())))
+                    "INSERT INTO audit_events (id, occurred_at, event_type, outcome, terminal_id, tool_id, details)"
+                        + " SELECT UUID(), ?, 'END', 'ALLOWED', id, tool_id, 'GATEWAY_RESTART, found at the next start'"
+                        + " FROM terminals WHERE ended_at IS NULL")
+                .execute(Tuple.of(now))
+                .compose(
+                    ignored ->
+                        c.preparedQuery(
+                                "UPDATE terminals SET state = 'TERMINATED', termination_reason = 'GATEWAY_RESTART',"
+                                    + " ended_at = ? WHERE ended_at IS NULL")
+                            .execute(Tuple.of(now)))
                 .map(rows -> rows.rowCount()));
+  }
+
+  public CompletableFuture<List<Unfinished>> unfinished() {
+    return database
+        .read(
+            c ->
+                c.query(
+                        "SELECT t.id, t.tool_id, r.id FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id"
+                            + " WHERE t.ended_at IS NULL")
+                    .execute())
+        .thenApply(
+            rows -> {
+              List<Unfinished> found = new ArrayList<>();
+              rows.forEach(row -> found.add(new Unfinished(row.getString(0), row.getString(1), row.getString(2))));
+              return found;
+            });
   }
 
   public CompletableFuture<Optional<TerminalRow>> get(String id) {

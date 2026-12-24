@@ -29,6 +29,7 @@ public record TerminaliaProperties(
    *
    * @param hosts the server, or the Galera members, as host or host:port
    * @param galera whether it's a Galera cluster: reads then wait for what other members have committed
+   * @param responseTimeout how long a connection may be without any traffic before it counts as lost and is closed
    */
   public record Database(
       @DefaultValue("localhost") List<String> hosts,
@@ -37,7 +38,8 @@ public record TerminaliaProperties(
       @DefaultValue("") String password,
       @DefaultValue("8") int poolSize,
       @DefaultValue("false") boolean galera,
-      @DefaultValue("false") boolean createSchema) {}
+      @DefaultValue("false") boolean createSchema,
+      @DefaultValue("20s") Duration responseTimeout) {}
 
   public record Terminals(
       @DefaultValue("5") int maxPerUser,

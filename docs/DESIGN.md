@@ -325,7 +325,12 @@ stateDiagram-v2
 - Default limits, the same for all tools: 15 minutes idle, 8 hours total, 5 terminals per user.
 - Termination sends `SIGHUP`, then `SIGKILL` after 5 seconds, to the tool and all its child processes. Over SSH, closing the channel makes the remote server send `SIGHUP`; there is no way to force a remote process to end.
 - A tool that has just ended keeps its last output for the same 2 minutes, so a quick one can still be read.
-- Terminals do not survive a gateway restart. Stopping the gateway asks them to end, and after 5 seconds kills those that are left, including a tool that only finishes starting then. After a crash, the next start marks them terminated; the kernel hangs up their PTYs when the gateway dies.
+- **An end that cannot be saved is kept in memory and tried again** until the database takes it, waiting longer after each failure, up to 30 seconds. Its audit entry is saved with it, exactly once, with the time it really ended. If only saving fails, but the database can be read, the gateway meanwhile shows the end from memory. The state of recordings is kept and saved in the same way, but not shown from memory: a recording counts as still being recorded, and cannot be replayed, until its state is saved.
+- Up to 4 such changes are tried at once, so one that takes long does not hold up the others. If all 4 take long, the others wait for longer than their 30 seconds.
+- **A silent database connection is closed.** If nothing is sent or received on it for 20 seconds (`terminalia.database.response-timeout`), the operation waiting for it fails. An operation that keeps exchanging data may take longer. Upgrading the tables at startup is the exception, as it may take long.
+- If the connection is lost during a launch's commit, the gateway may not know whether the launch was saved. It then does not start the tool. Every 5 minutes, and soon after such a launch, it marks terminals `FAILED` that are in the database but that it does not have.
+- Stopping the gateway waits up to 5 seconds for what is not saved yet. If the database is still away, or the gateway crashes, those ends and their audit entries are lost, as they are only in memory. When stopping, the log names them. The next start marks these terminals terminated and audits that.
+- Terminals do not survive a gateway restart. Stopping the gateway asks them to end, and after 5 seconds kills those that are left, including a tool that only finishes starting then. After a crash, the next start marks them terminated and audits that; the kernel hangs up their PTYs when the gateway dies.
 
 ## Recording and replay
 
