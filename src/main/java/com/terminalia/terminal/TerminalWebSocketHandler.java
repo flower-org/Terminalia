@@ -33,6 +33,9 @@ public final class TerminalWebSocketHandler extends AbstractWebSocketHandler {
   /** The terminal was opened elsewhere: the client mustn't reconnect, or the two would replace each other forever. */
   static final CloseStatus REPLACED = new CloseStatus(4409, "Opened in another tab");
 
+  /** It can connect again, and then gets the recent output. */
+  static final CloseStatus STALLED = new CloseStatus(4408, "The output wasn't acknowledged");
+
   static final CloseStatus INPUT_FULL = new CloseStatus(4429, "The tool isn't reading its input");
 
   private static final String CONNECTION = "terminalia.connection";
@@ -76,6 +79,11 @@ public final class TerminalWebSocketHandler extends AbstractWebSocketHandler {
     @Override
     public void replaced() {
       closeQuietly(session, REPLACED);
+    }
+
+    @Override
+    public void stalled() {
+      closeQuietly(session, STALLED);
     }
   }
 

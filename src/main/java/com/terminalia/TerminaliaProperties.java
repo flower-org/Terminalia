@@ -56,10 +56,13 @@ public record TerminaliaProperties(
    *     {@code {env}}, the names of the environment variables to pass on, is left out if there are none
    * @param allowGatewayAccount whether tools may run as the gateway's own account, without the launcher. For
    *     development: such a tool can read the gateway's keys and database password
+   * @param requireCgroups whether to refuse to start if the gateway can't give each tool a cgroup, which it needs to
+   *     find everything a tool has started. For production: with systemd, set {@code Delegate=yes} in its unit
    */
   public record Local(
       @DefaultValue({"/usr/bin/sudo", "-n", "-u", "{runAs}", "--preserve-env={env}", "--"}) List<String> launcher,
-      @DefaultValue("false") boolean allowGatewayAccount) {}
+      @DefaultValue("false") boolean allowGatewayAccount,
+      @DefaultValue("false") boolean requireCgroups) {}
 
   /**
    * Tools on other hosts.

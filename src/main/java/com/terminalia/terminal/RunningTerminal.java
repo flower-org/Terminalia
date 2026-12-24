@@ -16,13 +16,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
 
 /**
  * One started tool. A thread reads its output, for the recorder, the replay buffer and the attached client; another
- * writes its input, so a tool that doesn't read never blocks a connection's thread.
+ * writes its input, so a tool that doesn't read never blocks a connection's thread. A third sees to the end, in three
+ * steps, none of which can take forever: it ends what the tool left running, lets the rest of the output be read, and
+ * then finishes the terminal, whatever the other threads are doing.
  */
 final class RunningTerminal {
   private static final Logger LOGGER = LogManager.getLogger(RunningTerminal.class);
@@ -31,6 +35,20 @@ final class RunningTerminal {
   /** How much a client may leave unacknowledged before reading stops, which in turn stops the tool. */
   static final int MAX_UNACKNOWLEDGED = 512 * 1024;
 
+  /** What a tool leaves behind may still be ending by itself. */
+  private static final Duration LEFTOVERS_GRACE = Duration.ofSeconds(1);
+
+  /** How long a client can hold up the output once the tool has ended. */
+  private static final Duration CLIENT_GRACE = Duration.ofSeconds(5);
+  /** With nothing read for this long, the output's end won't come. Longer than sending to a client can block. */
+  private static final Duration MAX_SILENCE = Duration.ofSeconds(30);
+  /** The same if it's known that something still runs, which may be what keeps the output open. */
+  private static final Duration LEFTOVERS_SILENCE = Duration.ofSeconds(1);
+
+  /** How long the rest of the output may take in all. Not final for tests. */
+  Duration maxDrain = Duration.ofSeconds(60);
+
+  private static final int MAX_KILL_INTERVAL_SECONDS = 30;
   private static final int MAX_QUEUED_INPUTS = 1024;
   private static final byte[] END_OF_INPUT = new byte[0];
 
@@ -43,7 +61,12 @@ final class RunningTerminal {
   private final InputStream output;
   private final Tool.Recording recording;
   private final @Nullable Recorder recorder;
+  private final Duration killDelay;
   private final Listener listener;
+  private final CountDownLatch outputDone = new CountDownLatch(1);
+  /** The output thread waits for the tool, not for a client or the disk. */
+  private volatile boolean reading;
+  private volatile long readNanos = System.nanoTime();
   private final BlockingQueue<byte[]> input = new ArrayBlockingQueue<>(MAX_QUEUED_INPUTS);
   private final long startedNanos = System.nanoTime();
 
@@ -52,7 +75,15 @@ final class RunningTerminal {
   private @Nullable Attachment attachment;
   private @Nullable TerminationReason reason;
   private long terminatedNanos;
-  private boolean killed;
+  /** How often it was killed, and when that may be repeated if it still runs. */
+  private int kills;
+  private long nextKillNanos;
+  private boolean killing;
+  private int leftRunning;
+  /** The tool has ended, and so has what it started, or that was given up: there's nothing left to kill. */
+  private boolean over;
+  /** The rest of the output no longer waits for the client. */
+  private boolean hurrying;
   private long activeNanos = System.nanoTime();
   private long detachedNanos = System.nanoTime();
   private TerminalState state = TerminalState.DETACHED;
@@ -66,6 +97,7 @@ final class RunningTerminal {
       Masker masker,
       Tool.Recording recording,
       @Nullable Recorder recorder,
+      Duration killDelay,
       Listener listener) {
     this.info = info;
     this.process = process;
@@ -74,12 +106,14 @@ final class RunningTerminal {
         masker.isEmpty() ? process.output() : new MaskedInputStream(process.output(), masker, "terminal-mask-" + info.id());
     this.recording = recording;
     this.recorder = recorder;
+    this.killDelay = killDelay;
     this.listener = listener;
   }
 
   void start() {
     thread("output", this::readOutput);
     thread("input", this::writeInput);
+    thread("end", this::awaitEnd);
   }
 
   private void thread(String name, Runnable body) {
@@ -192,7 +226,10 @@ final class RunningTerminal {
     byte[] buffer = new byte[16 * 1024];
     try {
       while (true) {
+        reading = true;
         int length = output.read(buffer);
+        readNanos = System.nanoTime();
+        reading = false;
         if (length < 0) {
           break;
         }
@@ -202,6 +239,9 @@ final class RunningTerminal {
         record(r -> r.output(buffer, length));
         Attachment current;
         synchronized (this) {
+          if (endedAt != null) {
+            break;
+          }
           activeNanos = System.nanoTime();
           replay.append(buffer, length);
           current = attachment;
@@ -212,6 +252,9 @@ final class RunningTerminal {
         if (current != null) {
           current.send(buffer, length);
           awaitAcknowledgement();
+          if (isStalled(current)) {
+            disconnect(current);
+          }
         }
       }
     } catch (IOException e) {
@@ -223,24 +266,125 @@ final class RunningTerminal {
       LOGGER.error("Reading output of {} failed", info.id(), e);
       recordingFailed();
       kill();
+    } finally {
+      outputDone.countDown();
     }
-    finish();
   }
 
   private synchronized void awaitAcknowledgement() throws InterruptedException {
-    while (attachment != null && attachment.unacknowledged > MAX_UNACKNOWLEDGED && reason == null) {
+    while (attachment != null && attachment.unacknowledged > MAX_UNACKNOWLEDGED && reason == null
+        && !hurrying) {
       wait();
     }
   }
 
-  private void finish() {
-    int code;
+  private synchronized boolean isStalled(Attachment client) {
+    return hurrying && attachment == client && client.unacknowledged > MAX_UNACKNOWLEDGED;
+  }
+
+  /** It can connect again, for the recent output. */
+  private void disconnect(Attachment stalled) {
+    LOGGER.info("Client of {} doesn't keep up, and the tool has ended: disconnecting it", info.id());
+    stalled.detach();
+    // Closing a connection that's stuck can take long
+    thread("disconnect", stalled.client::stalled);
+  }
+
+  private void awaitEnd() {
+    int code = -1;
     try {
       code = process.waitFor();
+      endLeftovers();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      code = -1;
+    } catch (RuntimeException e) {
+      LOGGER.error("Ending what {} left running failed", info.id(), e);
     }
+    synchronized (this) {
+      over = true;
+    }
+    try {
+      drain();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    finish(code);
+  }
+
+  /** Waits until the rest of the output has been read, or closes it if that takes too long. */
+  private void drain() throws InterruptedException {
+    long since = System.nanoTime();
+    while (!outputDone.await(50, TimeUnit.MILLISECONDS)) {
+      boolean left;
+      synchronized (this) {
+        left = leftRunning > 0;
+        if (!hurrying && passed(since, CLIENT_GRACE)) {
+          hurry();
+        }
+      }
+      long last = Math.max(readNanos - since, 0) + since;
+      boolean silent = reading && passed(last, LEFTOVERS_SILENCE);
+      if ((left && silent) || passed(last, MAX_SILENCE) || passed(since, maxDrain)) {
+        LOGGER.warn("Output of {} doesn't end, so it's closed", info.id());
+        process.close();
+        boolean released = outputDone.await(5, TimeUnit.SECONDS);
+        if (!released) {
+          LOGGER.error("Reading output of {} doesn't end even so", info.id());
+        }
+        if (!silent && recorder != null) {
+          // There was more to come
+          recorder.fail();
+        }
+        return;
+      }
+    }
+  }
+
+  private synchronized void hurry() {
+    hurrying = true;
+    notifyAll();
+  }
+
+  private void endLeftovers() throws InterruptedException {
+    if (awaitGone(LEFTOVERS_GRACE, true)) {
+      return;
+    }
+    LOGGER.info("Tool of {} has ended, but left processes running: {}", info.id(), process.remaining());
+    process.hangUp();
+    if (awaitGone(killDelay, true)) {
+      return;
+    }
+    // Often enough for a few tries
+    long deadline = System.nanoTime() + killDelay.multipliedBy(2).toNanos();
+    do {
+      kill();
+      if (awaitGone(Duration.ofMillis(200), false)) {
+        return;
+      }
+    } while (System.nanoTime() - deadline < 0);
+    int left = process.remaining();
+    LOGGER.error("Gave up ending what the tool of {} left running. Processes: {}", info.id(), left);
+    synchronized (this) {
+      leftRunning = left;
+    }
+  }
+
+  /** Whether nothing of the tool runs any more, after at most {@code time}, or once it was killed. */
+  private boolean awaitGone(Duration time, boolean untilKilled) throws InterruptedException {
+    long since = System.nanoTime();
+    while (process.remaining() > 0) {
+      synchronized (this) {
+        if (passed(since, time) || (untilKilled && kills > 0)) {
+          return false;
+        }
+      }
+      Thread.sleep(50);
+    }
+    return true;
+  }
+
+  private void finish(int code) {
+    process.close();
     RecordingEnd recorded = recorder == null ? null : recorder.finish();
     Attachment current;
     synchronized (this) {
@@ -331,7 +475,12 @@ final class RunningTerminal {
   /** Asks the tool to end; {@link #tick} kills it if it doesn't. Returns whether this was what ends it. */
   boolean terminate(TerminationReason why) {
     synchronized (this) {
-      if (reason != null || endedAt != null) {
+      if (over) {
+        // It has ended by itself. Only its output is still being read
+        hurry();
+        return false;
+      }
+      if (reason != null) {
         return false;
       }
       reason = why;
@@ -342,15 +491,33 @@ final class RunningTerminal {
     return true;
   }
 
-  /** Ends the tool, unless that was done already: with Podman, it also removes the container. */
+  /**
+   * Ends the tool and what it started; with Podman, it also removes the container. Does nothing if that's going on
+   * already, or was done just now. If it didn't help, calling this again tries again, less and less often.
+   */
   void kill() {
+    int before;
     synchronized (this) {
-      if (endedAt != null || killed) {
+      if (over || killing || (kills > 0 && System.nanoTime() - nextKillNanos < 0)) {
         return;
       }
-      killed = true;
+      killing = true;
+      before = kills;
     }
-    process.kill();
+    if (before > 0) {
+      LOGGER.warn("{} still runs after it was killed {} times. Trying again", info.id(), before);
+    }
+    try {
+      process.kill();
+    } finally {
+      synchronized (this) {
+        killing = false;
+        kills++;
+        nextKillNanos =
+            System.nanoTime()
+                + TimeUnit.SECONDS.toNanos(Math.min(1 << Math.min(before, 10), MAX_KILL_INTERVAL_SECONDS));
+      }
+    }
   }
 
   /** Called every second or so: enforces the limits, and writes what's recorded to disk. */
@@ -361,7 +528,9 @@ final class RunningTerminal {
       if (endedAt != null) {
         return;
       }
-      if (reason != null) {
+      if (kills > 0 || over) {
+        kill = !over;
+      } else if (reason != null) {
         kill = passed(terminatedNanos, limits.killDelay());
       } else if (passed(startedNanos, limits.maxDuration())) {
         due = TerminationReason.MAX_DURATION;
@@ -371,6 +540,7 @@ final class RunningTerminal {
         due = TerminationReason.IDLE_TIMEOUT;
       }
     }
+    process.observe();
     if (kill) {
       kill();
     }
@@ -422,6 +592,9 @@ final class RunningTerminal {
     }
     if (isIncomplete(recordingEnd)) {
       parts.add("recording incomplete");
+    }
+    if (leftRunning > 0) {
+      parts.add(leftRunning + (leftRunning == 1 ? " process" : " processes") + " left running");
     }
     return String.join(", ", parts);
   }

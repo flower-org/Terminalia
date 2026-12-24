@@ -20,6 +20,8 @@ The Spring interfaces are generated from `api/openapi.yaml` into `build/` on eve
 TERMINALIA_MYSQL_HOST=127.0.0.1 gradle test   # also _DATABASE, _USER, _PASSWORD: terminalia by default
 ```
 
+One test needs a cgroup of its own, and is skipped otherwise: put `systemd-run --user --scope -p Delegate=yes` before `gradle --no-daemon test`.
+
 ## Try it
 
 Needs an empty MySQL or MariaDB database. The tools here run as your own account, which is for development only: such a tool can read the gateway's keys.
@@ -47,9 +49,12 @@ Passwords and tokens that tools need go in files in `TERMINALIA_SECRETS_DIRECTOR
 
 ## Settings
 
+Linux is the supported platform for production, with cgroups v2 and a kernel from 5.14 on. On other systems, ending everything a tool has started is best effort.
+
 All settings, with their defaults, are in [TerminaliaProperties](src/main/java/com/terminalia/TerminaliaProperties.java). In production:
 
 - Give the import its own database account. The gateway's needs no write access to `users`, `roles`, `user_roles`, `tools` or `tool_permissions`, and only `SELECT` and `INSERT` on `audit_events`.
+- With systemd, set `Delegate=yes` in the gateway's unit, and `TERMINALIA_LOCAL_REQUIRECGROUPS=true`. Otherwise some of what a tool starts can keep running after its terminal has ended: see [Terminals](docs/DESIGN.md#terminal-lifecycle).
 - Leave `TERMINALIA_LOCAL_ALLOWGATEWAYACCOUNT` off, and allow the tools' accounts in `sudoers`.
 - On a Galera cluster, list its members in `TERMINALIA_DATABASE_HOSTS` and set `TERMINALIA_DATABASE_GALERA=true`.
 - Run one gateway per database: terminals live in its memory.

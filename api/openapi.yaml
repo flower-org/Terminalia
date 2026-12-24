@@ -469,7 +469,8 @@ components:
       type: string
       description: >
         NOT_STARTED: the recording could not be started. WRITE_FAILED: it could
-        not be written to its end. GATEWAY_STOPPED: the gateway stopped
+        not be written to its end, or output that was still arriving after the
+        tool had ended was cut off. GATEWAY_STOPPED: the gateway stopped
         unexpectedly while recording.
       enum: [NOT_STARTED, WRITE_FAILED, GATEWAY_STOPPED]
 

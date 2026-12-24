@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.terminalia.TerminaliaProperties;
 import com.terminalia.api.model.TerminationReason;
@@ -38,6 +39,7 @@ import org.apache.sshd.server.SshServer;
 import org.apache.sshd.server.shell.InvertedShellWrapper;
 import org.apache.sshd.server.shell.ProcessShell;
 import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -58,7 +60,7 @@ class BackendsTest {
   }
 
   private static LocalProcesses processes(List<String> launcher, boolean allowed) {
-    return new LocalProcesses(new TerminaliaProperties.Local(launcher, allowed));
+    return new LocalProcesses(new TerminaliaProperties.Local(launcher, allowed, false), null);
   }
 
   private static String output(TerminalProcess process) {
@@ -124,6 +126,97 @@ class BackendsTest {
       Thread.sleep(20);
     }
     assertTrue(ProcessHandle.of(child).filter(ProcessHandle::isAlive).isEmpty());
+  }
+
+  private static void awaitRemaining(TerminalProcess process, int count) throws InterruptedException {
+    for (int i = 0; i < 100 && process.remaining() != count; i++) {
+      Thread.sleep(50);
+    }
+    assertEquals(count, process.remaining());
+  }
+
+  private static TerminalProcess start(@Nullable Cgroups cgroups, String script) throws IOException {
+    var local = new LocalProcesses(new TerminaliaProperties.Local(List.of(), true, false), cgroups);
+    return new LocalBackend(local)
+        .start(launch(Tool.Backend.LOCAL, "/bin/sh", List.of("-c", script), null, null), NEVER);
+  }
+
+  /** The tool has ended, so its children have another parent, and they ignore being asked to end. */
+  @RepeatedTest(10)
+  void killsWhatIsLeftOnceTheToolHasEnded() throws Exception {
+    TerminalProcess process = start(null, "trap '' HUP; sleep 1000 & sleep 1000 >/dev/null 2>&1 </dev/null & exit 3");
+    assertEquals(3, process.waitFor());
+    process.hangUp();
+    Thread.sleep(50);
+    assertEquals(2, process.remaining());
+    process.kill();
+    awaitRemaining(process, 0);
+    process.close();
+  }
+
+  /** As sudo does it: the tool runs in a session of its own, below the one that was started. */
+  @Test
+  void killsWhatIsLeftInASessionItHasSeen() throws Exception {
+    TerminalProcess process = start(null, "setsid -w sh -c '(sleep 1000 &); sleep 1'");
+    Thread.sleep(500);
+    process.observe();
+    assertEquals(0, process.waitFor());
+    assertEquals(1, process.remaining());
+    process.kill();
+    awaitRemaining(process, 0);
+    process.close();
+  }
+
+  /** Detached at once, and only ever seen by the cgroup. Skipped where the test can't have any: see README.md. */
+  @Test
+  void killsWhatDetachesItselfInACgroup() throws Exception {
+    Cgroups cgroups = Cgroups.find();
+    assumeTrue(cgroups != null);
+    TerminalProcess process = start(cgroups, "setsid sh -c 'trap \"\" HUP; sleep 1000 & sleep 1000 &'; exit 3");
+    assertEquals(3, process.waitFor());
+    assertEquals(2, process.remaining());
+    process.hangUp();
+    Thread.sleep(200);
+    assertEquals(2, process.remaining());
+    process.kill();
+    awaitRemaining(process, 0);
+    process.close();
+  }
+
+  /** As a container engine may do it. */
+  @Test
+  void killsWhatIsInACgroupBelowItsOwn() throws Exception {
+    Cgroups cgroups = Cgroups.find();
+    assumeTrue(cgroups != null);
+    String below = "g=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/below; mkdir $g; ";
+    TerminalProcess process =
+        start(cgroups, below + "setsid sh -c \"echo 0 > $g/cgroup.procs; sleep 1000 & sleep 1000 &\"; exit 3");
+    assertEquals(3, process.waitFor());
+    assertEquals(2, process.remaining());
+    process.kill();
+    awaitRemaining(process, 0);
+    process.close();
+  }
+
+  @Test
+  void podmanRemovesTheContainerAgainIfThatFailed(@TempDir Path directory) throws Exception {
+    Path fake = directory.resolve("podman");
+    Path tried = directory.resolve("tried");
+    Files.writeString(
+        fake,
+        "#!/bin/sh\ncase $1 in image) exit 0;; run) exec sleep 1000;; esac\n[ -e " + tried + " ] && exit 0\ntouch "
+            + tried + "\nexit 1\n");
+    assertTrue(fake.toFile().setExecutable(true));
+    var container = new Tool.Container("localhost/installed", "none", List.of(), null, null, false);
+    TerminalProcess process =
+        new PodmanBackend(processes(List.of(), true), fake.toString())
+            .start(launch(Tool.Backend.PODMAN, "/bin/tool", List.of(), null, container), NEVER);
+    process.kill();
+    process.waitFor();
+    awaitRemaining(process, 1);
+    process.kill();
+    awaitRemaining(process, 0);
+    process.close();
   }
 
   @Test

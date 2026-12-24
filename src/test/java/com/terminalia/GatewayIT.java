@@ -79,6 +79,9 @@ import tools.jackson.databind.JsonNode;
 @EnabledIfEnvironmentVariable(named = "TERMINALIA_MYSQL_HOST", matches = ".+")
 @Timeout(60)
 class GatewayIT {
+  /** Tells it from others': nobody else sleeps for exactly that long. */
+  private static final String SLEEP = "sleep " + (100_000 + ProcessHandle.current().pid());
+
   private static final String TOOLS =
       """
       roles: { staff: {}, admin: { viewRecordings: true, manageTerminals: true } }
@@ -95,6 +98,7 @@ class GatewayIT {
           params: { word: { type: enum, values: [one, two] } }
         - { id: flood, runAs: "@ME@", executable: /usr/bin/yes, recording: off }
         - { id: stubborn, runAs: "@ME@", executable: /bin/sh, args: ["-c", "trap '' HUP; echo ready; while :; do sleep 1; done"] }
+        - { id: leaver, runAs: "@ME@", executable: /bin/sh, args: ["-c", "trap '' HUP; @SLEEP@ & @SLEEP@ >/dev/null 2>&1 </dev/null & echo left; exit 4"] }
         - { id: missing, runAs: "@ME@", executable: /no/such/tool }
         - { id: leaky, runAs: "@ME@", executable: /usr/bin/env, env: { API_TOKEN: "{secret:demo-token}" } }
         - { id: login, runAs: "@ME@", executable: /bin/echo, args: ["using {token}"], params: { token: { type: string, sensitive: true } } }
@@ -107,6 +111,7 @@ class GatewayIT {
         - { role: staff, tool: script, constraints: { word: [one] } }
         - { role: staff, tool: flood }
         - { role: staff, tool: stubborn }
+        - { role: staff, tool: leaver }
         - { role: staff, tool: missing }
         - { role: staff, tool: leaky }
         - { role: staff, tool: login }
@@ -115,7 +120,8 @@ class GatewayIT {
         - { role: staff, tool: marker }
         - { role: admin, tool: secret }
       """
-          .replace("@ME@", System.getProperty("user.name"));
+          .replace("@ME@", System.getProperty("user.name"))
+          .replace("@SLEEP@", SLEEP);
 
   @TempDir static Path directory;
   /** Connections to it succeed, but it never says anything: a tool there keeps starting until it's cancelled. */
@@ -169,6 +175,8 @@ class GatewayIT {
         new SpringApplicationBuilder(TerminaliaApplication.class)
             .run(settings.stream().map(s -> "--" + s).toArray(String[]::new));
     importTools(tools);
+    // Those of earlier runs: their files are gone, so every gateway here would try them again
+    strings("DELETE FROM recordings");
     authority = "localhost:" + context.getEnvironment().getProperty("local.server.port");
     alice = client(certificates, "alice");
     bob = client(certificates, "bob");
@@ -983,6 +991,23 @@ class GatewayIT {
     } finally {
       started.forEach(ProcessHandle::destroyForcibly);
     }
+  }
+
+  private static long sleeping() {
+    return ProcessHandle.allProcesses()
+        .filter(p -> p.info().commandLine().orElse("").endsWith(SLEEP) && !p.info().command().orElse("").endsWith("sh"))
+        .count();
+  }
+
+  @Test
+  void endsWhatAToolLeavesRunning() throws Exception {
+    String id = launch(bob, "leaver", "{}");
+    await("they run", () -> sleeping() == 2);
+    await("it's over", () -> state(id).equals("EXITED"));
+    assertEquals(0, sleeping());
+    await("it's saved", () -> !savedEnd(id).isEmpty());
+    assertEquals(List.of("EXITED 4", "exit code 4"), savedEnd(id));
+    awaitRecording(id, "COMPLETE");
   }
 
   /** Too late to stop the start: the tool runs already, and even ignores being asked to end. */

@@ -23,7 +23,17 @@ Users, roles, tools and permissions will be managed in the browser and live only
 
 - [ ] Run tools under their own accounts with `sudo`, and test it: only the command it builds is tested so far
 - [ ] Document the `sudoers` rules, including `SETENV` for secrets and `/bin/kill`
-- [ ] Test Podman for real once it's installed: launch, resize, end, cleanup after a crash, and that nothing is pulled
+- [ ] Test that tools under other accounts stay in their cgroup with `sudo`, and are killed there. `pam_systemd` in sudo's
+      PAM configuration may move them out
+- [ ] A systemd unit for the gateway, with `Delegate=yes`. Decide what it ends when the gateway stops, and test a hard
+      crash with several terminals, tools running and processes detached from them
+- [ ] After a crash without systemd, what tools had started keeps running. Look for the gateway's old cgroups at startup,
+      once it can be told for sure whose they are
+- [ ] Show in the API and the browser if processes were left running, not only in the audit log
+- [ ] Limit each tool's memory, processor time and number of processes with its cgroup
+- [ ] Test Podman for real once it's installed: launch, resize, end, cleanup after a crash, that its cgroup
+      doesn't disturb it, that no container is left however
+      `podman run` ends, also if it dies, and that nothing is pulled
 - [ ] Tell a lost connection to a tool, such as SSH, from the normal end of its output. Both can look the same now, so
       such a recording can be marked complete
 - [ ] Add the first real tool
@@ -55,6 +65,10 @@ Users, roles, tools and permissions will be managed in the browser and live only
 
 ## Before production
 
+- [ ] Stop within a fixed time. Tools are hung up and killed one after the other now, each of which can take up to 30
+      seconds. Do it at the same time, a few at once, up to a deadline for all, and log what's left. systemd does the rest. Include
+      terminals whose tool has ended, but whose last output is still being read: their end can be lost now
+- [ ] Measure looking for processes on a host with thousands of them, when tools start and when many end at once
 - [ ] Certificate revocation: CRL or OCSP. Disabling a user already works
 - [ ] Short-lived SSH certificates instead of one long-lived key per remote account
 - [ ] Expired recordings while their disk isn't mounted: the missing file counts as deleted and the database row goes, so

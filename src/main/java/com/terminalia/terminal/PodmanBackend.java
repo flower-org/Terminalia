@@ -100,21 +100,15 @@ final class PodmanBackend implements TerminalBackend {
         remove(runAs, leftovers);
       }
     } catch (IOException e) {
-      LOGGER.warn("Couldn't look for containers of {} left behind", runAs, e);
+      LOGGER.warn("Couldn't remove containers of {} left behind", runAs, e);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }
   }
 
-  private void remove(String runAs, List<String> containers) {
+  private void remove(String runAs, List<String> containers) throws IOException, InterruptedException {
     List<String> command = new ArrayList<>(List.of(podman, "rm", "--force", "--ignore"));
     command.addAll(containers);
-    try {
-      processes.run(runAs, command);
-    } catch (IOException e) {
-      LOGGER.warn("Couldn't remove containers {}", containers, e);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
+    processes.run(runAs, command);
   }
 }

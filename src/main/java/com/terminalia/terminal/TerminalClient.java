@@ -12,4 +12,7 @@ interface TerminalClient {
 
   /** Another connection has taken this one's place. */
   void replaced();
+
+  /** It doesn't take the output, and the tool has ended, so nobody waits for it any longer. */
+  void stalled();
 }

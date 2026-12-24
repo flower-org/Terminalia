@@ -7,18 +7,19 @@ import com.terminalia.TerminaliaProperties;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
@@ -28,11 +29,19 @@ final class LocalProcesses {
   private static final Logger LOGGER = LogManager.getLogger(LocalProcesses.class);
   private static final String KILL = "/bin/kill";
 
+  /** Does what's left to do after a tool was killed. */
+  interface Cleanup {
+    void run() throws IOException, InterruptedException;
+  }
+
   private final TerminaliaProperties.Local config;
+  private final @Nullable Cgroups cgroups;
   private final String gatewayAccount = System.getProperty("user.name");
 
-  LocalProcesses(TerminaliaProperties.Local config) {
+  /** Without {@code cgroups}, some of what a tool starts can go unnoticed. */
+  LocalProcesses(TerminaliaProperties.Local config, @Nullable Cgroups cgroups) {
     this.config = config;
+    this.cgroups = cgroups;
   }
 
   /** {@code command} with what makes it run as {@code runAs}, and passes the variables {@code env} on, before it. */
@@ -64,18 +73,32 @@ final class LocalProcesses {
 
   /** Starts {@code command} on a new PTY; {@code onKill} runs after its processes have been killed. */
   TerminalProcess start(
-      String runAs, List<String> command, Map<String, String> env, int cols, int rows, Runnable onKill)
+      String runAs, List<String> command, Map<String, String> env, int cols, int rows, Cleanup onKill)
       throws IOException {
     Map<String, String> environment = environment();
     environment.putAll(env);
-    PtyProcess process =
-        new PtyProcessBuilder(as(runAs, new TreeSet<>(env.keySet()), command).toArray(new String[0]))
-            .setEnvironment(environment)
-            .setDirectory("/")
-            .setInitialColumns(cols)
-            .setInitialRows(rows)
-            .start();
-    return new PtyTerminal(process, runAs, onKill);
+    List<String> full = as(runAs, new TreeSet<>(env.keySet()), command);
+    // Otherwise it would only fail once the terminal seems to have started
+    Path executable = Path.of(full.get(0));
+    if (executable.isAbsolute() && (Files.isDirectory(executable) || !Files.isExecutable(executable))) {
+      throw new IOException("Can't execute " + executable);
+    }
+    Cgroups.Group group = cgroups == null ? null : cgroups.create();
+    try {
+      PtyProcess process =
+          new PtyProcessBuilder((group == null ? full : group.entering(full)).toArray(new String[0]))
+              .setEnvironment(environment)
+              .setDirectory("/")
+              .setInitialColumns(cols)
+              .setInitialRows(rows)
+              .start();
+      return new PtyTerminal(process, runAs, onKill, group);
+    } catch (IOException | RuntimeException e) {
+      if (group != null) {
+        group.remove();
+      }
+      throw e;
+    }
   }
 
   /** Runs {@code command} without a terminal, e.g. to clean up, and returns what it printed. */
@@ -115,13 +138,18 @@ final class LocalProcesses {
   private final class PtyTerminal implements TerminalProcess {
     private final PtyProcess process;
     private final String runAs;
-    private final Runnable onKill;
-    private List<ProcessHandle> hungUp = List.of();
+    private final Cleanup onKill;
+    private final Cgroups.@Nullable Group group;
+    private final ProcessTracker tracker;
+    /** What {@link #onKill} is for still has to be done. */
+    private volatile boolean uncleaned;
 
-    PtyTerminal(PtyProcess process, String runAs, Runnable onKill) {
+    PtyTerminal(PtyProcess process, String runAs, Cleanup onKill, Cgroups.@Nullable Group group) {
       this.process = process;
       this.runAs = runAs;
       this.onKill = onKill;
+      this.group = group;
+      tracker = new ProcessTracker(process.pid());
     }
 
     @Override
@@ -144,35 +172,80 @@ final class LocalProcesses {
       return process.waitFor();
     }
 
-    private List<ProcessHandle> tree() {
-      return ProcessHandle.of(process.pid())
-          .map(root -> Stream.concat(Stream.of(root), root.descendants()).collect(Collectors.toList()))
-          .orElse(List.of());
+    @Override
+    public void observe() {
+      tracker.observe();
+    }
+
+    /** Both ways: a launcher may move what it starts to another group. */
+    private Set<Long> running() {
+      Set<Long> pids = new TreeSet<>(tracker.running());
+      if (group != null) {
+        try {
+          pids.addAll(group.pids());
+        } catch (IOException e) {
+          LOGGER.warn("Couldn't read a tool's cgroup", e);
+        }
+      }
+      return pids;
     }
 
     @Override
-    public synchronized void hangUp() {
-      // Remembered: children of a parent that ends now would no longer be found under it by kill()
-      hungUp = tree();
-      signal("-HUP", hungUp);
+    public int remaining() {
+      int found = running().size();
+      if (found == 0 && group != null && group.mayRun()) {
+        // The kernel knows best, even if it can't be seen what it is
+        found = 1;
+      }
+      return found + (uncleaned ? 1 : 0);
     }
 
     @Override
-    public synchronized void kill() {
-      List<ProcessHandle> remaining = new ArrayList<>(tree());
-      hungUp.stream().filter(p -> p.isAlive() && !remaining.contains(p)).forEach(remaining::add);
-      signal("-KILL", remaining);
-      onKill.run();
+    public void hangUp() {
+      signal("-HUP", running());
     }
 
-    private void signal(String signal, List<ProcessHandle> processes) {
-      List<String> pids =
-          processes.stream().filter(ProcessHandle::isAlive).map(p -> Long.toString(p.pid())).toList();
+    @Override
+    public void kill() {
+      uncleaned = true;
+      if (group != null) {
+        try {
+          group.kill();
+        } catch (IOException e) {
+          LOGGER.warn("Couldn't kill a tool's cgroup", e);
+        }
+      }
+      signal("-KILL", running());
+      try {
+        onKill.run();
+        uncleaned = false;
+      } catch (IOException e) {
+        LOGGER.warn("Couldn't clean up after a tool", e);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+
+    @Override
+    public void close() {
+      // Not with destroy(), which also signals the process id: it may be another's by now
+      try {
+        process.getInputStream().close();
+        process.getOutputStream().close();
+      } catch (IOException e) {
+        LOGGER.debug("Closing a PTY", e);
+      }
+      if (group != null) {
+        group.remove();
+      }
+    }
+
+    private void signal(String signal, Set<Long> pids) {
       if (pids.isEmpty()) {
         return;
       }
       List<String> command = new ArrayList<>(List.of(KILL, signal));
-      command.addAll(pids);
+      pids.forEach(pid -> command.add(Long.toString(pid)));
       try {
         run(runAs, command);
       } catch (IOException e) {

@@ -122,12 +122,24 @@ public final class TerminalManager implements AutoCloseable {
     this.executor = executor;
     this.launchExecutor = launchExecutor;
     this.secrets = new Secrets(config.secrets().directory());
-    LocalProcesses processes = new LocalProcesses(config.local());
+    LocalProcesses processes = new LocalProcesses(config.local(), cgroups(config.local().requireCgroups()));
     podman = new PodmanBackend(processes, config.podman().executable());
     ssh = new SshBackend(config.ssh());
     backends.put(Tool.Backend.LOCAL, new LocalBackend(processes));
     backends.put(Tool.Backend.PODMAN, podman);
     backends.put(Tool.Backend.SSH, ssh);
+  }
+
+  private static @Nullable Cgroups cgroups(boolean required) {
+    Cgroups found = Cgroups.find();
+    if (found == null) {
+      String problem = "Tools can't have cgroups of their own: set Delegate=yes in the gateway's systemd unit";
+      if (required) {
+        throw new IllegalStateException(problem);
+      }
+      LOGGER.warn("{}. What a tool starts and detaches at once can outlive it unnoticed", problem);
+    }
+    return found;
   }
 
   private static Thread daemon(Runnable body, String name) {
@@ -390,7 +402,8 @@ public final class TerminalManager implements AutoCloseable {
       TerminalProcess process = backend.start(
               new TerminalBackend.Launch(info.id(), tool, command.args(), command.env(), cols, rows), startup);
       RunningTerminal running =
-          new RunningTerminal(info, process, command.masker(), tool.recording(), recorder, this::ended);
+          new RunningTerminal(info, process, command.masker(), tool.recording(), recorder, config.terminals().killDelay(),
+              this::ended);
       terminals.put(info.id(), running);
       startup.finish();
       starting.remove(info.id());
@@ -704,6 +717,8 @@ public final class TerminalManager implements AutoCloseable {
     running().forEach(RunningTerminal::kill);
     deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(KILL_SECONDS);
     while (!(starting.isEmpty() && running().isEmpty()) && System.nanoTime() < deadline) {
+      // Again, for those where that failed
+      running().forEach(RunningTerminal::kill);
       Thread.sleep(50);
     }
     // The threads of the last ones are about to save them

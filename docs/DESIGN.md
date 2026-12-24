@@ -75,6 +75,7 @@ interface TerminalProcess {
   int waitFor() throws InterruptedException;
   void hangUp();
   void kill();
+  int remaining(); // how many of its processes still run
 }
 ```
 
@@ -323,7 +324,14 @@ stateDiagram-v2
 - A disconnected terminal survives for 2 minutes. A bounded buffer of recent output is replayed on reattach.
 - Only the owner can attach, and only one connection is active at a time.
 - Default limits, the same for all tools: 15 minutes idle, 8 hours total, 5 terminals per user.
-- Termination sends `SIGHUP`, then `SIGKILL` after 5 seconds, to the tool and all its child processes. Over SSH, closing the channel makes the remote server send `SIGHUP`; there is no way to force a remote process to end.
+- Termination sends `SIGHUP`, then `SIGKILL` after 5 seconds, to the tool and all processes it started. If something still runs then, killing is tried again, less and less often.
+- **A terminal owns every process its tool starts.** Putting a process in the background, detaching it from the terminal or making it ignore hangups, as `nohup` does, does not let it outlive the terminal. Work that must continue needs a service or job that is managed separately.
+- **A terminal ends only once everything the tool started has ended.** If the tool ends by itself and leaves processes running, they get 1 second to finish, then the same `SIGHUP` and `SIGKILL`. The terminal still ends with the tool's exit code. If they cannot be killed within another 10 seconds, the gateway gives up: the terminal ends, and the log and the audit entry say how many are left.
+- Once no process is left, the rest of the output is read before the terminal ends. A browser that does not acknowledge it can hold that up for 5 seconds. Then it is disconnected, and the rest goes to the recording and the reconnect buffer. It can connect again.
+- If the output does not end although the tool has, the gateway closes it: after 1 silent second if processes are known to be left, otherwise after 30, and in any case after 60 seconds in all. If output was still arriving, the recording is `INCOMPLETE`.
+- **With cgroups, nothing a tool starts can go unnoticed**, and the kernel kills all of it at once, whatever account it runs as. That needs a cgroup that belongs to the gateway: `Delegate=yes` in its systemd unit. `terminalia.local.require-cgroups` makes the gateway refuse to start without. There are two limits: a tool that runs as the gateway's own account can leave its cgroup, and so can one whose launcher moves it, as `pam_systemd` in sudo's PAM configuration may.
+- Without cgroups, the gateway looks every second for processes below the tool, and in the sessions it began. A process that detaches itself completely within that second is missed, and keeps running.
+- Over SSH, closing the channel makes the remote server send `SIGHUP`; there is no way to force a remote process to end.
 - A tool that has just ended keeps its last output for the same 2 minutes, so a quick one can still be read.
 - **An end that cannot be saved is kept in memory and tried again** until the database takes it, waiting longer after each failure, up to 30 seconds. Its audit entry is saved with it, exactly once, with the time it really ended. If only saving fails, but the database can be read, the gateway meanwhile shows the end from memory. The state of recordings is kept and saved in the same way, but not shown from memory: a recording counts as still being recorded, and cannot be replayed, until its state is saved.
 - Up to 4 such changes are tried at once, so one that takes long does not hold up the others. If all 4 take long, the others wait for longer than their 30 seconds.
@@ -347,7 +355,7 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 | --- | --- |
 | `RECORDING` | The terminal has not ended |
 | `COMPLETE` | All output the gateway received from the tool is on disk |
-| `INCOMPLETE` | It can be replayed, but its end is missing: writing failed, or the gateway stopped unexpectedly |
+| `INCOMPLETE` | It can be replayed, but its end is missing: writing failed, output was cut off, or the gateway stopped unexpectedly |
 | `FAILED` | There is nothing to replay |
 | `UNREADABLE` | A crash interrupted it, and its file cannot be read now, so what it has is not known |
 
@@ -496,4 +504,4 @@ Not yet tested or built:
 4. Which tools come first, and do any of them need free-text arguments?
 5. Is recording mandatory for every tool, and who may watch recordings of other people's terminals?
 6. Galera keeps the database available if a member fails, but the gateway is still a single instance. Is that enough? A terminal lives on one gateway, so running several needs routing to the right one.
-7. Is the gateway Linux-only? The `runAs` and process-group design assumes so.
+7. (Answered) The gateway is for Linux. Elsewhere it may run for development, but following what tools start is only best effort there.
