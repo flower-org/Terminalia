@@ -222,7 +222,7 @@ final class RunningTerminal {
     } catch (RuntimeException e) {
       LOGGER.error("Reading output of {} failed", info.id(), e);
       recordingFailed();
-      process.kill();
+      kill();
     }
     finish();
   }
@@ -342,6 +342,17 @@ final class RunningTerminal {
     return true;
   }
 
+  /** Ends the tool, unless that was done already: with Podman, it also removes the container. */
+  void kill() {
+    synchronized (this) {
+      if (endedAt != null || killed) {
+        return;
+      }
+      killed = true;
+    }
+    process.kill();
+  }
+
   /** Called every second or so: enforces the limits, and writes what's recorded to disk. */
   void tick(com.terminalia.TerminaliaProperties.Terminals limits) {
     TerminationReason due = null;
@@ -351,8 +362,7 @@ final class RunningTerminal {
         return;
       }
       if (reason != null) {
-        kill = !killed && passed(terminatedNanos, limits.killDelay());
-        killed |= kill;
+        kill = passed(terminatedNanos, limits.killDelay());
       } else if (passed(startedNanos, limits.maxDuration())) {
         due = TerminationReason.MAX_DURATION;
       } else if (attachment == null && passed(detachedNanos, limits.detachGrace())) {
@@ -362,7 +372,7 @@ final class RunningTerminal {
       }
     }
     if (kill) {
-      process.kill();
+      kill();
     }
     if (due != null) {
       terminate(due);

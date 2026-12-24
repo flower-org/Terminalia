@@ -1,5 +1,6 @@
 package com.terminalia.terminal;
 
+import static com.terminalia.terminal.TerminalBackend.Cancellation.NEVER;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -7,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.terminalia.TerminaliaProperties;
+import com.terminalia.api.model.TerminationReason;
 import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool;
 import java.io.ByteArrayInputStream;
@@ -14,6 +16,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,6 +28,8 @@ import java.security.KeyPairGenerator;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.apache.sshd.common.config.keys.KeyUtils;
 import org.apache.sshd.common.config.keys.PublicKeyEntry;
 import org.apache.sshd.common.config.keys.writer.openssh.OpenSSHKeyPairResourceWriter;
@@ -78,7 +86,7 @@ class BackendsTest {
     String script = "stty size; env | cut -d= -f1 | sort | tr '\\n' ' '; printf '[%s]\\n' \"$@\"; exit 7";
     List<String> args = new java.util.ArrayList<>(List.of("-c", script, "sh"));
     args.addAll(AWKWARD);
-    TerminalProcess process = backend.start(launch(Tool.Backend.LOCAL, "/bin/sh", args, null, null));
+    TerminalProcess process = backend.start(launch(Tool.Backend.LOCAL, "/bin/sh", args, null, null), NEVER);
     String output = output(process);
     assertTrue(output.startsWith("30 90\r\n"), output);
     assertTrue(output.endsWith(brackets(AWKWARD)), output);
@@ -103,7 +111,7 @@ class BackendsTest {
   void killEndsWhatIgnoresHangingUpAndItsChildren() throws Exception {
     var backend = new LocalBackend(processes(List.of(), true));
     String script = "trap '' HUP; sleep 1000 & echo pid $!; wait; sleep 1000";
-    TerminalProcess process = backend.start(launch(Tool.Backend.LOCAL, "/bin/sh", List.of("-c", script), null, null));
+    TerminalProcess process = backend.start(launch(Tool.Backend.LOCAL, "/bin/sh", List.of("-c", script), null, null), NEVER);
     byte[] buffer = new byte[100];
     int length = process.output().read(buffer);
     long child = Long.parseLong(new String(buffer, 0, length, StandardCharsets.UTF_8).replaceAll("\\D", ""));
@@ -129,7 +137,7 @@ class BackendsTest {
     var backend = new PodmanBackend(processes(List.of(), true), fake.toString());
     var mounts = List.of(new Tool.Mount("/srv/data", "/data", false));
     var installed = new Tool.Container("localhost/installed", "none", mounts, "64m", 10, false);
-    var process = backend.start(launch(Tool.Backend.PODMAN, "/bin/tool", List.of("--flag", "x"), null, installed));
+    var process = backend.start(launch(Tool.Backend.PODMAN, "/bin/tool", List.of("--flag", "x"), null, installed), NEVER);
     List<String> called = output(process).lines().toList();
     assertEquals("run", called.get(0));
     assertFalse(called.toString().contains("token-value"));
@@ -147,7 +155,7 @@ class BackendsTest {
     var error =
         assertThrows(
             IOException.class,
-            () -> backend.start(launch(Tool.Backend.PODMAN, "/bin/tool", List.of(), null, missing)));
+            () -> backend.start(launch(Tool.Backend.PODMAN, "/bin/tool", List.of(), null, missing), NEVER));
     assertTrue(error.getMessage().contains("isn't installed"));
   }
 
@@ -178,20 +186,115 @@ class BackendsTest {
       args.addAll(AWKWARD);
       var launch = launch(Tool.Backend.SSH, "/usr/bin/printf", args, "127.0.0.1:" + server.getPort(), null);
       try (var backend = new SshBackend(config)) {
-        TerminalProcess process = backend.start(launch);
+        TerminalProcess process = backend.start(launch, NEVER);
         assertEquals(brackets(AWKWARD).replace("\r", ""), output(process).replace("\r", ""));
         assertEquals(0, process.waitFor());
       }
 
       Files.writeString(knownHosts, host + PublicKeyEntry.toString(userKey.getPublic()) + "\n");
       try (var backend = new SshBackend(config)) {
-        assertThrows(IOException.class, () -> backend.start(launch));
+        assertThrows(IOException.class, () -> backend.start(launch, NEVER));
       }
       Files.writeString(knownHosts, "");
       try (var backend = new SshBackend(config)) {
-        assertThrows(IOException.class, () -> backend.start(launch));
+        assertThrows(IOException.class, () -> backend.start(launch, NEVER));
       }
     }
+  }
+
+  /** Starts, cancels once that blocks, and expects it to fail long before any timeout. */
+  private static void assertCancelled(TerminalBackend backend, TerminalBackend.Launch launch) throws Exception {
+    Startup startup = new Startup("user");
+    assertTrue(startup.queue(() -> {}));
+    assertTrue(startup.begin());
+    var start = CompletableFuture.supplyAsync(() -> assertThrows(Exception.class, () -> backend.start(launch, startup)));
+    Thread.sleep(500);
+    assertFalse(start.isDone());
+    assertTrue(startup.cancel(TerminationReason.USER_REQUEST));
+    start.get(3, TimeUnit.SECONDS);
+    // Nor does it begin if it's cancelled already
+    assertThrows(IOException.class, () -> backend.start(launch, startup));
+  }
+
+  @Test
+  void cancelsConnectingToAndAuthenticatingWithAnSshHost(@TempDir Path directory) throws Exception {
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(2048);
+    try (var out = Files.newOutputStream(directory.resolve(ME + "@127.0.0.1"))) {
+      OpenSSHKeyPairResourceWriter.INSTANCE.writePrivateKey(generator.generateKeyPair(), "", null, out);
+    }
+    var config = new TerminaliaProperties.Ssh(null, directory, Duration.ofSeconds(60));
+    InetAddress local = InetAddress.getLoopbackAddress();
+    List<Socket> waiting = new java.util.ArrayList<>();
+    try (var backend = new SshBackend(config);
+        ServerSocket silent = new ServerSocket(0, 1, local)) {
+      var launch = launch(Tool.Backend.SSH, "/bin/true", List.of(), "127.0.0.1:" + silent.getLocalPort(), null);
+      // The kernel accepts the connection, but nobody ever answers
+      assertCancelled(backend, launch);
+      // Once its queue is full, it doesn't even do that
+      boolean full = false;
+      while (!full && waiting.size() < 20) {
+        Socket socket = new Socket();
+        waiting.add(socket);
+        try {
+          socket.connect(silent.getLocalSocketAddress(), 300);
+        } catch (SocketTimeoutException e) {
+          full = true;
+        }
+      }
+      assertTrue(full);
+      assertCancelled(backend, launch);
+    } finally {
+      for (Socket socket : waiting) {
+        socket.close();
+      }
+    }
+  }
+
+  @Test
+  void cancelsPodmansCheckAndRunsNothing(@TempDir Path directory) throws Exception {
+    Path fake = directory.resolve("podman");
+    Path ran = directory.resolve("ran");
+    Files.writeString(fake, "#!/bin/sh\n[ \"$1\" = image ] && exec sleep 60\ntouch " + ran + "\n");
+    assertTrue(fake.toFile().setExecutable(true));
+    var container = new Tool.Container("localhost/installed", "none", List.of(), null, null, false);
+    assertCancelled(
+        new PodmanBackend(processes(List.of(), true), fake.toString()),
+        launch(Tool.Backend.PODMAN, "/bin/tool", List.of(), null, container));
+    assertFalse(Files.exists(ran));
+  }
+
+  @Test
+  void aStartupIsCancelledOnceAndOnlyUntilItsOver() {
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    Startup early = new Startup("user");
+    assertTrue(early.cancel(TerminationReason.USER_REQUEST));
+    assertFalse(early.cancel(TerminationReason.GATEWAY_RESTART));
+    assertEquals(0, calls.get());
+    assertFalse(early.queue(calls::incrementAndGet));
+    assertEquals(1, calls.get());
+    assertFalse(early.begin());
+    assertEquals(TerminationReason.USER_REQUEST, early.reason());
+
+    Startup queued = new Startup("user");
+    assertTrue(queued.queue(calls::incrementAndGet));
+    assertTrue(queued.cancel(TerminationReason.USER_DISABLED));
+    assertEquals(2, calls.get());
+    assertFalse(queued.begin());
+
+    Startup waiting = new Startup("user");
+    assertTrue(waiting.queue(() -> {}));
+    assertTrue(waiting.cancelUnlessStarting(TerminationReason.GATEWAY_RESTART));
+    assertFalse(waiting.begin());
+
+    Startup over = new Startup("user");
+    assertTrue(over.queue(calls::incrementAndGet));
+    assertTrue(over.begin());
+    assertFalse(over.cancelUnlessStarting(TerminationReason.GATEWAY_RESTART));
+    assertEquals(null, over.reason());
+    over.finish();
+    assertFalse(over.cancel(TerminationReason.USER_REQUEST));
+    assertEquals(2, calls.get());
   }
 
   @Test

@@ -42,8 +42,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -63,6 +65,9 @@ public final class TerminalManager implements AutoCloseable {
   /** How long a client may have to wait to be told of the end, if the database is slow. */
   private static final int SAVE_SECONDS = 5;
 
+  /** How long shutting down waits for the tools it has killed, and for starts that haven't stopped yet. */
+  private static final int KILL_SECONDS = 2;
+
   private final TerminaliaProperties config;
   private final ToolStore tools;
   private final UserStore users;
@@ -70,9 +75,9 @@ public final class TerminalManager implements AutoCloseable {
   private final Audit audit;
   private final Recordings recordings;
   private final Executor executor;
-  private final Executor launchExecutor;
+  private final ThreadPoolExecutor launchExecutor;
   private final Secrets secrets;
-  private final Map<Tool.Backend, TerminalBackend> backends = new EnumMap<>(Tool.Backend.class);
+  final Map<Tool.Backend, TerminalBackend> backends = new EnumMap<>(Tool.Backend.class);
   private final PodmanBackend podman;
   private final SshBackend ssh;
   private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "terminal-timer"));
@@ -80,10 +85,18 @@ public final class TerminalManager implements AutoCloseable {
   /** By id: the running ones, and those that ended a moment ago, for a client that's about to attach. */
   private final Map<String, RunningTerminal> terminals = new ConcurrentHashMap<>();
 
+  /**
+   * By id: those whose tool doesn't run yet. A start that succeeds is added to the terminals before it's removed here,
+   * so looking here first and there second always finds it.
+   */
+  private final Map<String, Startup> starting = new ConcurrentHashMap<>();
+
   // Guarded by itself
   private final Map<String, Integer> slots = new HashMap<>();
   private volatile boolean started;
   private volatile boolean closing;
+  /** Shutting down has waited long enough: whatever still runs, or starts only now, is killed. */
+  private volatile boolean killing;
 
   public TerminalManager(
       TerminaliaProperties config,
@@ -93,7 +106,7 @@ public final class TerminalManager implements AutoCloseable {
       Audit audit,
       Recordings recordings,
       Executor executor,
-      Executor launchExecutor) {
+      ThreadPoolExecutor launchExecutor) {
     this.config = config;
     this.tools = tools;
     this.users = users;
@@ -210,16 +223,18 @@ public final class TerminalManager implements AutoCloseable {
             tool.host(), commandText, now, recorded ? UUID.randomUUID().toString() : null,
             now.plus(config.recordings().retention()));
 
-    takeSlot(user.id());
+    Startup startup = takeSlot(user.id(), id);
     return store
         .insert(terminal, new Audit.Event(Audit.Type.LAUNCH, Outcome.ALLOWED, user.actor(), id, tool.id(), commandText))
         .whenComplete(
             (ignored, error) -> {
               if (error != null) {
+                startup.finish();
+                starting.remove(id);
                 releaseSlot(user.id());
               }
             })
-        .thenApplyAsync(ignored -> start(terminal, tool, command, cols, rows), launchExecutor)
+        .thenCompose(ignored -> queue(startup, terminal, tool, command, cols, rows))
         .thenCompose(
             running ->
                 // Written before the threads start, so the row's end can't be written first
@@ -227,18 +242,74 @@ public final class TerminalManager implements AutoCloseable {
                     .thenApply(
                         ignored -> {
                           running.start();
-                          if (closing) {
-                            running.terminate(TerminationReason.GATEWAY_RESTART);
+                          if (startup.reason() != null) {
+                            throw cancelled();
                           }
                           return row(running);
                         }));
+  }
+
+  /** Starts it once there's a thread for that, or ends it if it's cancelled while it waits. */
+  private CompletableFuture<RunningTerminal> queue(
+      Startup startup, NewTerminal info, Tool tool, CommandResolver.Resolved command, int cols, int rows) {
+    CompletableFuture<RunningTerminal> result = new CompletableFuture<>();
+    Runnable task =
+        () -> {
+          if (startup.begin()) {
+            try {
+              result.complete(start(startup, info, tool, command, cols, rows));
+            } catch (RuntimeException e) {
+              result.completeExceptionally(e);
+            }
+          }
+        };
+    boolean queued =
+        startup.queue(
+            () -> {
+              // It holds the command and its secrets, and the limits don't count it any more
+              launchExecutor.remove(task);
+              var unused =
+                  endCancelled(startup, info, null)
+                      .whenComplete((ignored, error) -> result.completeExceptionally(cancelled()));
+            });
+    if (queued) {
+      launchExecutor.execute(task);
+      if (startup.reason() != null) {
+        // Cancelled before it was in the queue, perhaps. If a thread has it already, this does nothing
+        launchExecutor.remove(task);
+      }
+    }
+    return result;
+  }
+
+  /** Cleans up after a start that was cancelled before there was a tool. */
+  private CompletableFuture<Void> endCancelled(Startup startup, NewTerminal info, @Nullable Recorder recorder) {
+    TerminationReason reason = java.util.Objects.requireNonNull(startup.reason());
+    releaseSlot(info.userId());
+    if (info.recordingId() != null) {
+      discardRecording(info, recorder);
+    }
+    Audit.Event event =
+        new Audit.Event(
+            Audit.Type.END, Outcome.ALLOWED, Actor.GATEWAY, info.id(), info.toolId(),
+            reason.getValue() + ", before it started");
+    return persist(
+            info.id(),
+            () -> store.ended(info.id(), TerminalState.TERMINATED, reason, null, Instant.now(), null, null, event))
+        // Only now, as shutting down waits for it
+        .whenComplete((ignored, error) -> starting.remove(info.id()));
+  }
+
+  private static ApiException cancelled() {
+    return new ApiException(HttpStatus.CONFLICT, "cancelled", "The terminal was ended while it was starting");
   }
 
   /**
    * Blocks until the tool has started; its output isn't read yet. The slot and the database row are cleaned up if it
    * fails to.
    */
-  private RunningTerminal start(NewTerminal info, Tool tool, CommandResolver.Resolved command, int cols, int rows) {
+  private RunningTerminal start(
+      Startup startup, NewTerminal info, Tool tool, CommandResolver.Resolved command, int cols, int rows) {
     Recorder recorder = null;
     String recordingId = info.recordingId();
     try {
@@ -257,12 +328,29 @@ public final class TerminalManager implements AutoCloseable {
       }
       TerminalBackend backend = java.util.Objects.requireNonNull(backends.get(tool.backend()));
       TerminalProcess process = backend.start(
-              new TerminalBackend.Launch(info.id(), tool, command.args(), command.env(), cols, rows));
+              new TerminalBackend.Launch(info.id(), tool, command.args(), command.env(), cols, rows), startup);
       RunningTerminal running =
           new RunningTerminal(info, process, command.masker(), tool.recording(), recorder, this::ended);
       terminals.put(info.id(), running);
+      startup.finish();
+      starting.remove(info.id());
+      TerminationReason cancelled = startup.reason();
+      if (cancelled != null) {
+        // Too late to not start it, so it ends like any other
+        running.terminate(cancelled);
+      }
+      if (killing) {
+        running.kill();
+      }
       return running;
     } catch (IOException | RuntimeException e) {
+      startup.finish();
+      if (startup.reason() != null) {
+        LOGGER.debug("Start of terminal {} was cancelled", info.id());
+        var unused = endCancelled(startup, info, recorder);
+        throw cancelled();
+      }
+      starting.remove(info.id());
       // The message may quote the command. Its cause isn't logged, as it can't be masked
       String message = command.masker().mask(String.valueOf(e));
       LOGGER.error("Tool {} failed to start: {}", tool.id(), message);
@@ -317,7 +405,8 @@ public final class TerminalManager implements AutoCloseable {
             });
   }
 
-  private void takeSlot(String userId) {
+  /** Also registers the start, so shutting down either refuses it here or finds it. */
+  private Startup takeSlot(String userId, String terminalId) {
     synchronized (slots) {
       if (closing || !started) {
         throw new ApiException(
@@ -334,6 +423,9 @@ public final class TerminalManager implements AutoCloseable {
             HttpStatus.TOO_MANY_REQUESTS, "gateway_full", "The gateway is running as many terminals as it can");
       }
       slots.put(userId, own + 1);
+      Startup startup = new Startup(userId);
+      starting.put(terminalId, startup);
+      return startup;
     }
   }
 
@@ -383,21 +475,31 @@ public final class TerminalManager implements AutoCloseable {
 
   private void endThoseOfDisabledUsers() {
     Set<String> owners = running().stream().map(t -> t.info.userId()).collect(Collectors.toSet());
+    starting.values().forEach(s -> owners.add(s.userId));
     if (owners.isEmpty()) {
       return;
     }
     users
         .disabled(owners)
         .thenAccept(
-            disabled ->
-                running().stream()
-                    .filter(t -> disabled.contains(t.info.userId()))
-                    .forEach(t -> t.terminate(TerminationReason.USER_DISABLED)))
+            disabled -> {
+              cancelStarts(s -> disabled.contains(s.userId), TerminationReason.USER_DISABLED);
+              running().stream()
+                  .filter(t -> disabled.contains(t.info.userId()))
+                  .forEach(t -> t.terminate(TerminationReason.USER_DISABLED));
+            })
         .exceptionally(
             error -> {
               LOGGER.warn("Couldn't check for disabled users", error);
               return null;
             });
+  }
+
+  private void cancelStarts(Predicate<Startup> which, TerminationReason why) {
+    List<Startup> startups = starting.values().stream().filter(which).toList();
+    // First those in the queue: a thread that an aborted start frees would begin with the next of them
+    startups.forEach(s -> s.cancelUnlessStarting(why));
+    startups.forEach(s -> s.cancel(why));
   }
 
   private void startDeletingExpiredRecordings() {
@@ -487,15 +589,20 @@ public final class TerminalManager implements AutoCloseable {
         t.recorder() == null ? null : info.recordingId());
   }
 
-  /** Asks the terminal to end, and returns without waiting for that. */
+  /** Asks the terminal to end, also if it's still starting, and returns without waiting for that. */
   public CompletableFuture<TerminalRow> terminate(User user, String id) {
     return get(user, id)
         .thenApplyAsync(
             row -> {
-              RunningTerminal running = terminals.get(id);
-              boolean own = row.userId().equals(user.id());
-              if (running != null
-                  && running.terminate(own ? TerminationReason.USER_REQUEST : TerminationReason.ADMIN_REQUEST)) {
+              TerminationReason why =
+                  row.userId().equals(user.id()) ? TerminationReason.USER_REQUEST : TerminationReason.ADMIN_REQUEST;
+              Startup startup = starting.get(id);
+              boolean ends = startup != null && startup.cancel(why);
+              if (!ends) {
+                RunningTerminal running = terminals.get(id);
+                ends = running != null && running.terminate(why);
+              }
+              if (ends) {
                 audit.record(
                     new Audit.Event(Audit.Type.TERMINATE, Outcome.ALLOWED, user.actor(), id, row.toolId(), null));
               }
@@ -522,20 +629,28 @@ public final class TerminalManager implements AutoCloseable {
     audit.record(new Audit.Event(Audit.Type.DETACH, Outcome.ALLOWED, user.actor(), id, null, null));
   }
 
-  /** Ends all terminals, and waits a moment for that. */
+  /** Ends all terminals: asks them to first, and after a moment kills those that are left. */
   @Override
   public void close() throws InterruptedException {
     synchronized (slots) {
       closing = true;
     }
     timer.shutdownNow();
+    cancelStarts(s -> true, TerminationReason.GATEWAY_RESTART);
     running().forEach(t -> t.terminate(TerminationReason.GATEWAY_RESTART));
     long deadline = System.nanoTime() + config.terminals().killDelay().toNanos();
-    while (!running().isEmpty() && System.nanoTime() < deadline) {
+    while (!(starting.isEmpty() && running().isEmpty()) && System.nanoTime() < deadline) {
       Thread.sleep(50);
     }
-    running().forEach(t -> t.tick(config.terminals()));
-    Thread.sleep(running().isEmpty() ? 100 : 500);
+    // Set first: a tool that starts now is either found here, or finds this
+    killing = true;
+    running().forEach(RunningTerminal::kill);
+    deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(KILL_SECONDS);
+    while (!(starting.isEmpty() && running().isEmpty()) && System.nanoTime() < deadline) {
+      Thread.sleep(50);
+    }
+    // For the last ones to be saved
+    Thread.sleep(100);
     ssh.close();
   }
 }

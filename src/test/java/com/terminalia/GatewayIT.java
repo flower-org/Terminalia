@@ -15,11 +15,14 @@ import com.terminalia.db.UserStore;
 import com.terminalia.recording.FailingFile;
 import com.terminalia.recording.Recordings;
 import com.terminalia.terminal.TerminalManager;
+import com.terminalia.terminal.TestBackends;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Tool;
 import io.vertx.sqlclient.Tuple;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -36,8 +39,12 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.CountDownLatch;
+import java.util.stream.Collectors;
+import java.util.Set;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -49,12 +56,15 @@ import javax.net.ssl.TrustManagerFactory;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.JsonNode;
@@ -87,6 +97,8 @@ class GatewayIT {
         - { id: leaky, runAs: "@ME@", executable: /usr/bin/env, env: { API_TOKEN: "{secret:demo-token}" } }
         - { id: login, runAs: "@ME@", executable: /bin/echo, args: ["using {token}"], params: { token: { type: string, sensitive: true } } }
         - { id: casual, runAs: "@ME@", executable: /bin/echo, args: [hello], recording: best_effort }
+        - { id: silent, backend: ssh, host: "127.0.0.1:@PORT@", remoteUser: tester, executable: /bin/true }
+        - { id: marker, runAs: "@ME@", executable: /usr/bin/touch, args: ["@MARKER@"] }
         - { id: secret, runAs: "@ME@", executable: /bin/true }
       permissions:
         - { role: staff, tool: cat }
@@ -97,11 +109,17 @@ class GatewayIT {
         - { role: staff, tool: leaky }
         - { role: staff, tool: login }
         - { role: staff, tool: casual }
+        - { role: staff, tool: silent }
+        - { role: staff, tool: marker }
         - { role: admin, tool: secret }
       """
           .replace("@ME@", System.getProperty("user.name"));
 
   @TempDir static Path directory;
+  /** Connections to it succeed, but it never says anything: a tool there keeps starting until it's cancelled. */
+  private static ServerSocket silent;
+  private static Path marker;
+  private static String tools;
   private static ConfigurableApplicationContext context;
   private static String authority;
   private static HttpClient alice;
@@ -117,6 +135,14 @@ class GatewayIT {
     Path certificates = directory.resolve("dev");
     Process setup = new ProcessBuilder("scripts/dev-setup.sh", certificates.toString()).inheritIO().start();
     assertEquals(0, setup.waitFor());
+    silent = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+    marker = directory.resolve("marker");
+    tools = TOOLS.replace("@PORT@", "" + silent.getLocalPort()).replace("@MARKER@", marker.toString());
+    Path keys = Files.createDirectory(directory.resolve("ssh"));
+    assertEquals(
+        0,
+        new ProcessBuilder("openssl", "genrsa", "-traditional", "-out", keys.resolve("tester@127.0.0.1").toString(), "2048")
+            .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor());
     List<String> settings =
         new ArrayList<>(
             List.of(
@@ -127,6 +153,8 @@ class GatewayIT {
                 "terminalia.database.password=" + env("PASSWORD", "terminalia"),
                 "terminalia.database.create-schema=true",
                 "terminalia.local.allow-gateway-account=true",
+                "terminalia.ssh.connect-timeout=40s",
+                "terminalia.ssh.key-directory=" + keys,
                 "terminalia.terminals.detach-grace=3s",
                 "terminalia.terminals.kill-delay=1s",
                 "terminalia.terminals.max-per-user=3",
@@ -138,14 +166,22 @@ class GatewayIT {
     context =
         new SpringApplicationBuilder(TerminaliaApplication.class)
             .run(settings.stream().map(s -> "--" + s).toArray(String[]::new));
-    importTools(TOOLS);
+    importTools(tools);
     authority = "localhost:" + context.getEnvironment().getProperty("local.server.port");
     alice = client(certificates, "alice");
     bob = client(certificates, "bob");
   }
 
+  @BeforeEach
+  void deleteMarker() throws IOException {
+    Files.deleteIfExists(marker);
+  }
+
   @AfterAll
-  static void stop() {
+  static void stop() throws IOException {
+    if (silent != null) {
+      silent.close();
+    }
     if (context != null) {
       context.close();
     }
@@ -462,7 +498,7 @@ class GatewayIT {
   @Test
   void neitherOffersNorRunsStoredToolsThatWouldShowSensitiveValues() throws Exception {
     Tool login =
-        ImportFile.parse(TOOLS).tools().stream().filter(t -> t.id().equals("login")).findFirst().orElseThrow();
+        ImportFile.parse(tools).tools().stream().filter(t -> t.id().equals("login")).findFirst().orElseThrow();
     String good = Json.write(login);
     String limits = "{\"token\":{\"values\":[\"dummy-value\"]}}";
     Map<String, List<String>> stored =
@@ -506,7 +542,7 @@ class GatewayIT {
         }
       }
     } finally {
-      importTools(TOOLS);
+      importTools(tools);
     }
   }
 
@@ -564,14 +600,14 @@ class GatewayIT {
     }
     assertEquals(429, post(bob, "cat", "{}").statusCode());
     try {
-      importTools(TOOLS.replace("displayName: Bob,", "displayName: Bob, enabled: false,"));
+      importTools(tools.replace("displayName: Bob,", "displayName: Bob, enabled: false,"));
       assertEquals(403, send(bob, "GET", "/api/v1/me", null, false).statusCode());
       for (Browser browser : browsers) {
         assertEquals(1000, browser.closed.get(15, TimeUnit.SECONDS));
       }
       assertEquals("USER_DISABLED", get(alice, "/terminals/" + last).get("terminationReason").asString());
     } finally {
-      importTools(TOOLS);
+      importTools(tools);
     }
     assertEquals(200, send(bob, "GET", "/api/v1/me", null, false).statusCode());
   }
@@ -589,7 +625,7 @@ class GatewayIT {
             c.identity(), c.database(), c.terminals(), c.local(), c.ssh(), c.podman(), c.secrets(), expiring);
     String userId = get(bob, "/me").get("id").asString();
     var user = new TerminalManager.User(userId, false, new Audit.Actor(userId, null, null));
-    ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+    var worker = (ThreadPoolExecutor) Executors.newFixedThreadPool(1, r -> {
       Thread thread = new Thread(r, "only-worker");
       thread.setDaemon(true);
       return thread;
@@ -619,6 +655,9 @@ class GatewayIT {
     }
   }
 
+  /** Of the manager that a {@link ManagerTest} runs with. */
+  private static ThreadPoolExecutor launchers;
+
   private interface ManagerTest {
     void run(TerminalManager manager, TerminalManager.User user, TerminalStore store) throws Exception;
   }
@@ -629,10 +668,20 @@ class GatewayIT {
   }
 
   private static void withRecordings(@Nullable String key, String failing, ManagerTest test) throws Exception {
+    withManager(key, failing, 4, test);
+  }
+
+  private static void withLaunchThreads(int threads, ManagerTest test) throws Exception {
+    withManager(context.getBean(TerminaliaProperties.class).recordings().key(), "never", threads, test);
+  }
+
+  private static void withManager(@Nullable String key, String failing, int launchThreads, ManagerTest test)
+      throws Exception {
     TerminaliaProperties config = context.getBean(TerminaliaProperties.class);
     var files = new TerminaliaProperties.Recordings(config.recordings().directory(), key, config.recordings().retention());
     String userId = get(bob, "/me").get("id").asString();
     ExecutorService workers = Executors.newFixedThreadPool(4);
+    launchers = (ThreadPoolExecutor) Executors.newFixedThreadPool(launchThreads);
     try (Database database = new Database(config.database(), workers)) {
       var store = new TerminalStore(database);
       var recordings =
@@ -640,11 +689,12 @@ class GatewayIT {
       try (var manager =
           new TerminalManager(
               config, new ToolStore(database), new UserStore(database), store, new Audit(database), recordings, workers,
-              workers)) {
+              launchers)) {
         manager.start();
         test.run(manager, new TerminalManager.User(userId, false, new Audit.Actor(userId, null, null)), store);
       }
     } finally {
+      launchers.shutdown();
       workers.shutdown();
     }
   }
@@ -746,6 +796,190 @@ class GatewayIT {
 
   private static Path fileOf(String terminal) {
     return directory.resolve("recordings").resolve(recordingOf(terminal) + ".cast.enc");
+  }
+
+  /** The id of the user's terminal of {@code tool} that hasn't ended. */
+  private static String unfinished(String tool) throws Exception {
+    String sql = "SELECT id FROM terminals WHERE tool_id = ? AND ended_at IS NULL";
+    await(tool + " is there", () -> strings(sql, tool).size() == 1);
+    return strings(sql, tool).get(0);
+  }
+
+  private static void assertCancelled(CompletableFuture<?> launch, String id, String reason, String audited)
+      throws Exception {
+    var error = assertThrows(ExecutionException.class, () -> launch.get(5, TimeUnit.SECONDS));
+    assertTrue(String.valueOf(error.getMessage()).contains("ended while it was starting"), error.getMessage());
+    await("it's over", () -> strings("SELECT 1 FROM terminals WHERE id = ? AND ended_at IS NOT NULL", id).size() == 1);
+    assertEquals(List.of("TERMINATED"), strings("SELECT state FROM terminals WHERE id = ?", id));
+    assertEquals(List.of(reason), strings("SELECT termination_reason FROM terminals WHERE id = ?", id));
+    assertEquals(
+        List.of(audited), strings("SELECT details FROM audit_events WHERE terminal_id = ? AND event_type = 'END'", id));
+  }
+
+  /** Without the recovery of other tests' recordings, whose tasks are those of a CompletableFuture. */
+  private static List<Runnable> queuedLaunches() {
+    return launchers.getQueue().stream()
+        .filter(task -> task.getClass().getName().startsWith(TerminalManager.class.getName()))
+        .toList();
+  }
+
+  @Test
+  void cancelsQueuedAndBlockedLaunches() throws Exception {
+    withLaunchThreads(
+        1,
+        (manager, user, store) -> {
+          var blocked = manager.launch(user, "silent", Map.of(), 80, 24);
+          String blockedId = unfinished("silent");
+          // More often than the limit of 3 allows at once
+          for (int i = 0; i < 4; i++) {
+            var queued = manager.launch(user, "marker", Map.of(), 80, 24);
+            String id = unfinished("marker");
+            await("it's queued", () -> queuedLaunches().size() == 1);
+            manager.terminate(user, id).get(5, TimeUnit.SECONDS);
+            assertCancelled(queued, id, "USER_REQUEST", "USER_REQUEST, before it started");
+            await("its recording is gone", () -> strings("SELECT 1 FROM recordings WHERE terminal_id = ?", id).isEmpty());
+          }
+          assertFalse(blocked.isDone());
+          // They'd keep their commands and secrets in memory until a thread gets to them
+          assertEquals(List.of(), queuedLaunches());
+          manager.terminate(user, blockedId).get(5, TimeUnit.SECONDS);
+          assertCancelled(blocked, blockedId, "USER_REQUEST", "USER_REQUEST, before it started");
+
+          // The only thread is free again, and has skipped the cancelled ones
+          String later = manager.launch(user, "casual", Map.of(), 80, 24).get(10, TimeUnit.SECONDS).id();
+          awaitRecording(later, "COMPLETE");
+          assertFalse(Files.exists(marker));
+          manager.launch(user, "marker", Map.of(), 80, 24).get(10, TimeUnit.SECONDS);
+          await("the tool runs if it isn't cancelled", () -> Files.exists(marker));
+          Files.delete(marker);
+        });
+  }
+
+  @Test
+  void anAdministratorCancelsAStartOverHttp() throws Exception {
+    var launch =
+        CompletableFuture.supplyAsync(
+            () -> {
+              try {
+                return post(bob, "silent", "{}");
+              } catch (Exception e) {
+                throw new IllegalStateException(e);
+              }
+            });
+    String id = unfinished("silent");
+    assertEquals("STARTING", state(id));
+    assertTrue(get(bob, "/terminals?state=STARTING").toString().contains(id));
+    Thread.sleep(300);
+    terminate(alice, id);
+    HttpResponse<String> response = launch.get(5, TimeUnit.SECONDS);
+    assertEquals(409, response.statusCode(), response.body());
+    assertEquals("cancelled", Json.MAPPER.readTree(response.body()).get("code").asString());
+    await("it's over", () -> state(id).equals("TERMINATED"));
+    assertEquals("ADMIN_REQUEST", get(bob, "/terminals/" + id).get("terminationReason").asString());
+    // Again changes nothing
+    terminate(alice, id);
+    assertEquals("ADMIN_REQUEST", get(bob, "/terminals/" + id).get("terminationReason").asString());
+  }
+
+  /** Repeated, as the order in which they're cancelled differs: a queued one must not start once a thread is free. */
+  @RepeatedTest(4)
+  void shuttingDownCancelsQueuedAndBlockedLaunches() throws Exception {
+    List<CompletableFuture<?>> launches = new ArrayList<>();
+    List<String> ids = new ArrayList<>();
+    long[] closing = new long[1];
+    withLaunchThreads(
+        1,
+        (manager, user, store) -> {
+          for (String tool : List.of("silent", "marker")) {
+            launches.add(manager.launch(user, tool, Map.of(), 80, 24));
+            ids.add(unfinished(tool));
+          }
+          Thread.sleep(300);
+          closing[0] = System.nanoTime();
+        });
+    assertTrue(System.nanoTime() - closing[0] < TimeUnit.SECONDS.toNanos(5));
+    for (int i = 0; i < 2; i++) {
+      assertCancelled(launches.get(i), ids.get(i), "GATEWAY_RESTART", "GATEWAY_RESTART, before it started");
+    }
+    assertFalse(Files.exists(marker));
+  }
+
+  @Test
+  void disablingAUserCancelsTheirLaunches() throws Exception {
+    withLaunchThreads(
+        1,
+        (manager, user, store) -> {
+          var blocked = manager.launch(user, "silent", Map.of(), 80, 24);
+          String blockedId = unfinished("silent");
+          var queued = manager.launch(user, "marker", Map.of(), 80, 24);
+          String queuedId = unfinished("marker");
+          strings("UPDATE users SET enabled = 0 WHERE id = ?", user.id());
+          try {
+            await("they're over", () -> blocked.isDone() && queued.isDone());
+          } finally {
+            strings("UPDATE users SET enabled = 1 WHERE id = ?", user.id());
+          }
+          assertCancelled(blocked, blockedId, "USER_DISABLED", "USER_DISABLED, before it started");
+          assertCancelled(queued, queuedId, "USER_DISABLED", "USER_DISABLED, before it started");
+          assertFalse(Files.exists(marker));
+        });
+  }
+
+  /**
+   * The tool ignores being asked to end, and the gateway only waits for 1 second. One that starts late in that second
+   * hasn't had that long itself, and another only starts after it.
+   */
+  @ParameterizedTest
+  @ValueSource(ints = {700, 1400})
+  void shuttingDownKillsAToolThatStartsMeanwhile(int startsAfterMillis) throws Exception {
+    List<ProcessHandle> started = new java.util.concurrent.CopyOnWriteArrayList<>();
+    CountDownLatch closing = new CountDownLatch(1);
+    withLaunchThreads(
+        1,
+        (manager, user, store) -> {
+          Set<ProcessHandle> before = ProcessHandle.current().children().collect(Collectors.toSet());
+          TestBackends.onceStarted(
+              manager,
+              () -> {
+                ProcessHandle.current().children().filter(p -> !before.contains(p)).forEach(started::add);
+                try {
+                  closing.await();
+                  Thread.sleep(startsAfterMillis);
+                } catch (InterruptedException e) {
+                  throw new IllegalStateException(e);
+                }
+              });
+          var launch = manager.launch(user, "stubborn", Map.of(), 80, 24);
+          await("it runs", () -> !started.isEmpty());
+          assertFalse(launch.isDone());
+          closing.countDown();
+        });
+    try {
+      assertEquals(List.of(), started.stream().filter(ProcessHandle::isAlive).toList());
+    } finally {
+      started.forEach(ProcessHandle::destroyForcibly);
+    }
+  }
+
+  /** Too late to stop the start: the tool runs already, and even ignores being asked to end. */
+  @Test
+  void endsAToolThatStartsWhileItIsCancelled() throws Exception {
+    withLaunchThreads(
+        1,
+        (manager, user, store) -> {
+          TestBackends.onceStarted(
+              manager,
+              () -> {
+                try {
+                  manager.terminate(user, unfinished("stubborn")).get(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                  throw new IllegalStateException(e);
+                }
+              });
+          var launch = manager.launch(user, "stubborn", Map.of(), 80, 24);
+          String id = unfinished("stubborn");
+          assertCancelled(launch, id, "USER_REQUEST", "USER_REQUEST");
+        });
   }
 
   @Test

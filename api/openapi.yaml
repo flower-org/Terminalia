@@ -119,6 +119,11 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: The terminal was terminated while it was starting
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
         "429":
           description: The caller has reached their limit of running terminals
           content:
@@ -153,7 +158,8 @@ paths:
       summary: Terminate a terminal
       description: >
         Sends SIGHUP, then SIGKILL if the process is still running after a short
-        wait. Responds without waiting for the process to exit. Terminating a
+        wait. A terminal that is still starting is cancelled. Responds without
+        waiting for the process to exit or the start to stop. Terminating a
         terminal that has already ended changes nothing and also returns 202.
       responses:
         "202":

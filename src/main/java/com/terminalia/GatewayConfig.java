@@ -29,11 +29,11 @@ public class GatewayConfig {
 
   /** Starts tools, which may block for long. */
   @Bean(destroyMethod = "shutdown")
-  ExecutorService launchExecutor() {
+  ThreadPoolExecutor launchExecutor() {
     return executor(32);
   }
 
-  private static ExecutorService executor(int threads) {
+  private static ThreadPoolExecutor executor(int threads) {
     // The queue is unbounded, so the maximum number of threads would never be used if it were higher
     ThreadPoolExecutor executor =
         new ThreadPoolExecutor(threads, threads, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
@@ -93,7 +93,7 @@ public class GatewayConfig {
       Audit audit,
       Recordings recordings,
       ExecutorService workExecutor,
-      ExecutorService launchExecutor) {
+      ThreadPoolExecutor launchExecutor) {
     return new TerminalManager(
         config, tools, users, store, audit, recordings, workExecutor, launchExecutor);
   }

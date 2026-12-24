@@ -58,6 +58,8 @@ async function launch(tool, form, button) {
   button.disabled = true;
   form.querySelectorAll('[data-field]').forEach((e) => (e.textContent = ''));
   showError(null);
+  // One that takes long is in the list, where it can be ended
+  const slow = setInterval(refresh, 2000);
   try {
     const response = await call('POST', '/terminals', {
       toolId: tool.id,
@@ -70,6 +72,7 @@ async function launch(tool, form, button) {
     await refresh();
   } catch (error) {
     tab?.close();
+    refresh();
     const elsewhere = (error.fields ?? []).filter(({ field: name, message }) => {
       const target = [...form.querySelectorAll('[data-field]')].find((e) => e.dataset.field === name);
       if (target) target.textContent = message;
@@ -77,6 +80,7 @@ async function launch(tool, form, button) {
     });
     if (!error.fields?.length || elsewhere.length) showError(error);
   } finally {
+    clearInterval(slow);
     button.disabled = false;
   }
 }
@@ -117,7 +121,8 @@ function runningItem(terminal) {
       showError(error);
     }
   });
-  const state = terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
+  const starting = terminal.state === 'STARTING';
+  const state = starting ? 'still starting' : terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
   return element(
     'li',
     { className: 'row' },
@@ -130,7 +135,7 @@ function runningItem(terminal) {
     element(
       'div',
       { className: 'actions' },
-      element('a', { className: 'button', href: `/terminals/${terminal.id}`, target: '_blank', textContent: 'Open' }),
+      starting ? null : element('a', { className: 'button', href: `/terminals/${terminal.id}`, target: '_blank', textContent: 'Open' }),
       end,
     ),
   );

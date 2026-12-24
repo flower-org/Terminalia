@@ -13,11 +13,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.jspecify.annotations.Nullable;
 
 /** Runs commands on this host as other accounts, through the launcher. */
 final class LocalProcesses {
@@ -76,14 +80,30 @@ final class LocalProcesses {
 
   /** Runs {@code command} without a terminal, e.g. to clean up, and returns what it printed. */
   String run(String runAs, List<String> command) throws IOException, InterruptedException {
+    return run(runAs, command, TerminalBackend.Cancellation.NEVER);
+  }
+
+  String run(String runAs, List<String> command, TerminalBackend.Cancellation cancellation)
+      throws IOException, InterruptedException {
+    CompletableFuture<@Nullable Void> cancelled = new CompletableFuture<>();
+    cancellation.onCancel(() -> cancelled.complete(null));
     ProcessBuilder builder = new ProcessBuilder(as(runAs, List.of(), command)).redirectErrorStream(true);
     builder.environment().clear();
     builder.environment().putAll(environment());
     Process process = builder.start();
     process.getOutputStream().close();
-    if (!process.waitFor(30, TimeUnit.SECONDS)) {
+    try {
+      CompletableFuture.anyOf(process.onExit(), cancelled).get(30, TimeUnit.SECONDS);
+    } catch (TimeoutException e) {
       process.destroyForcibly();
-      throw new IOException("Timed out: " + command);
+      throw new IOException("Timed out: " + command, e);
+    } catch (ExecutionException e) {
+      throw new IOException(e);
+    }
+    if (process.isAlive()) {
+      // This can't end what the launcher runs as another account, but nothing waits for that
+      process.destroyForcibly();
+      throw new IOException("Cancelled: " + command);
     }
     String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
     if (process.exitValue() != 0) {

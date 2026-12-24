@@ -305,6 +305,7 @@ stateDiagram-v2
     [*] --> STARTING: launch authorized
     STARTING --> RUNNING: process started
     STARTING --> FAILED: start error
+    STARTING --> TERMINATED: cancelled
     RUNNING --> DETACHED: browser disconnects
     DETACHED --> RUNNING: reattach
     RUNNING --> EXITED: process exits
@@ -316,13 +317,15 @@ stateDiagram-v2
     TERMINATED --> [*]
 ```
 
+- **A terminal can be ended while it is starting**, by its user, an administrator, disabling the user, or stopping the gateway. One that waits for its turn never starts. One that is starting is aborted, for example by closing the SSH connection. If the tool starts nevertheless, it is ended at once. The request that launched it gets a `409`.
+- A start that is being aborted still counts towards the limits until it has stopped, so repeated launches cannot use up all threads.
 - A new terminal is detached until its first WebSocket connects.
 - A disconnected terminal survives for 2 minutes. A bounded buffer of recent output is replayed on reattach.
 - Only the owner can attach, and only one connection is active at a time.
 - Default limits, the same for all tools: 15 minutes idle, 8 hours total, 5 terminals per user.
 - Termination sends `SIGHUP`, then `SIGKILL` after 5 seconds, to the tool and all its child processes. Over SSH, closing the channel makes the remote server send `SIGHUP`; there is no way to force a remote process to end.
 - A tool that has just ended keeps its last output for the same 2 minutes, so a quick one can still be read.
-- Terminals do not survive a gateway restart. Stopping the gateway ends them. After a crash, the next start marks them terminated; the kernel hangs up their PTYs when the gateway dies.
+- Terminals do not survive a gateway restart. Stopping the gateway asks them to end, and after 5 seconds kills those that are left, including a tool that only finishes starting then. After a crash, the next start marks them terminated; the kernel hangs up their PTYs when the gateway dies.
 
 ## Recording and replay
 

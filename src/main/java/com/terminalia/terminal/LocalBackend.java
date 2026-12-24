@@ -14,7 +14,8 @@ final class LocalBackend implements TerminalBackend {
   }
 
   @Override
-  public TerminalProcess start(Launch launch) throws IOException {
+  public TerminalProcess start(Launch launch, Cancellation cancellation) throws IOException {
+    cancellation.check();
     List<String> command = new ArrayList<>();
     command.add(Objects.requireNonNull(launch.tool().executable()));
     command.addAll(launch.args());

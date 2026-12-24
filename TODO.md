@@ -28,6 +28,11 @@ Users, roles, tools and permissions will be managed in the browser and live only
       such a recording can be marked complete
 - [ ] Add the first real tool
 
+## Browser
+
+- [ ] The new tab stays blank while a tool is starting: show what it waits for there, with a Cancel button
+- [ ] Refresh the list with one timer for all starting tools, and not while a refresh is still running
+
 ## Database
 
 - [ ] Test on a Galera cluster: conflicts, a member failing, reads right after writes

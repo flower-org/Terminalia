@@ -28,17 +28,19 @@ final class PodmanBackend implements TerminalBackend {
   }
 
   @Override
-  public TerminalProcess start(Launch launch) throws IOException {
+  public TerminalProcess start(Launch launch, Cancellation cancellation) throws IOException {
     String runAs = launch.tool().runAs();
     String image = Objects.requireNonNull(launch.tool().container()).image();
     try {
-      processes.run(runAs, List.of(podman, "image", "exists", image));
+      processes.run(runAs, List.of(podman, "image", "exists", image), cancellation);
     } catch (IOException e) {
+      cancellation.check();
       throw new IOException("Image " + image + " isn't installed for " + runAs, e);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IOException(e);
     }
+    cancellation.check();
     // Killing podman's processes leaves the container running, so it's removed too
     return processes.start(
         runAs,

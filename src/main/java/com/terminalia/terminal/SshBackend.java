@@ -16,6 +16,7 @@ import org.apache.sshd.client.SshClient;
 import org.apache.sshd.client.channel.ChannelExec;
 import org.apache.sshd.client.channel.ClientChannelEvent;
 import org.apache.sshd.client.config.hosts.HostConfigEntryResolver;
+import org.apache.sshd.client.future.ConnectFuture;
 import org.apache.sshd.client.keyverifier.KnownHostsServerKeyVerifier;
 import org.apache.sshd.client.keyverifier.RejectAllServerKeyVerifier;
 import org.apache.sshd.client.session.ClientSession;
@@ -45,15 +46,32 @@ final class SshBackend implements TerminalBackend, AutoCloseable {
   }
 
   @Override
-  public TerminalProcess start(Launch launch) throws IOException {
+  public TerminalProcess start(Launch launch, Cancellation cancellation) throws IOException {
     Tool tool = launch.tool();
     String target = Objects.requireNonNull(tool.host());
     int colon = target.lastIndexOf(':');
     String host = colon < 0 ? target : target.substring(0, colon);
     int port = colon < 0 ? 22 : Integer.parseInt(target.substring(colon + 1));
-    ClientSession session =
-        client.connect(tool.runAs(), host, port).verify(config.connectTimeout()).getSession();
+    cancellation.check();
+    ConnectFuture connecting = client.connect(tool.runAs(), host, port);
+    ClientSession session;
     try {
+      cancellation.onCancel(connecting::cancel);
+      session = connecting.verify(config.connectTimeout()).getSession();
+    } catch (IOException | RuntimeException e) {
+      connecting.cancel();
+      // It may have connected at the last moment
+      connecting.addListener(
+          done -> {
+            if (done.isConnected()) {
+              done.getSession().close(true);
+            }
+          });
+      throw e;
+    }
+    try {
+      // Fails whatever waits for the session: the authentication, and opening the channel
+      cancellation.onCancel(() -> session.close(true));
       new FileKeyPairProvider(key(tool.runAs(), host)).loadKeys(session).forEach(session::addPublicKeyIdentity);
       session.auth().verify(config.connectTimeout());
       List<String> command = new ArrayList<>();
