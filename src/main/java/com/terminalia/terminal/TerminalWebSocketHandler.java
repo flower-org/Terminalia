@@ -1,6 +1,7 @@
 package com.terminalia.terminal;
 
 import com.terminalia.api.model.TerminalState;
+import com.terminalia.api.model.TerminationReason;
 import com.terminalia.db.Json;
 import com.terminalia.security.AppUser;
 import java.io.IOException;
@@ -72,10 +73,14 @@ public final class TerminalWebSocketHandler extends AbstractWebSocketHandler {
     }
 
     @Override
-    public void ended(TerminalState state, @Nullable Integer exitCode) throws IOException {
+    public void ended(TerminalState state, @Nullable TerminationReason reason, @Nullable Integer exitCode)
+        throws IOException {
       Map<String, Object> message = new LinkedHashMap<>();
       message.put("type", "exit");
       message.put("state", state.getValue());
+      if (reason != null) {
+        message.put("terminationReason", reason.getValue());
+      }
       if (exitCode != null) {
         message.put("exitCode", exitCode);
       }

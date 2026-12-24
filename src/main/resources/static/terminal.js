@@ -29,9 +29,26 @@ function finish(message) {
   terminal.options.cursorBlink = false;
 }
 
-function describeEnd({ state, exitCode }) {
+const REASONS = {
+  USER_REQUEST: 'Ended at your request',
+  ADMIN_REQUEST: 'Ended by an administrator',
+  IDLE_TIMEOUT: 'Ended because nothing happened for too long',
+  MAX_DURATION: 'Ended because it reached the maximum duration',
+  DETACH_TIMEOUT: "Ended because it wasn't open in any tab for too long",
+  USER_DISABLED: 'Ended because your account was disabled',
+  RECORDING_FAILED: "Ended because it couldn't be recorded completely",
+  GATEWAY_RESTART: 'Ended because the gateway was stopped or restarted',
+};
+
+function describeEnd({ state, exitCode, terminationReason }) {
   if (state === 'EXITED') return `Finished with exit code ${exitCode}`;
-  return state === 'FAILED' ? 'Could not be started' : 'Ended';
+  return state === 'FAILED' ? 'Could not be started' : (REASONS[terminationReason] ?? 'Ended');
+}
+
+/** To add to how it ended. */
+function describeLoss() {
+  if (input.waiting > 0) return ". Some of your input didn't reach the tool";
+  return inputLost ? '. Some of your input may not have reached the tool' : '';
 }
 
 const isOpen = () => socket?.readyState === WebSocket.OPEN;
@@ -45,6 +62,9 @@ function sendInput(bytes) {
     inputLost = true;
     return;
   }
+  // They were told, and went on
+  if (inputLost && !ending) status.textContent = 'Connected';
+  inputLost = false;
   input.add(bytes);
   // Not at once: usually the tool is only a little slower
   if (input.waiting > 0) waitingTimer ??= setInterval(showWaiting, 1000);
@@ -78,7 +98,6 @@ function connect() {
     status.textContent = inputLost
       ? 'Connected. Some of your input may not have reached the tool: check before you continue'
       : 'Connected';
-    inputLost = false;
     end.hidden = false;
     // The gateway sends the recent output again
     terminal.reset();
@@ -87,7 +106,7 @@ function connect() {
   current.onmessage = ({ data }) => {
     if (typeof data === 'string') {
       const message = JSON.parse(data);
-      if (message.type === 'exit') finish(describeEnd(message));
+      if (message.type === 'exit') finish(describeEnd(message) + describeLoss());
       if (message.type === 'inputRoom') input.allow(message.bytes);
       return;
     }
@@ -109,7 +128,7 @@ function connect() {
     if (code === 4409) {
       return finish(`Opened in another tab${discarded ? '. Some of your input was discarded' : ''}`);
     }
-    if (code === 4404) return finish(await whyGone());
+    if (code === 4404) return finish((await whyGone()) + describeLoss());
     if (attempts >= 8) return finish('Connection lost. Reload to try again.');
     status.textContent = 'Reconnecting';
     setTimeout(connect, Math.min(10000, 500 * 2 ** attempts++));
@@ -135,8 +154,10 @@ end.addEventListener('click', async () => {
   ending = true;
   try {
     await call('DELETE', `/terminals/${id}`);
-    status.textContent = 'Ending';
+    // The answer can come after the end, whose reason stays
+    if (!finished) status.textContent = 'Ending';
   } catch (error) {
+    if (finished) return;
     status.textContent = error.message;
     end.disabled = false;
     ending = false;

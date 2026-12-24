@@ -439,13 +439,15 @@ final class RunningTerminal {
 
   private void sendEnd(Attachment to) {
     TerminalState endState;
+    TerminationReason endReason;
     Integer endCode;
     synchronized (this) {
       endState = state;
+      endReason = reason;
       endCode = exitCode();
     }
     try {
-      to.client.ended(endState, endCode);
+      to.client.ended(endState, endReason, endCode);
     } catch (IOException | RuntimeException e) {
       LOGGER.debug("Client of {} is gone", info.id(), e);
     }

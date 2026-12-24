@@ -491,6 +491,9 @@ class GatewayIT {
     terminate(alice, id);
     assertEquals(1000, third.closed.get(10, TimeUnit.SECONDS));
     assertEquals("ADMIN_REQUEST", get(bob, "/terminals/" + id).get("terminationReason").asString());
+    assertTrue(
+        third.messages().endsWith("{\"type\":\"exit\",\"state\":\"TERMINATED\",\"terminationReason\":\"ADMIN_REQUEST\"}"),
+        third.messages());
   }
 
   @Test
@@ -1110,6 +1113,42 @@ class GatewayIT {
 
   private static String latest(String tool) {
     return strings("SELECT id FROM terminals WHERE tool_id = ? ORDER BY created_at DESC LIMIT 1", tool).get(0);
+  }
+
+  private static List<String> load(Database database, String yaml) {
+    var out = new java.io.ByteArrayOutputStream();
+    var print = new java.io.PrintStream(out, true, StandardCharsets.UTF_8);
+    int code = ImportCommand.load(database, ImportFile.parse(yaml), print, print);
+    return List.of(String.valueOf(code), out.toString(StandardCharsets.UTF_8));
+  }
+
+  /** It must not say that nothing was changed when that isn't known. */
+  @Test
+  void theImportSaysWhatItKnows() throws Exception {
+    String renamed = tools.replace("displayName: Bob,", "displayName: Robert,");
+    try (DatabaseProxy proxy = proxy();
+        Database database = new Database(through(proxy, 1), Runnable::run)) {
+      proxy.loseNextCommitReply(true);
+      List<String> unknown = load(database, renamed);
+      assertTrue(proxy.hasLostReply());
+      assertEquals("3", unknown.get(0), unknown.get(1));
+      assertTrue(unknown.get(1).contains("may or may not have taken effect"), unknown.get(1));
+      assertFalse(unknown.get(1).contains("nothing was changed"), unknown.get(1));
+      assertEquals("Robert", get(bob, "/me").get("displayName").asString());
+
+      // Still cut off: it can't even begin
+      List<String> failed = load(database, tools);
+      assertEquals("1", failed.get(0), failed.get(1));
+      assertTrue(failed.get(1).contains("nothing was changed"), failed.get(1));
+      assertEquals("Robert", get(bob, "/me").get("displayName").asString());
+
+      proxy.restore();
+      List<String> again = load(database, renamed);
+      assertEquals("0", again.get(0), again.get(1));
+      assertEquals("Robert", get(bob, "/me").get("displayName").asString());
+    } finally {
+      importTools(tools);
+    }
   }
 
   /** The database goes away while a tool starts, and only comes back once its end couldn't be saved. */

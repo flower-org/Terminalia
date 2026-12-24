@@ -288,7 +288,7 @@ class RunningTerminalTest {
     public void output(byte[] data, int length) {}
 
     @Override
-    public void ended(TerminalState state, @Nullable Integer exitCode) {}
+    public void ended(TerminalState state, @Nullable TerminationReason reason, @Nullable Integer exitCode) {}
 
     @Override
     public void replaced() {}
@@ -376,7 +376,7 @@ class RunningTerminalTest {
           public void inputRoom(int bytes) {}
 
           @Override
-          public void ended(TerminalState state, @Nullable Integer exitCode) {}
+          public void ended(TerminalState state, @Nullable TerminationReason reason, @Nullable Integer exitCode) {}
 
           @Override
           public void replaced() {}

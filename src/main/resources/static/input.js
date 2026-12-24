@@ -8,6 +8,8 @@ export class InputSender {
   #queue = [];
   #waiting = 0;
   #room = 0;
+  /** Whether this connection has sent anything since the gateway last had nothing outstanding. */
+  #unconfirmed = false;
 
   constructor(send) {
     this.#send = send;
@@ -20,7 +22,7 @@ export class InputSender {
 
   /** Whether everything has reached the tool, as far as the gateway has said. */
   get isDone() {
-    return this.#waiting === 0 && this.#room >= WINDOW;
+    return this.#waiting === 0 && !this.#unconfirmed;
   }
 
   add(bytes) {
@@ -33,6 +35,7 @@ export class InputSender {
   /** The gateway has room for that many bytes more. A new connection has none until it says so. */
   allow(count) {
     this.#room += count;
+    if (this.#room >= WINDOW) this.#unconfirmed = false;
     this.#pump();
   }
 
@@ -41,6 +44,7 @@ export class InputSender {
     this.#queue = [];
     this.#waiting = 0;
     this.#room = 0;
+    this.#unconfirmed = false;
   }
 
   #pump() {
@@ -49,6 +53,7 @@ export class InputSender {
       const length = Math.min(first.length, CHUNK, this.#room);
       this.#send(first.subarray(0, length));
       this.#room -= length;
+      this.#unconfirmed = true;
       this.#waiting -= length;
       if (length === first.length) this.#queue.shift();
       else this.#queue[0] = first.subarray(length);

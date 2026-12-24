@@ -154,7 +154,7 @@ Futures free the request thread, but do not make blocking work non-blocking. The
 The handshake uses mTLS like any other request. The gateway checks that the user owns the terminal and that `Origin` is its own. Reconnecting uses the same URL.
 
 - **Binary frames** carry raw terminal bytes in both directions. Bytes are not decoded in the gateway, since a UTF-8 character can be split across reads.
-- **Text frames** carry JSON control messages: `resize` and `ack` from the client; `exit` and `inputRoom` from the server.
+- **Text frames** carry JSON control messages: `resize` and `ack` from the client; `exit` and `inputRoom` from the server. `exit` has the state, and the exit code or the reason the terminal was ended, which the page shows.
 
 **Flow control.** A command such as `yes` produces output faster than a browser can draw it. The client acknowledges bytes once xterm.js has processed them. The gateway stops reading the PTY when too many are outstanding, which in turn blocks the process.
 

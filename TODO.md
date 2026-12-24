@@ -45,6 +45,9 @@ Users, roles, tools and permissions will be managed in the browser and live only
       Ctrl+C does then, which waits behind the paste now. If it overtook it, the rest could go to another program
 - [ ] A lost connection can cut a paste in half, and the first part still reaches the tool. The page only warns
 - [ ] Limit how much input can wait in the browser
+- [ ] Say that the connection to an SSH tool's host was lost, instead of "exit code -1". Try it with a real host
+- [ ] Warn before the idle and maximum time run out, and say how long they are, also once a terminal was ended
+- [ ] Test the import's message for tables that can't be created or upgraded
 - [ ] Automated tests in a real browser, such as a large paste to a slow tool, and reconnecting
 - [ ] Refresh the list with one timer for all starting tools, and not while a refresh is still running
 

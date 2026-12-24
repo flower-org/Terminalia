@@ -1,9 +1,11 @@
 package com.terminalia;
 
+import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.terminalia.db.Database;
 import com.terminalia.db.ToolStore;
 import com.terminalia.tool.ImportFile;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletionException;
@@ -36,12 +38,31 @@ final class ImportCommand {
             new SpringApplicationBuilder(Settings.class).web(WebApplicationType.NONE).logStartupInfo(false).run();
         Database database = new Database(context.getBean(TerminaliaProperties.class).database(), Runnable::run)) {
       if (context.getBean(TerminaliaProperties.class).database().createSchema()) {
-        database.createSchema().join();
+        try {
+          database.createSchema().join();
+        } catch (CompletionException e) {
+          System.err.println(
+              "The tables couldn't be created or upgraded, so nothing was imported: " + e.getCause());
+          return 1;
+        }
       }
-      System.out.println("Imported " + new ToolStore(database).replaceAll(file).join());
+      return load(database, file, System.out, System.err);
+    }
+  }
+
+  /** Returns the exit code: 1 if nothing was changed, 3 if that isn't known. */
+  static int load(Database database, ImportFile file, PrintStream out, PrintStream err) {
+    try {
+      out.println("Imported " + new ToolStore(database).replaceAll(file).join());
       return 0;
     } catch (CompletionException e) {
-      System.err.println("The import failed; nothing was changed: " + e.getCause());
+      if (e.getCause() instanceof CommitOutcomeUnknownException) {
+        err.println(
+            "The connection was lost while the import was being saved, so it may or may not have taken effect."
+                + " Import the same file again: that's safe either way. " + e.getCause());
+        return 3;
+      }
+      err.println("The import failed; nothing was changed: " + e.getCause());
       return 1;
     }
   }
