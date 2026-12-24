@@ -6,9 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.terminalia.db.Audit;
 import com.terminalia.db.Database;
 import com.terminalia.db.Json;
+import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
+import com.terminalia.db.UserStore;
+import com.terminalia.recording.Recordings;
+import com.terminalia.terminal.TerminalManager;
 import com.terminalia.tool.ImportFile;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -24,11 +29,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import javax.net.ssl.KeyManagerFactory;
@@ -475,6 +483,49 @@ class GatewayIT {
       importTools(TOOLS);
     }
     assertEquals(200, send(bob, "GET", "/api/v1/me", null, false).statusCode());
+  }
+
+  /**
+   * With one worker, anything that makes a worker wait for the database stops everything: the database's answer
+   * needs a worker too.
+   */
+  @Test
+  void neverMakesAWorkerWaitForTheDatabase() throws Exception {
+    TerminaliaProperties c = context.getBean(TerminaliaProperties.class);
+    var expiring = new TerminaliaProperties.Recordings(c.recordings().directory(), c.recordings().key(), Duration.ZERO);
+    var config =
+        new TerminaliaProperties(
+            c.identity(), c.database(), c.terminals(), c.local(), c.ssh(), c.podman(), c.secrets(), expiring);
+    String userId = get(bob, "/me").get("id").asString();
+    var user = new TerminalManager.User(userId, false, new Audit.Actor(userId, null, null));
+    ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+      Thread thread = new Thread(r, "only-worker");
+      thread.setDaemon(true);
+      return thread;
+    });
+    try (Database database = new Database(c.database(), worker)) {
+      var store = new TerminalStore(database);
+      var recordings = new Recordings(expiring);
+      try (var manager =
+          new TerminalManager(
+              config, new ToolStore(database), new UserStore(database), store, new Audit(database), recordings, worker,
+              worker)) {
+        manager.start();
+        var launches = List.of(manager.launch(user, "leaky", Map.of(), 80, 24), manager.launch(user, "leaky", Map.of(), 80, 24));
+        for (var launch : launches) {
+          String recording = launch.get(10, TimeUnit.SECONDS).recordingId();
+          await("it's recorded", () -> store.recording(recording).join().orElseThrow().sizeBytes() != null);
+        }
+        manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+        for (var launch : launches) {
+          String recording = launch.join().recordingId();
+          assertTrue(store.recording(recording).get(10, TimeUnit.SECONDS).isEmpty());
+          assertThrows(IOException.class, () -> recordings.read(recording));
+        }
+      }
+    } finally {
+      worker.shutdown();
+    }
   }
 
   @Test

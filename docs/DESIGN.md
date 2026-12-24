@@ -143,7 +143,7 @@ Rules for working with these methods:
 3. **Map errors in one place.** An exception handler unwraps `CompletionException` and returns `application/problem+json`.
 4. **Set timeouts.** A client that disconnects does not cancel the future, so a terminal nobody attaches to is terminated.
 
-Futures free the request thread, but do not make blocking work non-blocking. The Vert.x MySQL client is non-blocking. `Database` turns its results into `CompletableFuture`s that complete on the gateway's own bounded pool, never on a Vert.x event loop, so code that follows them may block. Starting a tool runs on the same pool. Java 17 has no virtual threads, so each running terminal also has a thread for its output and one for its input. The per-user limit and a gateway-wide limit keep that number bounded.
+Futures free the request thread, but do not make blocking work non-blocking. The Vert.x MySQL client is non-blocking. `Database` turns its results into `CompletableFuture`s that complete on the gateway's own bounded pool, never on a Vert.x event loop, so code that follows them may block. Tasks on that pool never wait for the database, because its answer needs a thread of the same pool. Starting a tool can block for long, so it has a pool of its own. Java 17 has no virtual threads, so each running terminal also has a thread for its output and one for its input. The per-user limit and a gateway-wide limit keep that number bounded.
 
 ### Terminal WebSocket
 

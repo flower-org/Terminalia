@@ -34,7 +34,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -46,7 +45,13 @@ import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
 
-/** Starts, tracks and ends terminals. */
+/**
+ * Starts, tracks and ends terminals.
+ *
+ * <p>Tasks on the executors never wait for the database: its results are completed on one of them, so with all of its
+ * threads waiting, nothing would ever continue. Starting a tool may block for long, e.g. for an SSH host that doesn't
+ * answer, so that has an executor of its own.
+ */
 public final class TerminalManager implements AutoCloseable {
   private static final Logger LOGGER = LogManager.getLogger(TerminalManager.class);
 
@@ -57,6 +62,7 @@ public final class TerminalManager implements AutoCloseable {
   private final Audit audit;
   private final Recordings recordings;
   private final Executor executor;
+  private final Executor launchExecutor;
   private final Secrets secrets;
   private final Map<Tool.Backend, TerminalBackend> backends = new EnumMap<>(Tool.Backend.class);
   private final PodmanBackend podman;
@@ -78,7 +84,8 @@ public final class TerminalManager implements AutoCloseable {
       TerminalStore store,
       Audit audit,
       Recordings recordings,
-      Executor executor) {
+      Executor executor,
+      Executor launchExecutor) {
     this.config = config;
     this.tools = tools;
     this.users = users;
@@ -86,6 +93,7 @@ public final class TerminalManager implements AutoCloseable {
     this.audit = audit;
     this.recordings = recordings;
     this.executor = executor;
+    this.launchExecutor = launchExecutor;
     this.secrets = new Secrets(config.secrets().directory());
     LocalProcesses processes = new LocalProcesses(config.local());
     podman = new PodmanBackend(processes, config.podman().executable());
@@ -111,7 +119,7 @@ public final class TerminalManager implements AutoCloseable {
     started = true;
     var unused = timer.scheduleWithFixedDelay(guarded(this::tick), 1, 1, TimeUnit.SECONDS);
     unused = timer.scheduleWithFixedDelay(guarded(this::endThoseOfDisabledUsers), 5, 5, TimeUnit.SECONDS);
-    unused = timer.scheduleWithFixedDelay(guarded(this::deleteExpiredRecordings), 1, 60, TimeUnit.MINUTES);
+    unused = timer.scheduleWithFixedDelay(guarded(this::startDeletingExpiredRecordings), 1, 60, TimeUnit.MINUTES);
   }
 
   /** A scheduled task that throws wouldn't run again. */
@@ -174,15 +182,25 @@ public final class TerminalManager implements AutoCloseable {
                 releaseSlot(user.id());
               }
             })
-        .thenApplyAsync(
-            ignored -> {
-              RunningTerminal running = start(terminal, tool, command, cols, rows);
-              return row(running);
-            },
-            executor);
+        .thenApplyAsync(ignored -> start(terminal, tool, command, cols, rows), launchExecutor)
+        .thenCompose(
+            running ->
+                // Written before the threads start, so the row's end can't be written first
+                persist(id, () -> store.started(id))
+                    .thenApply(
+                        ignored -> {
+                          running.start();
+                          if (closing) {
+                            running.terminate(TerminationReason.GATEWAY_RESTART);
+                          }
+                          return row(running);
+                        }));
   }
 
-  /** Blocks until the tool has started. The slot and the database row are cleaned up if it fails to. */
+  /**
+   * Blocks until the tool has started; its output isn't read yet. The slot and the database row are cleaned up if it
+   * fails to.
+   */
   private RunningTerminal start(NewTerminal info, Tool tool, CommandResolver.Resolved command, int cols, int rows) {
     Recorder recorder = null;
     try {
@@ -203,12 +221,6 @@ public final class TerminalManager implements AutoCloseable {
       RunningTerminal running =
           new RunningTerminal(info, process, command.masker(), tool.recording(), recorder, this::ended);
       terminals.put(info.id(), running);
-      // Written before the threads start, so the row's end can't be written first
-      persist(info.id(), () -> store.started(info.id())).join();
-      running.start();
-      if (closing) {
-        running.terminate(TerminationReason.GATEWAY_RESTART);
-      }
       return running;
     } catch (IOException | RuntimeException e) {
       // The message may quote the command. Its cause isn't logged, as it can't be masked
@@ -335,23 +347,41 @@ public final class TerminalManager implements AutoCloseable {
             });
   }
 
-  private void deleteExpiredRecordings() {
-    store
+  private void startDeletingExpiredRecordings() {
+    var unused = deleteExpiredRecordings();
+  }
+
+  /** Deletes recordings that have expired, one after the other. Runs every hour. */
+  public CompletableFuture<Void> deleteExpiredRecordings() {
+    return store
         .expiredRecordings()
-        .thenAccept(
+        .thenCompose(
             ids -> {
+              CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
               for (String id : ids) {
-                try {
-                  recordings.delete(id);
-                  store.deleteRecording(id).join();
-                } catch (IOException | CompletionException e) {
-                  LOGGER.error("Couldn't delete expired recording {}", id, e);
-                }
+                done = done.thenCompose(ignored -> deleteExpiredRecording(id));
               }
+              return done;
             })
         .exceptionally(
             error -> {
               LOGGER.warn("Couldn't look for expired recordings", error);
+              return null;
+            });
+  }
+
+  private CompletableFuture<Void> deleteExpiredRecording(String id) {
+    try {
+      recordings.delete(id);
+    } catch (IOException e) {
+      LOGGER.error("Couldn't delete expired recording {}", id, e);
+      return CompletableFuture.completedFuture(null);
+    }
+    return store
+        .deleteRecording(id)
+        .exceptionally(
+            error -> {
+              LOGGER.error("Couldn't delete expired recording {}", id, error);
               return null;
             });
   }

@@ -18,12 +18,25 @@ import org.springframework.context.annotation.Configuration;
 
 @Configuration
 public class GatewayConfig {
-  /** Continues requests after the database has answered, and starts tools. */
+  /**
+   * Continues requests after the database has answered, and ends tools. Its tasks must never wait for the database:
+   * see {@link TerminalManager}.
+   */
   @Bean(destroyMethod = "shutdown")
   ExecutorService workExecutor() {
-    // The queue is unbounded, so the pool has this many threads: its maximum would never be used
+    return executor(32);
+  }
+
+  /** Starts tools, which may block for long. */
+  @Bean(destroyMethod = "shutdown")
+  ExecutorService launchExecutor() {
+    return executor(32);
+  }
+
+  private static ExecutorService executor(int threads) {
+    // The queue is unbounded, so the maximum number of threads would never be used if it were higher
     ThreadPoolExecutor executor =
-        new ThreadPoolExecutor(32, 32, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+        new ThreadPoolExecutor(threads, threads, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
     executor.allowCoreThreadTimeOut(true);
     return executor;
   }
@@ -79,7 +92,9 @@ public class GatewayConfig {
       TerminalStore store,
       Audit audit,
       Recordings recordings,
-      ExecutorService workExecutor) {
-    return new TerminalManager(config, tools, users, store, audit, recordings, workExecutor);
+      ExecutorService workExecutor,
+      ExecutorService launchExecutor) {
+    return new TerminalManager(
+        config, tools, users, store, audit, recordings, workExecutor, launchExecutor);
   }
 }
