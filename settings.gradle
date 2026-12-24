@@ -1,11 +1,7 @@
 rootProject.name = 'Terminalia'
 
-// flower-mysql-transactions: a submodule here, or else the checkout in Poplavok beside this repository
+// A submodule
 include 'flower-mysql-transactions'
-def transactionsDir = ['flower-mysql-transactions', '../Poplavok/flower-mysql-transactions']
-        .collect { file(it) }
-        .find { new File(it, 'build.gradle').exists() }
-if (transactionsDir == null) {
-    throw new GradleException('flower-mysql-transactions not found: add it as a submodule, or check Poplavok out beside Terminalia')
+if (!file('flower-mysql-transactions/build.gradle').exists()) {
+    throw new GradleException('flower-mysql-transactions is missing: run git submodule update --init')
 }
-project(':flower-mysql-transactions').projectDir = transactionsDir

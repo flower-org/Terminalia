@@ -6,9 +6,10 @@ How it works and why: [docs/DESIGN.md](docs/DESIGN.md). The API: [api/openapi.ya
 
 ## Build
 
-Needs JDK 17, Gradle 8.14 and `flower-mysql-transactions`, either as a submodule here or in a Poplavok checkout beside this repository.
+Needs JDK 17 and Gradle 8.14. `flower-mysql-transactions` is a submodule.
 
 ```sh
+git submodule update --init
 gradle build
 ```
 
