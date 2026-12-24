@@ -26,6 +26,7 @@ import com.terminalia.recording.Recordings;
 import com.terminalia.security.AppUser;
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.tool.Limit;
+import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool.Param;
 import com.terminalia.tool.ToolAccess;
 import jakarta.servlet.http.HttpServletRequest;
@@ -105,7 +106,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         .thenApply(found -> ResponseEntity.ok(new ToolList(found.stream().map(Controllers::tool).toList())));
   }
 
-  private static Tool tool(ToolAccess access) {
+  static Tool tool(ToolAccess access) {
     com.terminalia.tool.Tool tool = access.tool();
     Tool result =
         new Tool(
@@ -126,6 +127,12 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     result.setDescription(param.description());
     result.setPattern(param.pattern());
     result.setMaxLength(param.maxLength());
+    if (param.sensitive()) {
+      // Nothing that could have a value in it. ToolStore doesn't load such tools, but this mustn't rely on that
+      result.setType(ToolParameterType.STRING);
+      result.setMinLength(Masker.MIN_LENGTH);
+      return result;
+    }
 
     List<Limit> limits = new ArrayList<>();
     boolean unlimited = false;

@@ -9,16 +9,25 @@ import java.util.List;
 
 /** Replaces sensitive values in what a tool prints. */
 public final class Masker {
+  /**
+   * Of a sensitive value, in characters. Shorter ones would turn up in ordinary output, and masking them there would
+   * tell what they are. They're refused, never left unmasked.
+   */
+  public static final int MIN_LENGTH = 8;
+
   static final String MASK = "****";
   private static final byte[] MASK_BYTES = MASK.getBytes(StandardCharsets.UTF_8);
 
   private final List<byte[]> values;
   private final int longest;
 
+  /** Fails for a value shorter than {@link #MIN_LENGTH}: whoever accepts sensitive values has to refuse those. */
   public Masker(Collection<String> sensitive) {
+    if (sensitive.stream().anyMatch(v -> v.length() < MIN_LENGTH)) {
+      throw new IllegalArgumentException("A sensitive value is too short to mask");
+    }
     values =
         sensitive.stream()
-            .filter(v -> v.length() >= Secrets.MIN_LENGTH)
             .distinct()
             .map(v -> v.getBytes(StandardCharsets.UTF_8))
             .sorted(Comparator.comparingInt((byte[] v) -> v.length).reversed())

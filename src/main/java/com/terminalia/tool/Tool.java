@@ -1,5 +1,6 @@
 package com.terminalia.tool;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jspecify.annotations.Nullable;
@@ -55,7 +56,27 @@ public record Tool(
       @Nullable Integer maxLength,
       @Nullable String pattern,
       List<String> values,
-      boolean allowLeadingDash) {}
+      boolean allowLeadingDash) {
+
+    /** What would show a sensitive value to users, or leave it unmasked. Empty for one that isn't sensitive. */
+    List<String> sensitiveProblems() {
+      List<String> problems = new ArrayList<>();
+      if (sensitive) {
+        // Defaults and lists of values are sent to the browser, for the form
+        if (type != Type.STRING || !values.isEmpty()) {
+          problems.add("only a string can be sensitive");
+        }
+        if (defaultValue != null) {
+          problems.add("a sensitive parameter can't have a default; use {secret:name} in args or env");
+        }
+        if (maxLength != null && maxLength < Masker.MIN_LENGTH) {
+          problems.add(
+              "a sensitive value needs at least " + Masker.MIN_LENGTH + " characters, so maxLength can't be less");
+        }
+      }
+      return problems;
+    }
+  }
 
   /** The definition with its version: stored beside it, as it isn't part of what's compared to find changes. */
   public record Versioned(Tool tool, long version) {}

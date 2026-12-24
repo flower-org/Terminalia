@@ -317,7 +317,10 @@ components:
         required: { type: boolean }
         sensitive:
           type: boolean
-          description: Mask the value in the UI. It is also masked in the audit log.
+          description: >
+            Mask the value in the UI. It is also masked in the tool's output,
+            recordings and the audit log. Only a STRING can be sensitive, and it
+            has no `defaultValue`.
         defaultValue:
           description: Used when the parameter is omitted. Its JSON type matches `type`.
         minimum:
@@ -328,6 +331,10 @@ components:
           type: integer
           format: int64
           description: For INTEGER
+        minLength:
+          type: integer
+          format: int32
+          description: For a sensitive STRING, as shorter values cannot be masked
         maxLength:
           type: integer
           format: int32

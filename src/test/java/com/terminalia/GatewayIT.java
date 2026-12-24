@@ -15,6 +15,8 @@ import com.terminalia.db.UserStore;
 import com.terminalia.recording.Recordings;
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.tool.ImportFile;
+import com.terminalia.tool.Tool;
+import io.vertx.sqlclient.Tuple;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
@@ -79,6 +81,7 @@ class GatewayIT {
         - { id: stubborn, runAs: "@ME@", executable: /bin/sh, args: ["-c", "trap '' HUP; echo ready; while :; do sleep 1; done"] }
         - { id: missing, runAs: "@ME@", executable: /no/such/tool }
         - { id: leaky, runAs: "@ME@", executable: /usr/bin/env, env: { API_TOKEN: "{secret:demo-token}" } }
+        - { id: login, runAs: "@ME@", executable: /bin/echo, args: ["using {token}"], params: { token: { type: string, sensitive: true } } }
         - { id: secret, runAs: "@ME@", executable: /bin/true }
       permissions:
         - { role: staff, tool: cat }
@@ -87,6 +90,7 @@ class GatewayIT {
         - { role: staff, tool: stubborn }
         - { role: staff, tool: missing }
         - { role: staff, tool: leaky }
+        - { role: staff, tool: login }
         - { role: admin, tool: secret }
       """
           .replace("@ME@", System.getProperty("user.name"));
@@ -417,6 +421,87 @@ class GatewayIT {
     String replay = send(bob, "GET", "/api/v1/recordings/" + recording + "/content", null, false).body();
     assertTrue(replay.contains("API_TOKEN=****"), replay);
     assertFalse(replay.contains(secret));
+  }
+
+  @Test
+  void masksSensitiveParametersAndRefusesShortOnes() throws Exception {
+    HttpResponse<String> tooShort = post(bob, "login", "{\"token\":\"1234567\"}");
+    assertEquals(400, tooShort.statusCode());
+    assertTrue(tooShort.body().contains("at least 8 characters"), tooShort.body());
+    assertFalse(tooShort.body().contains("1234567"));
+
+    String id = launch(bob, "login", "{\"token\":\"12345678\"}");
+    Browser browser = new Browser(bob, id);
+    assertEquals(1000, browser.closed.get(10, TimeUnit.SECONDS));
+    assertEquals("using ****\r\n", browser.output());
+    String recording = get(bob, "/terminals/" + id).get("recordingId").asString();
+    String replay = send(bob, "GET", "/api/v1/recordings/" + recording + "/content", null, false).body();
+    assertTrue(replay.contains("using ****"), replay);
+    assertFalse(replay.contains("12345678"));
+    List<String> stored = context.getBean(Database.class)
+        .read(c -> c.preparedQuery(
+                "SELECT command FROM terminals WHERE id = ? UNION ALL SELECT details FROM audit_events WHERE terminal_id = ?")
+            .execute(Tuple.of(id, id)))
+        .thenApply(rows -> {
+          List<String> texts = new ArrayList<>();
+          rows.forEach(row -> texts.add(String.valueOf(row.getString(0))));
+          return texts;
+        })
+        .get(10, TimeUnit.SECONDS);
+    assertTrue(stored.contains("[\"/bin/echo\",\"using ****\"]"), stored.toString());
+    assertFalse(stored.toString().contains("12345678"));
+  }
+
+  /** Tools the import refuses now, stored as an older version of it would have. */
+  @Test
+  void neitherOffersNorRunsStoredToolsThatWouldShowSensitiveValues() throws Exception {
+    Tool login =
+        ImportFile.parse(TOOLS).tools().stream().filter(t -> t.id().equals("login")).findFirst().orElseThrow();
+    String good = Json.write(login);
+    String limits = "{\"token\":{\"values\":[\"dummy-value\"]}}";
+    Map<String, List<String>> stored =
+        Map.of(
+            "old-default", List.of(good.replace("\"defaultValue\":null", "\"defaultValue\":\"dummy-value\""), "{}"),
+            "old-enum",
+                List.of(
+                    good.replace("\"type\":\"STRING\"", "\"type\":\"ENUM\"")
+                        .replace("\"values\":[]", "\"values\":[\"dummy-value\"]"),
+                    "{}"),
+            "old-limit", List.of(good, limits),
+            "old-good", List.of(good, "{}"));
+    Database database = context.getBean(Database.class);
+    try {
+      for (var tool : stored.entrySet()) {
+        String definition = tool.getValue().get(0).replace("\"id\":\"login\"", "\"id\":\"" + tool.getKey() + "\"");
+        assertEquals(tool.getKey().matches("old-(default|enum)"), definition.contains("dummy-value"));
+        database
+            .transaction(
+                c ->
+                    c.preparedQuery(
+                            "INSERT INTO tools (id, name, enabled, version, definition, updated_at)"
+                                + " VALUES (?, 'Old', 1, 1, ?, NOW(3)) ON DUPLICATE KEY UPDATE enabled = 1")
+                        .execute(Tuple.of(tool.getKey(), definition))
+                        .compose(
+                            ignored ->
+                                c.preparedQuery(
+                                        "INSERT INTO tool_permissions (role_id, tool_id, constraints) VALUES ('staff', ?, ?)")
+                                    .execute(Tuple.of(tool.getKey(), tool.getValue().get(1)))))
+            .get(10, TimeUnit.SECONDS);
+      }
+      String offered = get(bob, "/tools").toString();
+      assertFalse(offered.contains("dummy-value"), offered);
+      assertTrue(offered.contains("old-good"), offered);
+      for (String id : List.of("old-default", "old-enum", "old-limit")) {
+        assertFalse(offered.contains(id), offered);
+        for (String params : List.of("{}", "{\"token\":\"another-value\"}", "{\"token\":\"dummy-value\"}")) {
+          HttpResponse<String> response = post(bob, id, params);
+          assertEquals(403, response.statusCode(), response.body());
+          assertFalse(response.body().contains("dummy-value"));
+        }
+      }
+    } finally {
+      importTools(TOOLS);
+    }
   }
 
   @Test

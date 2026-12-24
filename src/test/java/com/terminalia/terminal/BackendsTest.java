@@ -12,6 +12,8 @@ import com.terminalia.tool.Tool;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -194,7 +196,7 @@ class BackendsTest {
 
   @Test
   void masksValuesHoweverTheyAreSplit() throws Exception {
-    Masker masker = new Masker(List.of("sesame-open", "sesame-open-2", "short"));
+    Masker masker = new Masker(List.of("sesame-open", "sesame-open-2"));
     String text = "a sesame-open b sesame-open-2 short sesame-ope sesame-opensesame-open";
     String expected = "a **** b **** short sesame-ope ********";
     byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
@@ -211,6 +213,21 @@ class BackendsTest {
       try (var masked = new MaskedInputStream(slow, masker, "mask")) {
         assertEquals(expected, new String(masked.readAllBytes(), StandardCharsets.UTF_8));
       }
+    }
+  }
+
+  /** The limit docs/DESIGN.md describes: output isn't held back for longer than a moment. */
+  @Test
+  void doesNotMaskAValuePrintedWithAPauseInIt() throws Exception {
+    PipedOutputStream tool = new PipedOutputStream();
+    try (var masked = new MaskedInputStream(new PipedInputStream(tool), new Masker(List.of("sesame-open")), "mask")) {
+      tool.write("sesame".getBytes(StandardCharsets.UTF_8));
+      tool.flush();
+      // Returns only once the pause was long enough
+      assertEquals("sesame", new String(masked.readNBytes(6), StandardCharsets.UTF_8));
+      tool.write("-open sesame-open".getBytes(StandardCharsets.UTF_8));
+      tool.close();
+      assertEquals("-open ****", new String(masked.readAllBytes(), StandardCharsets.UTF_8));
     }
   }
 

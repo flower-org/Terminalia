@@ -20,11 +20,14 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.core.type.TypeReference;
 
 /** Tools and permissions. Only the import writes them. */
 public final class ToolStore {
+  private static final Logger LOGGER = LogManager.getLogger(ToolStore.class);
   private static final TypeReference<Map<String, Limit>> LIMITS = new TypeReference<>() {};
 
   private static final String PERMITTED =
@@ -61,7 +64,16 @@ public final class ToolStore {
           .permissions()
           .add(Json.MAPPER.readValue(row.getString(3), LIMITS));
     }
-    return new ArrayList<>(tools.values());
+    // Checked before anything can use them: not even an error message may have a value from such a tool
+    return tools.values().stream().filter(ToolStore::isUsable).toList();
+  }
+
+  private static boolean isUsable(ToolAccess access) {
+    List<String> problems = access.sensitiveProblems();
+    if (!problems.isEmpty()) {
+      LOGGER.error("Tool {} can't be used until it's corrected and imported again: {}", access.tool().id(), problems);
+    }
+    return problems.isEmpty();
   }
 
   private static Tool tool(String definition) {

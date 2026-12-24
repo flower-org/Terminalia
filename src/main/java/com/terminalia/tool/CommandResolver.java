@@ -123,12 +123,22 @@ public final class CommandResolver {
 
   /** What's wrong with {@code value}, or null. Also checks defaults and limits when tools are imported. */
   static @Nullable String check(Param param, String value) {
+    if (param.sensitive() && value.length() < Masker.MIN_LENGTH) {
+      return "must be at least " + Masker.MIN_LENGTH + " characters, as shorter values can't be masked";
+    }
     return switch (param.type()) {
       case INTEGER -> checkInteger(param, value);
       case BOOLEAN -> value.equals("true") || value.equals("false") ? null : "must be true or false";
-      case ENUM -> param.values().contains(value) ? null : "must be one of " + String.join(", ", param.values());
+      case ENUM -> checkEnum(param, value);
       case STRING -> checkString(param, value);
     };
+  }
+
+  private static @Nullable String checkEnum(Param param, String value) {
+    if (param.values().contains(value)) {
+      return null;
+    }
+    return param.sensitive() ? "isn't allowed" : "must be one of " + String.join(", ", param.values());
   }
 
   private static @Nullable String checkInteger(Param param, String value) {

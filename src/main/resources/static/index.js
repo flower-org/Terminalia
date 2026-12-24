@@ -11,7 +11,12 @@ function showError(error) {
 function field(parameter, id) {
   const { name, type, allowedValues, defaultValue } = parameter;
   let input;
-  if (type === 'BOOLEAN') {
+  if (parameter.sensitive) {
+    // Whatever else it is: its value is never shown
+    input = element('input', { type: 'password', autocomplete: 'off' });
+    input.minLength = parameter.minLength ?? 0;
+    if (parameter.maxLength) input.maxLength = parameter.maxLength;
+  } else if (type === 'BOOLEAN') {
     input = element('input', { type: 'checkbox', checked: defaultValue === true });
   } else if (allowedValues) {
     input = element('select', {}, ...allowedValues.map((v) => element('option', { value: v, textContent: v })));
@@ -21,7 +26,7 @@ function field(parameter, id) {
     input = element('input', { type: 'number', step: 1, min: parameter.minimum ?? '', max: parameter.maximum ?? '' });
     input.value = defaultValue ?? '';
   } else {
-    input = element('input', { type: parameter.sensitive ? 'password' : 'text', autocomplete: 'off', spellcheck: false });
+    input = element('input', { type: 'text', autocomplete: 'off', spellcheck: false });
     if (parameter.maxLength) input.maxLength = parameter.maxLength;
     input.value = defaultValue ?? '';
   }

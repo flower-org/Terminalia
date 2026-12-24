@@ -293,6 +293,7 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       if (param.type() == Tool.Type.INTEGER) {
         require(param.min() != null && param.max() != null, where + "an integer needs min and max");
       }
+      param.sensitiveProblems().forEach(problem -> errors.add(where + problem));
       try {
         Pattern.compile(or(param.pattern(), ""));
         if (defaultValue != null) {
@@ -310,6 +311,10 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       Param param = tool.params().stream().filter(p -> p.name().equals(name)).findFirst().orElse(null);
       if (param == null) {
         errors.add(where + ": the tool has no such parameter");
+        return null;
+      }
+      if (param.sensitive()) {
+        errors.add(where + ": the values of a sensitive parameter can't be listed, as users would see them");
         return null;
       }
       if (node.isArray() && !node.isEmpty()) {

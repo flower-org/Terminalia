@@ -237,12 +237,22 @@ Some tools need a password or token that their users must not see.
 
 - **A tool refers to a secret by name**, as `{secret:name}` in `env` or `args`. The value is a file in `terminalia.secrets.directory` that only the gateway's account can read. It is never in the import file, the database or the API.
 - **A value a user types is never expanded**, so typing `{secret:name}` into a parameter gives just that text.
-- **Values are masked** as `****` in everything a tool prints, before the browser, the reconnect buffer or the recording gets it. They are also masked in the stored command, the audit log and error messages. The same goes for parameters marked `sensitive`.
+- **Values are masked** as `****` in what a tool prints, before the browser, the reconnect buffer or the recording gets it. They are also masked in the stored command, the audit log and error messages. The same goes for parameters marked `sensitive`. What masking can miss is listed below.
 - **Prefer `env` to `args`.** Every account on a host can read other processes' arguments, for example with `ps`. Podman gets only the variable's name as an argument.
 
-**Masking hides values from view; it is not a security boundary.** It finds exact text. A user whose tool can run other programs, or print the value encoded, reversed or in pieces, can still get it. Give a secret only to tools whose users cannot make them do that, and give the account behind it as few rights as possible.
+**Masking hides values from view; it is not a security boundary.** It finds a value only if the tool prints exactly its characters, in one go. A value gets through when it is:
 
-Two rules avoid leaks through the masking itself. Secrets need at least 8 characters, because shorter ones would turn up in ordinary output. The last few bytes of output are held back for up to 20 ms whatever they are, so timing does not reveal whether the start of a secret was typed.
+- **printed in parts with a pause between them.** Output that may be the start of a value is held back for 20 ms, then shown. Holding it longer would make typing feel slow.
+- **interrupted by anything else**, such as a line break, a colour code or a cursor movement.
+- **encoded, reversed or otherwise changed**, which a user can do in any tool that runs other programs.
+
+A tool that gets a secret is therefore trusted not to reveal it. Give one only to tools whose users cannot make them print it, and give the account behind it as few rights as possible. Where a tool can work without the secret in its own process, prefer that.
+
+These rules avoid leaks through the masking itself:
+
+- **Sensitive values need at least 8 characters**, both secrets and what users type into `sensitive` parameters. Shorter ones are refused: they would turn up in ordinary output, and masking them there would tell what they are.
+- **A `sensitive` parameter is a string without a default, and permissions cannot list its values.** The browser gets defaults and lists of values, to build the form. The import refuses such tools, and one that is already in the database is not offered or run until it is corrected; the gateway's log says why.
+- **What is held back never depends on the output**, so timing does not reveal whether the start of a secret was typed.
 
 Passing `env` on needs support from what runs the tool:
 

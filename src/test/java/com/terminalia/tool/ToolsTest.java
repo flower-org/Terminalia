@@ -1,6 +1,7 @@
 package com.terminalia.tool;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -14,6 +15,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** The import file, and the commands its tools resolve to. */
@@ -30,7 +32,7 @@ class ToolsTest {
             lines: { type: integer, min: 1, max: 100, default: 10 }
             service: { type: enum, values: [billing, orders, auth] }
             text: { type: string, pattern: "[^;]*", default: "" }
-            secret: { type: string, sensitive: true, default: hidden }
+            secret: { type: string, sensitive: true }
       permissions:
         - { role: support, tool: t, constraints: { service: [billing], lines: { max: 20 } } }
         - { role: dba, tool: t, constraints: { service: [orders] } }
@@ -46,6 +48,7 @@ class ToolsTest {
     for (int i = 0; i < params.length; i += 2) {
       given.put((String) params[i], params[i + 1]);
     }
+    given.putIfAbsent("secret", "open-sesame");
     return CommandResolver.resolve(access(FILE), given, new Secrets(null));
   }
 
@@ -56,7 +59,7 @@ class ToolsTest {
   @Test
   void expandsPlaceholdersWithinTheirArguments() throws IOException {
     var resolved = resolve("service", "billing", "lines", 5, "text", "a b $(id) `id` {lines} \\ $1");
-    assertEquals(List.of("-n", "5", "/logs/billing.log", "a b $(id) `id` {lines} \\ $1", "hidden"), resolved.args());
+    assertEquals(List.of("-n", "5", "/logs/billing.log", "a b $(id) `id` {lines} \\ $1", "open-sesame"), resolved.args());
     assertEquals("****", resolved.maskedArgs().get(4));
   }
 
@@ -98,6 +101,44 @@ class ToolsTest {
     assertEquals(400, refused("service", "billing", "text", "a\nb").status().value());
     assertEquals(400, refused("service", "billing", "text", List.of("a")).status().value());
     assertEquals(400, refused("service", "billing", "other", "x").status().value());
+  }
+
+  @Test
+  void refusesSensitiveValuesTooShortToMask() throws IOException {
+    ApiException error = refused("service", "billing", "secret", "1234567");
+    assertEquals(400, error.status().value());
+    assertEquals("params.secret", error.fields().get(0).field());
+    assertFalse(error.fields().toString().contains("1234567"));
+    var resolved = resolve("service", "billing", "secret", "12345678");
+    assertEquals("pin ****", resolved.masker().mask("pin 12345678"));
+    assertThrows(IllegalArgumentException.class, () -> new Masker(List.of("long-enough", "short")));
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "sensitive: true }  | sensitive: true, default: long-enough } | can't have a default",
+        "sensitive: true }  | sensitive: true, maxLength: 7 }         | maxLength can't be less",
+        "secret: { type: string | secret: { type: integer, min: 1, max: 9999999999 | only a string",
+        "secret: { type: string | secret: { type: enum, values: [long-enough]      | only a string",
+        "service: [billing] | secret: [long-enough]                   | can't be listed",
+      })
+  void refusesWhatWouldShowSensitiveValues(String from, String to, String expected) {
+    String changed = FILE.replace(from, to);
+    assertFalse(changed.equals(FILE));
+    var error = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(changed));
+    assertTrue(String.valueOf(error.getMessage()).contains(expected), error.getMessage());
+  }
+
+  /** As an older version may have stored it. */
+  @Test
+  void doesNotQuoteTheValuesOfASensitiveEnum() {
+    Tool.Param param =
+        new Tool.Param(
+            "p", null, null, Tool.Type.ENUM, true, true, null, null, null, null, null, List.of("dummy-value"), false);
+    String error = String.valueOf(CommandResolver.check(param, "another-value"));
+    assertEquals("isn't allowed", error);
   }
 
   @Test

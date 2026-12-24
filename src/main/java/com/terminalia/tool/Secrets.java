@@ -12,8 +12,6 @@ import org.jspecify.annotations.Nullable;
  */
 public final class Secrets {
   static final Pattern NAME = Pattern.compile("[a-z0-9][a-z0-9-]{0,63}");
-  /** Shorter ones would turn up in ordinary output, and masking them there would tell what they are. */
-  static final int MIN_LENGTH = 8;
 
   private final @Nullable Path directory;
 
@@ -27,8 +25,8 @@ public final class Secrets {
       throw new IOException("No secret " + name + ": terminalia.secrets.directory isn't set");
     }
     String value = Files.readString(directory.resolve(name)).strip();
-    if (value.length() < MIN_LENGTH || value.chars().anyMatch(Character::isISOControl)) {
-      throw new IOException("Secret " + name + " must be one line of at least " + MIN_LENGTH + " characters");
+    if (value.length() < Masker.MIN_LENGTH || value.chars().anyMatch(Character::isISOControl)) {
+      throw new IOException("Secret " + name + " must be one line of at least " + Masker.MIN_LENGTH + " characters");
     }
     return value;
   }

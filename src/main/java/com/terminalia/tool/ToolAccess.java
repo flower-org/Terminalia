@@ -1,7 +1,24 @@
 package com.terminalia.tool;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 /** A tool a user may run, with the limits of each of their roles' permissions: a launch must fit one of them in full. */
-public record ToolAccess(Tool tool, long version, List<Map<String, Limit>> permissions) {}
+public record ToolAccess(Tool tool, long version, List<Map<String, Limit>> permissions) {
+
+  /**
+   * Why the tool can't be used without showing sensitive values. The import refuses such tools, but earlier versions
+   * of it didn't, so they may be in the database.
+   */
+  public List<String> sensitiveProblems() {
+    List<String> problems = new ArrayList<>();
+    for (Tool.Param param : tool.params()) {
+      param.sensitiveProblems().forEach(problem -> problems.add("parameter " + param.name() + ": " + problem));
+      if (param.sensitive() && permissions.stream().anyMatch(limits -> limits.containsKey(param.name()))) {
+        problems.add("parameter " + param.name() + ": a permission lists the values of a sensitive parameter");
+      }
+    }
+    return problems;
+  }
+}
