@@ -24,6 +24,8 @@ Users, roles, tools and permissions will be managed in the browser and live only
 - [ ] Run tools under their own accounts with `sudo`, and test it: only the command it builds is tested so far
 - [ ] Document the `sudoers` rules, including `SETENV` for secrets and `/bin/kill`
 - [ ] Test Podman for real once it's installed: launch, resize, end, cleanup after a crash, and that nothing is pulled
+- [ ] Tell a lost connection to a tool, such as SSH, from the normal end of its output. Both can look the same now, so
+      such a recording can be marked complete
 - [ ] Add the first real tool
 
 ## Database
@@ -38,5 +40,7 @@ Users, roles, tools and permissions will be managed in the browser and live only
 
 - [ ] Certificate revocation: CRL or OCSP. Disabling a user already works
 - [ ] Short-lived SSH certificates instead of one long-lived key per remote account
+- [ ] Expired recordings while their disk isn't mounted: the missing file counts as deleted and the database row goes, so
+      the file stays forever once the disk is back. Check that the storage is there first, and look for files without a row
 - [ ] Load test
 - [ ] Security review

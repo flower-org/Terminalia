@@ -108,6 +108,7 @@ interface TerminalProcess {
 | `GET /api/v1/terminals/{id}` | State and exit code |
 | `DELETE /api/v1/terminals/{id}` | Terminate |
 | `GET /api/v1/recordings` | Recordings the caller may view |
+| `GET /api/v1/recordings/{id}` | One recording's state, size and duration |
 | `GET /api/v1/recordings/{id}/content` | The recording, for replay |
 
 A client never sends a command string. It sends a tool ID and named parameters:
@@ -251,7 +252,7 @@ A tool that gets a secret is therefore trusted not to reveal it. Give one only t
 These rules avoid leaks through the masking itself:
 
 - **Sensitive values need at least 8 characters**, both secrets and what users type into `sensitive` parameters. Shorter ones are refused: they would turn up in ordinary output, and masking them there would tell what they are.
-- **A `sensitive` parameter is a string without a default, and permissions cannot list its values.** The browser gets defaults and lists of values, to build the form. The import refuses such tools, and one that is already in the database is not offered or run until it is corrected; the gateway's log says why.
+- **A `sensitive` parameter is a string without a default, and permissions cannot list its values.** The browser gets defaults and lists of values, to build the form. The import refuses such tools, and one that is already in the database is not offered or run until it is corrected; the gateway's log says why. For permissions, only those of the user's own roles count: a bad one hides the tool from the users who have it, not from others.
 - **What is held back never depends on the output**, so timing does not reveal whether the start of a secret was typed.
 
 Passing `env` on needs support from what runs the tool:
@@ -332,6 +333,23 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 - Replay shows what appeared on the terminal. It does not run the command again.
 - Each tool sets `recording`: `required` (the default) ends the terminal if recording fails, `best_effort` continues, and `off` does not record.
 
+**A recording is shown as complete only if it was finished without an error.** It has one of these states:
+
+| State | Meaning |
+| --- | --- |
+| `RECORDING` | The terminal has not ended |
+| `COMPLETE` | All output the gateway received from the tool is on disk |
+| `INCOMPLETE` | It can be replayed, but its end is missing: writing failed, or the gateway stopped unexpectedly |
+| `FAILED` | There is nothing to replay |
+| `UNREADABLE` | A crash interrupted it, and its file cannot be read now, so what it has is not known |
+
+- After the first failed write, nothing more is written, so a recording never has a gap in the middle.
+- Once the tool has ended, the gateway waits until all output is on disk. Only then does it write an end marker, an empty output event, and waits for that too. If any of this fails, the recording is `INCOMPLETE`, and a terminal whose recording is `required` ends as `RECORDING_FAILED` even if its tool finished normally.
+- After a crash, the gateway reads the files of unfinished recordings: with the end marker they are `COMPLETE`, otherwise `INCOMPLETE`. The marker alone decides, because it proves that everything before it had reached the disk. That holds even if saving the marker itself had seemed to fail. Up to about a second of output before the crash can be missing, or more if the whole machine went down.
+- The database stores how much of the file can be replayed, and replay reads exactly that. The gateway never changes a file to repair it.
+- If a file is missing, cannot be opened or cannot be decrypted at all, the recording is `UNREADABLE` rather than `FAILED`: the disk may not be mounted, or the key may be wrong. Every start of the gateway tries these again. They expire like all others.
+- The gateway cannot tell a lost connection to a tool from the end of its output in every case, so `COMPLETE` does not prove that the tool printed nothing more.
+
 ## Audit
 
 The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recording views and tool and permission changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
@@ -403,8 +421,10 @@ erDiagram
         varchar user_id FK "the user who ran the terminal"
         varchar terminal_id FK, UK
         boolean input_recorded
-        bigint size_bytes "null while recording"
-        bigint duration_millis "null while recording"
+        varchar state "recording, complete, incomplete, failed or unreadable"
+        varchar problem "null if there was none"
+        bigint size_bytes "null if recording or unreadable"
+        bigint duration_millis "null if recording or unreadable"
         datetime started_at
         datetime expires_at
     }

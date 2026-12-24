@@ -5,11 +5,10 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
@@ -19,6 +18,7 @@ import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Files of chunks, each encrypted with AES-256-GCM. The file starts with a random salt, which its key is derived
@@ -29,6 +29,7 @@ final class EncryptedFile {
   private static final int SALT_BYTES = 32;
   private static final int TAG_BYTES = 16;
   static final int MAX_CHUNK = 64 * 1024;
+  static final long UNKNOWN_SIZE = -1;
 
   private EncryptedFile() {}
 
@@ -61,23 +62,42 @@ final class EncryptedFile {
     }
   }
 
-  static final class Writer implements AutoCloseable {
-    private final OutputStream out;
+  /** The file's content is wrong, as opposed to the file not being accessible. */
+  static final class DamagedException extends IOException {
+    private static final long serialVersionUID = 1;
+
+    /** Whether it may be only the key that's wrong: nothing could be decrypted with it. */
+    final boolean maybeWrongKey;
+
+    DamagedException(String message, boolean maybeWrongKey, @Nullable Throwable cause) {
+      super(message, cause);
+      this.maybeWrongKey = maybeWrongKey;
+    }
+  }
+
+  static final class Writer implements RecordingFile {
+    private final RandomAccessFile out;
     private final SecretKeySpec key;
     private long chunk;
     private long size;
 
     Writer(Path path, byte[] masterKey) throws IOException {
       Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-      out = Files.newOutputStream(path, StandardOpenOption.WRITE);
       byte[] salt = new byte[SALT_BYTES];
       new SecureRandom().nextBytes(salt);
       key = fileKey(masterKey, salt);
-      out.write(salt);
+      out = new RandomAccessFile(path.toFile(), "rw");
+      try {
+        out.write(salt);
+      } catch (IOException e) {
+        out.close();
+        throw e;
+      }
       size = SALT_BYTES;
     }
 
-    void write(byte[] data) throws IOException {
+    @Override
+    public void write(byte[] data) throws IOException {
       for (int from = 0; from < data.length; from += MAX_CHUNK) {
         byte[] plain = Arrays.copyOfRange(data, from, Math.min(data.length, from + MAX_CHUNK));
         byte[] encrypted;
@@ -91,7 +111,13 @@ final class EncryptedFile {
       }
     }
 
-    long size() {
+    @Override
+    public void sync() throws IOException {
+      out.getFD().sync();
+    }
+
+    @Override
+    public long size() {
       return size;
     }
 
@@ -101,48 +127,81 @@ final class EncryptedFile {
     }
   }
 
-  static InputStream read(Path path, byte[] masterKey) throws IOException {
+  /**
+   * Reads the first {@code size} bytes of the file, or all of it if that's {@link #UNKNOWN_SIZE}. With a size, it's an
+   * error if the file has been cut short; what follows them is ignored.
+   */
+  static Reader read(Path path, byte[] masterKey, long size) throws IOException {
     DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)));
     try {
       byte[] salt = new byte[SALT_BYTES];
       in.readFully(salt);
-      return new Reader(in, fileKey(masterKey, salt));
+      return new Reader(in, fileKey(masterKey, salt), size);
+    } catch (EOFException e) {
+      in.close();
+      throw new DamagedException("The recording has been cut short", false, e);
     } catch (IOException e) {
       in.close();
       throw e;
     }
   }
 
-  private static final class Reader extends InputStream {
+  static final class Reader extends InputStream {
     private final DataInputStream in;
     private final SecretKeySpec key;
+    private final long size;
     private byte[] plain = new byte[0];
     private int position;
     private long chunk;
+    private long consumed = SALT_BYTES;
 
-    Reader(DataInputStream in, SecretKeySpec key) {
+    private Reader(DataInputStream in, SecretKeySpec key, long size) {
       this.in = in;
       this.key = key;
+      this.size = size;
+    }
+
+    /** How much of the file the chunks so far take up. */
+    long consumed() {
+      return consumed;
+    }
+
+    /** The next chunk's content, or null at the end. */
+    byte @Nullable [] next() throws IOException {
+      if (size != UNKNOWN_SIZE && consumed >= size) {
+        return null;
+      }
+      byte[] encrypted;
+      try {
+        int length = in.readInt();
+        if (length < TAG_BYTES || length > MAX_CHUNK + TAG_BYTES) {
+          throw new DamagedException("The recording is damaged", false, null);
+        }
+        encrypted = new byte[length];
+        in.readFully(encrypted);
+      } catch (EOFException e) {
+        if (size == UNKNOWN_SIZE) {
+          return null;
+        }
+        throw new DamagedException("The recording has been cut short", false, e);
+      }
+      try {
+        byte[] content = cipher(Cipher.DECRYPT_MODE, key, chunk).doFinal(encrypted);
+        chunk++;
+        consumed += 4 + encrypted.length;
+        return content;
+      } catch (GeneralSecurityException e) {
+        throw new DamagedException("The recording is damaged, or was encrypted with another key", chunk == 0, e);
+      }
     }
 
     private boolean fill() throws IOException {
       while (position == plain.length) {
-        byte[] encrypted;
-        try {
-          int length = in.readInt();
-          if (length < TAG_BYTES || length > MAX_CHUNK + TAG_BYTES) {
-            throw new IOException("The recording is damaged");
-          }
-          encrypted = new byte[length];
-          in.readFully(encrypted);
-        } catch (EOFException e) {
+        byte[] content = next();
+        if (content == null) {
           return false;
         }
-        try {
-          plain = cipher(Cipher.DECRYPT_MODE, key, chunk++).doFinal(encrypted);
-        } catch (GeneralSecurityException e) {
-          throw new IOException("The recording is damaged, or was encrypted with another key", e);
-        }
+        plain = content;
         position = 0;
       }
       return true;

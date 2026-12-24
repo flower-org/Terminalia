@@ -43,3 +43,13 @@ export function element(tag, properties = {}, ...children) {
   created.append(...children.filter((c) => c != null));
   return created;
 }
+
+/** What's wrong with a recording, or null. */
+export function recordingProblem({ state, problem }) {
+  if (state === 'FAILED') return 'Nothing was recorded';
+  if (state === 'UNREADABLE') return "Can't be read at the moment. The gateway tries again when it restarts";
+  if (state !== 'INCOMPLETE') return null;
+  return problem === 'GATEWAY_STOPPED'
+    ? 'Incomplete: the gateway stopped unexpectedly, so the end is missing'
+    : "Incomplete: it couldn't be saved to the end";
+}

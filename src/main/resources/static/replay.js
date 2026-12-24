@@ -1,4 +1,4 @@
-import { call, formatDuration } from '/api.js';
+import { call, formatDuration, get, recordingProblem } from '/api.js';
 
 const byId = (id) => document.getElementById(id);
 const status = byId('status');
@@ -67,10 +67,15 @@ position.addEventListener('input', () => seek(Number(position.value)));
 
 try {
   const id = window.location.pathname.split('/').pop();
+  const recording = await get(`/recordings/${id}`);
+  const problem = recordingProblem(recording);
+  byId('problem').textContent = problem;
+  byId('problem').hidden = !problem;
   const lines = (await (await call('GET', `/recordings/${id}/content`)).text()).split('\n').filter(Boolean);
   header = JSON.parse(lines[0]);
   events = lines.slice(1).map((line) => JSON.parse(line));
-  duration = events.at(-1)?.[0] ?? 0;
+  // The list shows this duration too. Recordings of older versions have no event at their end
+  duration = Math.max(events.at(-1)?.[0] ?? 0, recording.durationMillis / 1000);
   document.title = byId('title').textContent = header.title ?? 'Recording';
   terminal.resize(header.width, header.height);
   terminal.open(byId('terminal'));

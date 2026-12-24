@@ -12,6 +12,7 @@ import com.terminalia.db.Json;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
+import com.terminalia.recording.FailingFile;
 import com.terminalia.recording.Recordings;
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.tool.ImportFile;
@@ -37,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +53,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.JsonNode;
@@ -82,6 +86,7 @@ class GatewayIT {
         - { id: missing, runAs: "@ME@", executable: /no/such/tool }
         - { id: leaky, runAs: "@ME@", executable: /usr/bin/env, env: { API_TOKEN: "{secret:demo-token}" } }
         - { id: login, runAs: "@ME@", executable: /bin/echo, args: ["using {token}"], params: { token: { type: string, sensitive: true } } }
+        - { id: casual, runAs: "@ME@", executable: /bin/echo, args: [hello], recording: best_effort }
         - { id: secret, runAs: "@ME@", executable: /bin/true }
       permissions:
         - { role: staff, tool: cat }
@@ -91,6 +96,7 @@ class GatewayIT {
         - { role: staff, tool: missing }
         - { role: staff, tool: leaky }
         - { role: staff, tool: login }
+        - { role: staff, tool: casual }
         - { role: admin, tool: secret }
       """
           .replace("@ME@", System.getProperty("user.name"));
@@ -605,11 +611,222 @@ class GatewayIT {
         for (var launch : launches) {
           String recording = launch.join().recordingId();
           assertTrue(store.recording(recording).get(10, TimeUnit.SECONDS).isEmpty());
-          assertThrows(IOException.class, () -> recordings.read(recording));
+          assertThrows(IOException.class, () -> recordings.read(recording, 100));
         }
       }
     } finally {
       worker.shutdown();
+    }
+  }
+
+  private interface ManagerTest {
+    void run(TerminalManager manager, TerminalManager.User user, TerminalStore store) throws Exception;
+  }
+
+  /** Runs {@code test} with a manager whose recordings fail as {@link FailingFile} says; "never" for none. */
+  private static void withRecordings(String failing, ManagerTest test) throws Exception {
+    withRecordings(context.getBean(TerminaliaProperties.class).recordings().key(), failing, test);
+  }
+
+  private static void withRecordings(@Nullable String key, String failing, ManagerTest test) throws Exception {
+    TerminaliaProperties config = context.getBean(TerminaliaProperties.class);
+    var files = new TerminaliaProperties.Recordings(config.recordings().directory(), key, config.recordings().retention());
+    String userId = get(bob, "/me").get("id").asString();
+    ExecutorService workers = Executors.newFixedThreadPool(4);
+    try (Database database = new Database(config.database(), workers)) {
+      var store = new TerminalStore(database);
+      var recordings =
+          new Recordings(files, file -> failing.equals("never") ? file : new FailingFile(file, failing));
+      try (var manager =
+          new TerminalManager(
+              config, new ToolStore(database), new UserStore(database), store, new Audit(database), recordings, workers,
+              workers)) {
+        manager.start();
+        test.run(manager, new TerminalManager.User(userId, false, new Audit.Actor(userId, null, null)), store);
+      }
+    } finally {
+      workers.shutdown();
+    }
+  }
+
+  private static List<String> strings(String sql, Object... values) {
+    return context.getBean(Database.class)
+        .read(c -> c.preparedQuery(sql).execute(Tuple.from(values)))
+        .thenApply(
+            rows -> {
+              List<String> found = new ArrayList<>();
+              rows.forEach(row -> found.add(String.valueOf(row.getValue(0))));
+              return found;
+            })
+        .join();
+  }
+
+  private static String recordingOf(String terminal) {
+    return strings("SELECT id FROM recordings WHERE terminal_id = ?", terminal).get(0);
+  }
+
+  private static void awaitRecording(String terminal, String state) throws Exception {
+    await(
+        "its recording is " + state,
+        () -> strings("SELECT state FROM recordings WHERE terminal_id = ?", terminal).equals(List.of(state)));
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        // tool   | fails | state     | reason           | exit | recording  | problem       | audit
+        "leaky    | never | EXITED     |                  | 0 | COMPLETE   |               | exit code 0",
+        "leaky    | sync1 | TERMINATED | RECORDING_FAILED |   | INCOMPLETE | WRITE_FAILED  | RECORDING_FAILED, exit code 0, recording incomplete",
+        "stubborn | 2     | TERMINATED | RECORDING_FAILED |   | INCOMPLETE | WRITE_FAILED  | RECORDING_FAILED, recording incomplete",
+        "casual   | sync2 | EXITED     |                  | 0 | INCOMPLETE | WRITE_FAILED  | exit code 0, recording incomplete",
+        "casual   | 1     | EXITED     |                  | 0 | FAILED     | NOT_STARTED   | exit code 0",
+      })
+  void neverShowsAFailedRecordingAsComplete(
+      String tool, String failing, String state, @Nullable String reason, @Nullable Integer exitCode, String recording,
+      @Nullable String problem, String audited) throws Exception {
+    withRecordings(
+        failing,
+        (manager, user, store) -> {
+          String id = manager.launch(user, tool, Map.of(), 80, 24).get(10, TimeUnit.SECONDS).id();
+          await("it ended", () -> strings("SELECT 1 FROM terminals WHERE id = ? AND ended_at IS NOT NULL", id).size() == 1);
+          awaitRecording(id, recording);
+
+          JsonNode terminal = get(bob, "/terminals/" + id);
+          assertEquals(state, terminal.get("state").asString());
+          assertEquals(reason, terminal.has("terminationReason") ? terminal.get("terminationReason").asString() : null);
+          assertEquals(exitCode, terminal.has("exitCode") ? terminal.get("exitCode").asInt() : null);
+          assertEquals(!recording.equals("FAILED"), terminal.has("recordingId"));
+          assertEquals(
+              List.of(audited), strings("SELECT details FROM audit_events WHERE terminal_id = ? AND event_type = 'END'", id));
+
+          String path = "/recordings/" + recordingOf(id);
+          JsonNode shown = get(bob, path);
+          assertEquals(recording, shown.get("state").asString());
+          assertEquals(problem, shown.has("problem") ? shown.get("problem").asString() : null);
+          HttpResponse<String> content = send(bob, "GET", "/api/v1" + path + "/content", null, false);
+          assertEquals(recording.equals("FAILED") ? 409 : 200, content.statusCode(), content.body());
+          assertEquals(recording.equals("COMPLETE"), content.body().strip().endsWith("\"o\",\"\"]"), content.body());
+        });
+  }
+
+  @Test
+  void doesNotStartAToolThatMustBeRecordedButCannotBe() throws Exception {
+    withRecordings(
+        "1",
+        (manager, user, store) -> {
+          var launch = manager.launch(user, "leaky", Map.of(), 80, 24);
+          var error = assertThrows(ExecutionException.class, () -> launch.get(10, TimeUnit.SECONDS));
+          assertTrue(String.valueOf(error.getMessage()).contains("could not be started"), error.getMessage());
+        });
+  }
+
+  @Test
+  void othersCannotSeeARecordingsState() throws Exception {
+    String id = launch(alice, "casual", "{}");
+    awaitRecording(id, "COMPLETE");
+    assertEquals(404, send(bob, "GET", "/api/v1/recordings/" + recordingOf(id), null, false).statusCode());
+  }
+
+  /** Three recordings a crash left unfinished: with everything, cut short, and with nothing usable. */
+  private static List<String> unfinishedRecordings() throws Exception {
+    List<String> terminals = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      String id = launch(bob, "casual", "{}");
+      awaitRecording(id, "COMPLETE");
+      terminals.add(id);
+      strings("UPDATE recordings SET state = 'RECORDING', size_bytes = NULL, duration_millis = NULL WHERE terminal_id = ?", id);
+    }
+    Path cut = fileOf(terminals.get(1));
+    byte[] stored = Files.readAllBytes(cut);
+    Files.write(cut, java.util.Arrays.copyOf(stored, stored.length - 5));
+    Files.write(fileOf(terminals.get(2)), new byte[10]);
+    return terminals;
+  }
+
+  private static Path fileOf(String terminal) {
+    return directory.resolve("recordings").resolve(recordingOf(terminal) + ".cast.enc");
+  }
+
+  @Test
+  void triesUnreadableRecordingsAgain() throws Exception {
+    String wrongKey = unfinishedRecordings().get(0);
+    String missing = unfinishedRecordings().get(0);
+    Path elsewhere = directory.resolve("elsewhere");
+    Files.move(fileOf(missing), elsewhere);
+    String otherKey = java.util.Base64.getEncoder().encodeToString(new byte[32]);
+    // Twice, as it has to be tried again also after that
+    for (int i = 0; i < 2; i++) {
+      withRecordings(
+          otherKey,
+          "never",
+          (manager, user, store) -> {
+            awaitRecording(wrongKey, "UNREADABLE");
+            awaitRecording(missing, "UNREADABLE");
+          });
+    }
+    String path = "/recordings/" + recordingOf(wrongKey);
+    JsonNode shown = get(bob, path);
+    assertFalse(shown.has("problem") || shown.has("sizeBytes"), shown.toString());
+    assertEquals(409, send(bob, "GET", "/api/v1" + path + "/content", null, false).statusCode());
+
+    withRecordings(
+        "never",
+        (manager, user, store) -> {
+          awaitRecording(wrongKey, "COMPLETE");
+          awaitRecording(missing, "UNREADABLE");
+        });
+    assertTrue(send(bob, "GET", "/api/v1" + path + "/content", null, false).body().contains("hello"));
+    Files.move(elsewhere, fileOf(missing));
+    withRecordings("never", (manager, user, store) -> awaitRecording(missing, "COMPLETE"));
+  }
+
+  @Test
+  void recoversRecordingsAfterACrash() throws Exception {
+    List<String> terminals = unfinishedRecordings();
+    withRecordings(
+        "never",
+        (manager, user, store) -> {
+          awaitRecording(terminals.get(0), "COMPLETE");
+          awaitRecording(terminals.get(1), "INCOMPLETE");
+          awaitRecording(terminals.get(2), "FAILED");
+        });
+    String path = "/recordings/" + recordingOf(terminals.get(1));
+    assertEquals("GATEWAY_STOPPED", get(bob, path).get("problem").asString());
+    HttpResponse<String> content = send(bob, "GET", "/api/v1" + path + "/content", null, false);
+    assertTrue(content.body().contains("hello"), content.body());
+  }
+
+  @Test
+  void upgradesRecordingsWithoutStates() throws Exception {
+    Database database = context.getBean(Database.class);
+    String complete = launch(bob, "casual", "{}");
+    String failed = launch(bob, "casual", "{}");
+    awaitRecording(complete, "COMPLETE");
+    awaitRecording(failed, "COMPLETE");
+    String crashed = unfinishedRecordings().get(0);
+    strings("UPDATE terminals SET termination_reason = 'RECORDING_FAILED' WHERE id = ?", failed);
+    for (boolean interrupted : new boolean[] {false, true}) {
+      strings("UPDATE recordings SET size_bytes = 0, duration_millis = 0 WHERE terminal_id = ?", crashed);
+      try {
+        if (interrupted) {
+          strings("ALTER TABLE recordings MODIFY state VARCHAR(16) NULL");
+          strings("UPDATE recordings SET state = NULL, problem = NULL");
+        } else {
+          strings("ALTER TABLE recordings DROP COLUMN state, DROP COLUMN problem");
+        }
+      } finally {
+        database.createSchema().get(20, TimeUnit.SECONDS);
+      }
+      awaitRecording(complete, "COMPLETE");
+      awaitRecording(failed, "INCOMPLETE");
+      awaitRecording(crashed, "RECORDING");
+      assertEquals(List.of("null"), strings("SELECT size_bytes FROM recordings WHERE terminal_id = ?", crashed));
+      assertEquals(
+          List.of("NO"),
+          strings(
+              "SELECT is_nullable FROM information_schema.columns WHERE table_schema = DATABASE()"
+                  + " AND table_name = 'recordings' AND column_name = 'state'"));
     }
   }
 

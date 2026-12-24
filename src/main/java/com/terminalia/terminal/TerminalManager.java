@@ -1,6 +1,8 @@
 package com.terminalia.terminal;
 
 import com.terminalia.TerminaliaProperties;
+import com.terminalia.api.model.RecordingProblem;
+import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.api.model.TerminationReason;
 import com.terminalia.db.Audit;
@@ -11,6 +13,7 @@ import com.terminalia.db.Json;
 import com.terminalia.db.Page;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.TerminalStore.NewTerminal;
+import com.terminalia.db.TerminalStore.RecordingEnd;
 import com.terminalia.db.TerminalStore.TerminalRow;
 import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
@@ -35,10 +38,12 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -54,6 +59,9 @@ import org.springframework.http.HttpStatus;
  */
 public final class TerminalManager implements AutoCloseable {
   private static final Logger LOGGER = LogManager.getLogger(TerminalManager.class);
+
+  /** How long a client may have to wait to be told of the end, if the database is slow. */
+  private static final int SAVE_SECONDS = 5;
 
   private final TerminaliaProperties config;
   private final ToolStore tools;
@@ -115,11 +123,40 @@ public final class TerminalManager implements AutoCloseable {
     if (leftovers > 0) {
       LOGGER.info("Marked {} terminals of an earlier run as terminated", leftovers);
     }
+    // Those of this run aren't among them yet. Reading them may take long, so launches don't wait for it
+    List<String> unfinished = store.unfinishedRecordings().join();
     tools.podmanAccounts().join().forEach(podman::removeLeftovers);
     started = true;
+    var unusedRecovery = recoverRecordings(unfinished);
     var unused = timer.scheduleWithFixedDelay(guarded(this::tick), 1, 1, TimeUnit.SECONDS);
     unused = timer.scheduleWithFixedDelay(guarded(this::endThoseOfDisabledUsers), 5, 5, TimeUnit.SECONDS);
     unused = timer.scheduleWithFixedDelay(guarded(this::startDeletingExpiredRecordings), 1, 60, TimeUnit.MINUTES);
+  }
+
+  private CompletableFuture<Void> recoverRecordings(List<String> ids) {
+    CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
+    for (String id : ids) {
+      done =
+          done.thenComposeAsync(ignored -> recoverRecording(id), launchExecutor)
+              .exceptionally(
+                  error -> {
+                    LOGGER.error("Couldn't recover recording {}", id, error);
+                    return null;
+                  });
+    }
+    return done;
+  }
+
+  private CompletableFuture<Void> recoverRecording(String id) {
+    RecordingEnd end;
+    try {
+      end = recordings.recover(id);
+    } catch (IOException e) {
+      LOGGER.error("Recording {} of an earlier run can't be read. The next start of the gateway tries again", id, e);
+      return store.recordingUnreadable(id);
+    }
+    LOGGER.info("Recording {} of an earlier run is {}", id, end.state());
+    return store.recordingRecovered(id, end);
   }
 
   /** A scheduled task that throws wouldn't run again. */
@@ -203,16 +240,19 @@ public final class TerminalManager implements AutoCloseable {
    */
   private RunningTerminal start(NewTerminal info, Tool tool, CommandResolver.Resolved command, int cols, int rows) {
     Recorder recorder = null;
+    String recordingId = info.recordingId();
     try {
-      if (info.recordingId() != null) {
+      if (recordingId != null) {
         try {
-          recorder = recordings.start(info.recordingId(), tool.name(), cols, rows);
+          recorder = recordings.start(recordingId, tool.name(), cols, rows);
         } catch (IOException e) {
           if (tool.recording() == Tool.Recording.REQUIRED) {
             throw e;
           }
           LOGGER.error("Recording {} failed to start", info.id(), e);
-          discardRecording(info, null);
+          deleteFile(recordingId);
+          RecordingEnd nothing = new RecordingEnd(RecordingState.FAILED, RecordingProblem.NOT_STARTED, 0, 0);
+          var unused = persist(info.id(), () -> store.recordingEnded(recordingId, nothing));
         }
       }
       TerminalBackend backend = java.util.Objects.requireNonNull(backends.get(tool.backend()));
@@ -232,7 +272,7 @@ public final class TerminalManager implements AutoCloseable {
       }
       Audit.Event event =
           new Audit.Event(Audit.Type.END, Outcome.FAILED, Actor.GATEWAY, info.id(), tool.id(), message);
-      var unused = persist(info.id(), () -> store.ended(info.id(), TerminalState.FAILED, null, null, Instant.now(), event));
+      var unused = persist(info.id(), () -> store.ended(info.id(), TerminalState.FAILED, null, null, Instant.now(), null, null, event));
       throw startFailed();
     }
   }
@@ -243,15 +283,23 @@ public final class TerminalManager implements AutoCloseable {
 
   private void discardRecording(NewTerminal info, @Nullable Recorder recorder) {
     String id = java.util.Objects.requireNonNull(info.recordingId());
-    try {
-      if (recorder != null) {
+    if (recorder != null) {
+      try {
         recorder.close();
+      } catch (IOException e) {
+        LOGGER.warn("Couldn't close recording {}", id, e);
       }
-      recordings.delete(id);
-    } catch (IOException e) {
-      LOGGER.warn("Couldn't delete recording {}", id, e);
     }
+    deleteFile(id);
     var unused = persist(info.id(), () -> store.deleteRecording(id));
+  }
+
+  private void deleteFile(String recordingId) {
+    try {
+      recordings.delete(recordingId);
+    } catch (IOException e) {
+      LOGGER.warn("Couldn't delete recording {}", recordingId, e);
+    }
   }
 
   private interface Write {
@@ -303,18 +351,23 @@ public final class TerminalManager implements AutoCloseable {
     Audit.Event event =
         new Audit.Event(
             Audit.Type.END, Outcome.ALLOWED, Actor.GATEWAY, info.id(), info.toolId(),
-            reason == null ? "exit code " + terminal.exitCode() : reason.getValue());
+            terminal.describeEnd());
     CompletableFuture<Void> saved =
-        persist(info.id(), () -> store.ended(info.id(), terminal.state(), reason, terminal.exitCode(), endedAt, event));
-    Recorder recorder = terminal.recorder();
-    if (recorder != null) {
-      String recordingId = java.util.Objects.requireNonNull(info.recordingId());
-      long millis = java.time.Duration.between(info.createdAt(), endedAt).toMillis();
-      saved = saved.thenCombine(
-          persist(info.id(), () -> store.recordingFinished(recordingId, recorder.size(), millis)), (a, b) -> null);
-    }
-    if (closing) {
-      saved.join();
+        persist(
+            info.id(),
+            () ->
+                store.ended(
+                    info.id(), terminal.state(), reason, terminal.exitCode(), endedAt, info.recordingId(),
+                    terminal.recordingEnd(), event));
+    // The client is told next, and may ask for the recording at once. This is the terminal's own thread, so it may wait
+    try {
+      saved.get(SAVE_SECONDS, TimeUnit.SECONDS);
+    } catch (TimeoutException e) {
+      LOGGER.warn("Saving the end of terminal {} takes long", info.id());
+    } catch (ExecutionException e) {
+      LOGGER.error("Couldn't save the end of terminal {}", info.id(), e);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
   }
 

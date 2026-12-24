@@ -126,7 +126,7 @@ public final class Database implements AutoCloseable {
         || error instanceof VertxException;
   }
 
-  /** Creates the tables that don't exist. */
+  /** Creates the tables that don't exist, and upgrades those of earlier versions. */
   public CompletableFuture<Void> createSchema() {
     String schema;
     try (InputStream in = Database.class.getResourceAsStream("terminalia-schema.sql")) {
@@ -143,7 +143,51 @@ public final class Database implements AutoCloseable {
         created = created.compose(ignored -> pool.query(statement).execute().mapEmpty());
       }
     }
-    return completing(created);
+    return completing(created.compose(ignored -> addRecordingStates()));
+  }
+
+  /**
+   * Upgrades a recordings table without states. MySQL has no ADD COLUMN IF NOT EXISTS. The state is made NOT NULL last,
+   * so an interrupted upgrade is noticed and continued.
+   */
+  private Future<Void> addRecordingStates() {
+    return pool.query(
+            "SELECT is_nullable FROM information_schema.columns WHERE table_schema = DATABASE()"
+                + " AND table_name = 'recordings' AND column_name = 'state'")
+        .execute()
+        .compose(
+            rows -> {
+              Future<Void> added = Future.succeededFuture();
+              if (rows.size() == 0) {
+                added =
+                    statement(
+                        "ALTER TABLE recordings ADD COLUMN state VARCHAR(16) NULL AFTER input_recorded,"
+                            + " ADD COLUMN problem VARCHAR(32) NULL AFTER state");
+              } else if (rows.iterator().next().getString(0).equals("NO")) {
+                return added;
+              }
+              // A size of 0 was given to those a crash interrupted: the gateway will look at their files again
+              return added
+                  .compose(
+                      ignored ->
+                          statement(
+                              "UPDATE recordings r JOIN terminals t ON t.id = r.terminal_id SET"
+                                  + " r.problem = IF(r.size_bytes > 0 AND t.termination_reason = 'RECORDING_FAILED',"
+                                  + " 'WRITE_FAILED', NULL),"
+                                  + " r.state = CASE WHEN COALESCE(r.size_bytes, 0) = 0 THEN 'RECORDING'"
+                                  + " WHEN t.termination_reason = 'RECORDING_FAILED' THEN 'INCOMPLETE'"
+                                  + " ELSE 'COMPLETE' END WHERE r.state IS NULL"))
+                  .compose(
+                      ignored ->
+                          statement(
+                              "UPDATE recordings SET size_bytes = NULL, duration_millis = NULL"
+                                  + " WHERE state = 'RECORDING'"))
+                  .compose(ignored -> statement("ALTER TABLE recordings MODIFY state VARCHAR(16) NOT NULL"));
+            });
+  }
+
+  private Future<Void> statement(String sql) {
+    return pool.query(sql).execute().mapEmpty();
   }
 
   public static LocalDateTime utc(Instant instant) {

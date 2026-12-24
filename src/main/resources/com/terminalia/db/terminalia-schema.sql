@@ -80,7 +80,12 @@ CREATE TABLE IF NOT EXISTS recordings (
   user_id          VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   terminal_id      VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   input_recorded   BOOLEAN     NOT NULL,
-  -- Both NULL while recording
+  -- RECORDING, COMPLETE, INCOMPLETE (its end is missing), FAILED (nothing to replay), or UNREADABLE (not known: a crash
+  -- interrupted it and its file couldn't be read; the next start tries again)
+  state            VARCHAR(16) NOT NULL,
+  -- Why it's INCOMPLETE or FAILED
+  problem          VARCHAR(32) NULL,
+  -- Of what can be replayed; the file may have more. Both NULL while RECORDING or UNREADABLE
   size_bytes       BIGINT      NULL,
   duration_millis  BIGINT      NULL,
   started_at       DATETIME(3) NOT NULL,

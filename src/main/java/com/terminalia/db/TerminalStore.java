@@ -1,6 +1,8 @@
 package com.terminalia.db;
 
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
+import com.terminalia.api.model.RecordingProblem;
+import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.api.model.TerminationReason;
 import io.vertx.core.Future;
@@ -52,18 +54,25 @@ public final class TerminalStore {
       String toolId,
       String toolName,
       boolean inputRecorded,
+      RecordingState state,
+      @Nullable RecordingProblem problem,
       @Nullable Long sizeBytes,
       @Nullable Long durationMillis,
       LocalDateTime startedAt,
       LocalDateTime expiresAt) {}
 
+  /** How a recording ended. The size and duration are of what can be replayed. */
+  public record RecordingEnd(
+      RecordingState state, @Nullable RecordingProblem problem, long sizeBytes, long durationMillis) {}
+
   private static final String TERMINALS =
       "SELECT t.id, t.user_id, t.tool_id, t.tool_name, t.state, t.termination_reason, t.exit_code, t.created_at,"
-          + " t.ended_at, r.id AS recording_id FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id WHERE ";
+          + " t.ended_at, r.id AS recording_id FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id"
+          + " AND r.state <> 'FAILED' WHERE ";
 
   private static final String RECORDINGS =
       "SELECT r.id, r.user_id, r.terminal_id, t.tool_id, t.tool_name, r.input_recorded, r.size_bytes,"
-          + " r.duration_millis, r.started_at, r.expires_at"
+          + " r.duration_millis, r.started_at, r.expires_at, r.state, r.problem"
           + " FROM recordings r JOIN terminals t ON t.id = r.terminal_id WHERE ";
 
   private final Database database;
@@ -106,8 +115,8 @@ public final class TerminalStore {
       return Future.succeededFuture();
     }
     return c.preparedQuery(
-            "INSERT INTO recordings (id, user_id, terminal_id, input_recorded, started_at, expires_at)"
-                + " VALUES (?, ?, ?, 0, ?, ?)")
+            "INSERT INTO recordings (id, user_id, terminal_id, input_recorded, state, started_at, expires_at)"
+                + " VALUES (?, ?, ?, 0, 'RECORDING', ?, ?)")
         .execute(
             Tuple.of(
                 t.recordingId(), t.userId(), t.id(), Database.utc(t.createdAt()), Database.utc(t.recordingExpiresAt())))
@@ -122,12 +131,15 @@ public final class TerminalStore {
                 .mapEmpty());
   }
 
+  /** Saves the terminal's end together with its recording's, so they can't contradict each other. */
   public CompletableFuture<Void> ended(
       String id,
       TerminalState state,
       @Nullable TerminationReason reason,
       @Nullable Integer exitCode,
       Instant endedAt,
+      @Nullable String recordingId,
+      @Nullable RecordingEnd recording,
       Audit.Event event) {
     Tuple row = Tuple.tuple();
     row.addString(state.getValue()).addString(reason == null ? null : reason.getValue()).addInteger(exitCode)
@@ -137,21 +149,66 @@ public final class TerminalStore {
             c.preparedQuery(
                     "UPDATE terminals SET state = ?, termination_reason = ?, exit_code = ?, ended_at = ? WHERE id = ?")
                 .execute(row)
+                .compose(
+                    ignored ->
+                        recordingId == null || recording == null
+                            ? Future.succeededFuture()
+                            : endRecording(c, recordingId, recording, ""))
                 .compose(ignored -> Audit.insert(c, event)));
   }
 
-  /** Marks what an earlier run of the gateway left unfinished. Returns how many there were. */
+  private static Future<Void> endRecording(SqlClient c, String id, RecordingEnd end, String condition) {
+    RecordingProblem problem = end.problem();
+    return c.preparedQuery(
+            "UPDATE recordings SET state = ?, problem = ?, size_bytes = ?, duration_millis = ? WHERE id = ?" + condition)
+        .execute(
+            Tuple.of(
+                end.state().getValue(), problem == null ? null : problem.getValue(), end.sizeBytes(),
+                end.durationMillis(), id))
+        .mapEmpty();
+  }
+
+  public CompletableFuture<Void> recordingEnded(String id, RecordingEnd end) {
+    return database.read(c -> endRecording(c, id, end, ""));
+  }
+
+  /** Like {@link #recordingEnded}, for one an earlier run left unfinished. */
+  public CompletableFuture<Void> recordingRecovered(String id, RecordingEnd end) {
+    return database.read(c -> endRecording(c, id, end, " AND state IN ('RECORDING', 'UNREADABLE')"));
+  }
+
+  /** For one an earlier run left unfinished: it's among the {@link #unfinishedRecordings} again next time. */
+  public CompletableFuture<Void> recordingUnreadable(String id) {
+    return database.read(
+        c ->
+            c.preparedQuery("UPDATE recordings SET state = 'UNREADABLE' WHERE id = ? AND state = 'RECORDING'")
+                .execute(Tuple.of(id))
+                .mapEmpty());
+  }
+
+  public CompletableFuture<List<String>> unfinishedRecordings() {
+    return ids("SELECT id FROM recordings WHERE state IN ('RECORDING', 'UNREADABLE')", Tuple.tuple());
+  }
+
+  private CompletableFuture<List<String>> ids(String sql, Tuple values) {
+    return database
+        .read(c -> c.preparedQuery(sql).execute(values))
+        .thenApply(
+            rows -> {
+              List<String> ids = new ArrayList<>();
+              rows.forEach(row -> ids.add(row.getString(0)));
+              return ids;
+            });
+  }
+
+  /** Marks the terminals an earlier run of the gateway left unfinished. Returns how many there were. */
   public CompletableFuture<Integer> endLeftovers() {
     return database.transaction(
         c ->
-            c.query("UPDATE recordings SET size_bytes = 0, duration_millis = 0 WHERE size_bytes IS NULL")
-                .execute()
-                .compose(
-                    ignored ->
-                        c.preparedQuery(
-                                "UPDATE terminals SET state = 'TERMINATED', termination_reason = 'GATEWAY_RESTART',"
-                                    + " ended_at = ? WHERE ended_at IS NULL")
-                            .execute(Tuple.of(Database.utc(Instant.now()))))
+            c.preparedQuery(
+                    "UPDATE terminals SET state = 'TERMINATED', termination_reason = 'GATEWAY_RESTART',"
+                        + " ended_at = ? WHERE ended_at IS NULL")
+                .execute(Tuple.of(Database.utc(Instant.now())))
                 .map(rows -> rows.rowCount()));
   }
 
@@ -192,31 +249,14 @@ public final class TerminalStore {
         row.getLocalDateTime(8), row.getString(9));
   }
 
-  public CompletableFuture<Void> recordingFinished(String id, long sizeBytes, long durationMillis) {
-    return database.read(
-        c ->
-            c.preparedQuery("UPDATE recordings SET size_bytes = ?, duration_millis = ? WHERE id = ?")
-                .execute(Tuple.of(sizeBytes, durationMillis, id))
-                .mapEmpty());
-  }
-
   public CompletableFuture<Void> deleteRecording(String id) {
     return database.read(c -> c.preparedQuery("DELETE FROM recordings WHERE id = ?").execute(Tuple.of(id)).mapEmpty());
   }
 
   public CompletableFuture<List<String>> expiredRecordings() {
-    return database
-        .read(
-            c ->
-                c.preparedQuery(
-                        "SELECT id FROM recordings WHERE expires_at < ? AND size_bytes IS NOT NULL LIMIT 1000")
-                    .execute(Tuple.of(Database.utc(Instant.now()))))
-        .thenApply(
-            rows -> {
-              List<String> ids = new ArrayList<>();
-              rows.forEach(row -> ids.add(row.getString(0)));
-              return ids;
-            });
+    return ids(
+        "SELECT id FROM recordings WHERE expires_at < ? AND state <> 'RECORDING' LIMIT 1000",
+        Tuple.of(Database.utc(Instant.now())));
   }
 
   public CompletableFuture<Optional<RecordingRow>> recording(String id) {
@@ -267,8 +307,10 @@ public final class TerminalStore {
   }
 
   private static RecordingRow recording(Row row) {
+    String problem = row.getString(11);
     return new RecordingRow(
         row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getBoolean(5),
+        RecordingState.fromValue(row.getString(10)), problem == null ? null : RecordingProblem.fromValue(problem),
         row.getLong(6), row.getLong(7), row.getLocalDateTime(8), row.getLocalDateTime(9));
   }
 }

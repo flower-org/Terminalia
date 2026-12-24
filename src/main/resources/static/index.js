@@ -1,4 +1,4 @@
-import { call, element, formatDuration, formatTime, get } from '/api.js';
+import { call, element, formatDuration, formatTime, get, recordingProblem } from '/api.js';
 
 const byId = (id) => document.getElementById(id);
 let me;
@@ -137,8 +137,9 @@ function runningItem(terminal) {
 }
 
 function recordingItem(recording) {
-  const done = recording.durationMillis != null;
-  const length = done ? formatDuration(recording.durationMillis) : 'still recording';
+  const replayable = recording.state === 'COMPLETE' || recording.state === 'INCOMPLETE';
+  const length = replayable ? `, ${formatDuration(recording.durationMillis)}` : recording.state === 'RECORDING' ? ', still recording' : '';
+  const problem = recordingProblem(recording);
   const whose = recording.userId === me.id ? '' : `, user ${recording.userId}`;
   return element(
     'li',
@@ -147,12 +148,13 @@ function recordingItem(recording) {
       'div',
       {},
       element('strong', { textContent: recording.toolName }),
-      element('p', { className: 'soft', textContent: `${formatTime(recording.startedAt)}, ${length}${whose}` }),
+      element('p', { className: 'soft', textContent: `${formatTime(recording.startedAt)}${length}${whose}` }),
+      problem && element('p', { className: 'error', textContent: problem }),
     ),
     element(
       'div',
       { className: 'actions' },
-      done ? element('a', { className: 'button', href: `/recordings/${recording.id}`, textContent: 'Replay' }) : null,
+      replayable ? element('a', { className: 'button', href: `/recordings/${recording.id}`, textContent: 'Replay' }) : null,
     ),
   );
 }

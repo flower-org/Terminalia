@@ -198,6 +198,26 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         default: { $ref: "#/components/responses/UnexpectedError" }
 
+  /recordings/{recordingId}:
+    get:
+      tags: [Recordings]
+      operationId: getRecording
+      summary: Get what is known about a recording, such as whether it is complete
+      parameters:
+        - name: recordingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The recording's metadata
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Recording" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
   /recordings/{recordingId}/content:
     get:
       tags: [Recordings]
@@ -218,7 +238,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: The terminal is still being recorded
+          description: The state is not COMPLETE or INCOMPLETE, so there is nothing to download now
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
@@ -430,9 +450,26 @@ components:
           type: string
           description: Absent on the last page
 
+    RecordingState:
+      type: string
+      description: >
+        COMPLETE has all output the gateway received from the tool. INCOMPLETE
+        can be replayed, but its end is missing. FAILED has nothing to replay.
+        UNREADABLE was interrupted, and what it has is not known because its
+        file could not be read; the gateway tries again when it starts.
+      enum: [RECORDING, COMPLETE, INCOMPLETE, FAILED, UNREADABLE]
+
+    RecordingProblem:
+      type: string
+      description: >
+        NOT_STARTED: the recording could not be started. WRITE_FAILED: it could
+        not be written to its end. GATEWAY_STOPPED: the gateway stopped
+        unexpectedly while recording.
+      enum: [NOT_STARTED, WRITE_FAILED, GATEWAY_STOPPED]
+
     Recording:
       type: object
-      required: [id, terminalId, toolId, toolName, userId, startedAt, inputRecorded, expiresAt]
+      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt]
       properties:
         id: { type: string, format: uuid }
         terminalId: { type: string, format: uuid }
@@ -441,15 +478,17 @@ components:
         userId:
           type: string
           description: The user who ran the tool
+        state: { $ref: "#/components/schemas/RecordingState" }
+        problem: { $ref: "#/components/schemas/RecordingProblem" }
         startedAt: { type: string, format: date-time }
         durationMillis:
           type: integer
           format: int64
-          description: Absent while still recording
+          description: Of what can be replayed. Absent if RECORDING or UNREADABLE
         sizeBytes:
           type: integer
           format: int64
-          description: Absent while still recording
+          description: Of what can be replayed. Absent if RECORDING or UNREADABLE
         inputRecorded:
           type: boolean
           description: Whether keystrokes were recorded as well as output

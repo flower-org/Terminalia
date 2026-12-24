@@ -1,8 +1,10 @@
 package com.terminalia.terminal;
 
+import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.api.model.TerminationReason;
 import com.terminalia.db.TerminalStore.NewTerminal;
+import com.terminalia.db.TerminalStore.RecordingEnd;
 import com.terminalia.recording.Recorder;
 import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool;
@@ -10,6 +12,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import org.apache.logging.log4j.LogManager;
@@ -49,11 +53,11 @@ final class RunningTerminal {
   private @Nullable TerminationReason reason;
   private long terminatedNanos;
   private boolean killed;
-  private boolean recordingFailed;
   private long activeNanos = System.nanoTime();
   private long detachedNanos = System.nanoTime();
   private TerminalState state = TerminalState.DETACHED;
   private @Nullable Integer exitCode;
+  private @Nullable RecordingEnd recordingEnd;
   private @Nullable Instant endedAt;
 
   RunningTerminal(
@@ -217,6 +221,7 @@ final class RunningTerminal {
       Thread.currentThread().interrupt();
     } catch (RuntimeException e) {
       LOGGER.error("Reading output of {} failed", info.id(), e);
+      recordingFailed();
       process.kill();
     }
     finish();
@@ -236,19 +241,19 @@ final class RunningTerminal {
       Thread.currentThread().interrupt();
       code = -1;
     }
-    if (recorder != null) {
-      try {
-        recorder.close();
-      } catch (IOException e) {
-        LOGGER.error("Couldn't finish the recording of {}", info.id(), e);
-      }
-    }
+    RecordingEnd recorded = recorder == null ? null : recorder.finish();
     Attachment current;
     synchronized (this) {
       endedAt = Instant.now();
+      recordingEnd = recorded;
+      if (reason == null) {
+        exitCode = code;
+        if (recording == Tool.Recording.REQUIRED && isIncomplete(recorded)) {
+          reason = TerminationReason.RECORDING_FAILED;
+        }
+      }
       if (reason == null) {
         state = TerminalState.EXITED;
-        exitCode = code;
       } else {
         state = TerminalState.TERMINATED;
       }
@@ -268,7 +273,7 @@ final class RunningTerminal {
     Integer endCode;
     synchronized (this) {
       endState = state;
-      endCode = exitCode;
+      endCode = exitCode();
     }
     try {
       to.client.ended(endState, endCode);
@@ -299,24 +304,28 @@ final class RunningTerminal {
   }
 
   private void record(RecorderCall what) {
-    if (recorder == null || recordingFailed()) {
+    if (recorder == null) {
       return;
     }
     try {
       what.to(recorder);
-    } catch (IOException e) {
+    } catch (IOException | RuntimeException e) {
       LOGGER.error("Recording {} failed", info.id(), e);
-      synchronized (this) {
-        recordingFailed = true;
-      }
+      recordingFailed();
+    }
+  }
+
+  private void recordingFailed() {
+    if (recorder != null) {
+      recorder.fail();
       if (recording == Tool.Recording.REQUIRED) {
         terminate(TerminationReason.RECORDING_FAILED);
       }
     }
   }
 
-  private synchronized boolean recordingFailed() {
-    return recordingFailed;
+  private static boolean isIncomplete(@Nullable RecordingEnd recorded) {
+    return recorded != null && recorded.state() != RecordingState.COMPLETE;
   }
 
   /** Asks the tool to end; {@link #tick} kills it if it doesn't. Returns whether this was what ends it. */
@@ -382,8 +391,29 @@ final class RunningTerminal {
     return reason;
   }
 
+  /** Only if it's EXITED: not if the tool ended by itself, but its required recording is incomplete. */
   synchronized @Nullable Integer exitCode() {
-    return exitCode;
+    return state == TerminalState.EXITED ? exitCode : null;
+  }
+
+  /** How the recording ended: null if there is none, or it hasn't. */
+  synchronized @Nullable RecordingEnd recordingEnd() {
+    return recordingEnd;
+  }
+
+  /** For the audit log. */
+  synchronized String describeEnd() {
+    List<String> parts = new ArrayList<>();
+    if (reason != null) {
+      parts.add(reason.getValue());
+    }
+    if (exitCode != null) {
+      parts.add("exit code " + exitCode);
+    }
+    if (isIncomplete(recordingEnd)) {
+      parts.add("recording incomplete");
+    }
+    return String.join(", ", parts);
   }
 
   synchronized @Nullable Instant endedAt() {

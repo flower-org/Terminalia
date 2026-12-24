@@ -8,6 +8,7 @@ import com.terminalia.api.model.CreateTerminalRequest;
 import com.terminalia.api.model.CurrentUser;
 import com.terminalia.api.model.Recording;
 import com.terminalia.api.model.RecordingPage;
+import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.Terminal;
 import com.terminalia.api.model.TerminalPage;
 import com.terminalia.api.model.TerminalState;
@@ -267,10 +268,27 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     Recording result =
         new Recording(
             UUID.fromString(row.id()), UUID.fromString(row.terminalId()), row.toolId(), row.toolName(), row.userId(),
-            Database.utc(row.startedAt()), row.inputRecorded(), Database.utc(row.expiresAt()));
+            row.state(), Database.utc(row.startedAt()), row.inputRecorded(), Database.utc(row.expiresAt()));
+    result.setProblem(row.problem());
     result.setSizeBytes(row.sizeBytes());
     result.setDurationMillis(row.durationMillis());
     return result;
+  }
+
+  /** The recording, if the user may view it. Otherwise it's as if it didn't exist. */
+  private CompletableFuture<RecordingRow> visibleRecording(AppUser user, UUID id) {
+    return store
+        .recording(id.toString())
+        .thenApply(
+            found ->
+                found
+                    .filter(r -> user.user().viewRecordings() || r.userId().equals(user.user().id()))
+                    .orElseThrow(ApiException::notFound));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<Recording>> getRecording(UUID recordingId) {
+    return visibleRecording(user(), recordingId).thenApply(row -> ResponseEntity.ok(recording(row)));
   }
 
   @Override
@@ -278,16 +296,18 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     AppUser user = user();
     Audit.Actor actor = user.actor(request.getRemoteAddr());
     String id = recordingId.toString();
-    return store
-        .recording(id)
+    return visibleRecording(user, recordingId)
         .thenApply(
-            found -> {
-              RecordingRow row =
-                  found
-                      .filter(r -> user.user().viewRecordings() || r.userId().equals(user.user().id()))
-                      .orElseThrow(ApiException::notFound);
-              if (row.sizeBytes() == null) {
+            row -> {
+              if (row.state() == RecordingState.UNREADABLE) {
+                throw new ApiException(HttpStatus.CONFLICT, "unreadable", "The recording can't be read at the moment");
+              }
+              Long size = row.sizeBytes();
+              if (row.state() == RecordingState.RECORDING || size == null) {
                 throw new ApiException(HttpStatus.CONFLICT, "still_recording", "The terminal is still being recorded");
+              }
+              if (row.state() == RecordingState.FAILED) {
+                throw new ApiException(HttpStatus.CONFLICT, "nothing_recorded", "Nothing was recorded");
               }
               audit.record(
                   new Audit.Event(
@@ -295,7 +315,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
               try {
                 return ResponseEntity.ok()
                     .contentType(MediaType.parseMediaType("application/x-asciicast"))
-                    .body(new InputStreamResource(recordings.read(id)));
+                    .body(new InputStreamResource(recordings.read(id, size)));
               } catch (IOException e) {
                 throw new java.io.UncheckedIOException(e);
               }
