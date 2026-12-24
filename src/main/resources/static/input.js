@@ -10,6 +10,7 @@ export class InputSender {
   #room = 0;
   /** Whether this connection has sent anything since the gateway last had nothing outstanding. */
   #unconfirmed = false;
+  #paused = false;
 
   constructor(send) {
     this.#send = send;
@@ -39,6 +40,16 @@ export class InputSender {
     this.#pump();
   }
 
+  /** Sends nothing more until it's resumed, whatever there's room for. What waits here is kept. */
+  pause() {
+    this.#paused = true;
+  }
+
+  resume() {
+    this.#paused = false;
+    this.#pump();
+  }
+
   /** For a new connection: drops what's waiting. */
   reset() {
     this.#queue = [];
@@ -48,7 +59,7 @@ export class InputSender {
   }
 
   #pump() {
-    while (this.#queue.length > 0 && this.#room > 0) {
+    while (!this.#paused && this.#queue.length > 0 && this.#room > 0) {
       const first = this.#queue[0];
       const length = Math.min(first.length, CHUNK, this.#room);
       this.#send(first.subarray(0, length));

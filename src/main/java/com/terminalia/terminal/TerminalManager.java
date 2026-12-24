@@ -640,6 +640,13 @@ public final class TerminalManager implements AutoCloseable {
     if (running != null) {
       return row(running);
     }
+    Startup startup = starting.get(stored.id());
+    TerminationReason cancelled = startup == null ? null : startup.reason();
+    if (cancelled != null && stored.endedAt() == null) {
+      return new TerminalRow(
+          stored.id(), stored.userId(), stored.toolId(), stored.toolName(), stored.state(), cancelled, null,
+          stored.createdAt(), null, stored.recordingId());
+    }
     TerminalEnd end = saves.end(stored.id());
     if (end == null) {
       return stored;
@@ -654,7 +661,7 @@ public final class TerminalManager implements AutoCloseable {
     NewTerminal info = t.info;
     Instant endedAt = t.endedAt();
     return new TerminalRow(
-        info.id(), info.userId(), info.toolId(), info.toolName(), t.state(), endedAt == null ? null : t.reason(),
+        info.id(), info.userId(), info.toolId(), info.toolName(), t.state(), t.reason(),
         t.exitCode(), Database.utc(info.createdAt()), endedAt == null ? null : Database.utc(endedAt),
         t.recorder() == null ? null : info.recordingId());
   }

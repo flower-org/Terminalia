@@ -2,6 +2,15 @@ import { call, element, formatDuration, formatTime, get, recordingProblem } from
 
 const byId = (id) => document.getElementById(id);
 let me;
+// Answers can arrive in another order than they were asked for
+let asked = 0;
+let shown = 0;
+let refreshFailed = false;
+/** Terminals the user has ended here: an answer from before that mustn't undo it. */
+const ended = new Set();
+let runningTerminals = [];
+let watching = false;
+let watchTimer = null;
 
 function showError(error) {
   byId('error').textContent = error ? error.message : '';
@@ -109,20 +118,27 @@ function toolItem(tool) {
   );
 }
 
+const isEnding = (terminal) => Boolean(terminal.terminationReason) || ended.has(terminal.id);
+
 function runningItem(terminal) {
   const end = element('button', { type: 'button', textContent: 'End' });
   end.addEventListener('click', async () => {
-    end.disabled = true;
+    ended.add(terminal.id);
+    showRunning();
     try {
       await call('DELETE', `/terminals/${terminal.id}`);
-      setTimeout(refresh, 500);
+      watching = true;
     } catch (error) {
-      end.disabled = false;
+      ended.delete(terminal.id);
+      showRunning();
       showError(error);
     }
+    await refresh();
   });
   const starting = terminal.state === 'STARTING';
-  const state = starting ? 'still starting' : terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
+  const ending = isEnding(terminal);
+  end.disabled = ending;
+  const state = ending ? 'ending' : starting ? 'still starting' : terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
   return element(
     'li',
     { className: 'row' },
@@ -135,7 +151,7 @@ function runningItem(terminal) {
     element(
       'div',
       { className: 'actions' },
-      starting ? null : element('a', { className: 'button', href: `/terminals/${terminal.id}`, target: '_blank', textContent: 'Open' }),
+      starting || ending ? null : element('a', { className: 'button', href: `/terminals/${terminal.id}`, target: '_blank', textContent: 'Open' }),
       end,
     ),
   );
@@ -164,20 +180,42 @@ function recordingItem(recording) {
   );
 }
 
+function showRunning() {
+  byId('running').replaceChildren(...runningTerminals.map(runningItem));
+  byId('running-section').hidden = runningTerminals.length === 0;
+}
+
 async function refresh() {
+  const number = ++asked;
   try {
     const [running, recordings] = await Promise.all([
       get('/terminals?state=STARTING&state=RUNNING&state=DETACHED'),
       get('/recordings?limit=20'),
     ]);
-    byId('running').replaceChildren(...running.items.map(runningItem));
-    byId('running-section').hidden = running.items.length === 0;
+    if (number < shown) return;
+    shown = number;
+    if (refreshFailed) showError(null);
+    refreshFailed = false;
+    runningTerminals = running.items;
+    showRunning();
+    // Only for a moment, so it's worth watching
+    watching = runningTerminals.some(isEnding);
+    watch(500);
     byId('recordings').replaceChildren(...recordings.items.map(recordingItem));
     byId('recordings-section').hidden = recordings.items.length === 0;
     showMore(recordings.nextCursor);
   } catch (error) {
+    if (number < shown) return;
+    refreshFailed = true;
     showError(error);
+    watch(2000);
   }
+}
+
+/** Looks again soon, as long as a terminal is ending. */
+function watch(millis) {
+  clearTimeout(watchTimer);
+  if (watching) watchTimer = setTimeout(refresh, millis);
 }
 
 function showMore(cursor) {

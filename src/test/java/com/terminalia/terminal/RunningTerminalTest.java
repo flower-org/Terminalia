@@ -297,6 +297,30 @@ class RunningTerminalTest {
     public void stalled() {}
   }
 
+  /** While it hasn't ended yet, nobody can go on working with it. */
+  @Test
+  void takesNoInputWhileItEnds() throws Exception {
+    Stubborn process = new Stubborn(1);
+    ByteArrayOutputStream read = new ByteArrayOutputStream();
+    process.input = read;
+    RunningTerminal terminal = terminal(process, LONG);
+    terminal.start();
+    Typist.attach(terminal, 'a', 10);
+    for (int i = 0; i < 100 && read.size() < 10; i++) {
+      Thread.sleep(20);
+    }
+    terminal.terminate(TerminationReason.USER_REQUEST);
+    Typist late = Typist.attach(terminal, 'b', 10);
+    assertEquals(10, late.sent);
+    assertEquals(false, late.refused);
+    // What's dropped doesn't count as on its way
+    assertEquals(late.room(), Typist.attach(terminal, 'c', 0).room());
+    Thread.sleep(200);
+    assertEquals("a".repeat(10), read.toString(java.nio.charset.StandardCharsets.US_ASCII));
+    process.kill();
+    awaitEnd(terminal);
+  }
+
   /** The tool doesn't read, and one client after the other sends all it may. */
   @Test
   void clientsShareTheRoomForInput() throws Exception {

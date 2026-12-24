@@ -152,7 +152,7 @@ final class RunningTerminal {
     /** Whether the input was taken: not if the tool has left too much of it unread. */
     boolean input(byte[] data) {
       synchronized (RunningTerminal.this) {
-        if (attachment != this || endedAt != null) {
+        if (attachment != this || endedAt != null || reason != null) {
           return true;
         }
         activeNanos = System.nanoTime();
@@ -535,6 +535,8 @@ final class RunningTerminal {
       }
       reason = why;
       terminatedNanos = System.nanoTime();
+      // Nobody can go on working with it while it ends. Still locked: once it's seen to be ending, that's so
+      input.close();
       notifyAll();
     }
     process.hangUp();

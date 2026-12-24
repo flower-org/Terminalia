@@ -58,12 +58,14 @@ const sendSize = () => control({ type: 'resize', cols: terminal.cols, rows: term
 const input = new InputSender((bytes) => socket.send(bytes));
 
 function sendInput(bytes) {
+  // The gateway wouldn't take it either
+  if (ending) return;
   if (!isOpen()) {
     inputLost = true;
     return;
   }
   // They were told, and went on
-  if (inputLost && !ending) status.textContent = 'Connected';
+  if (inputLost) status.textContent = 'Connected';
   inputLost = false;
   input.add(bytes);
   // Not at once: usually the tool is only a little slower
@@ -81,6 +83,15 @@ function showWaiting() {
   }
 }
 
+/** Or not, if that failed. */
+function setEnding(value) {
+  ending = value;
+  end.disabled = value;
+  // Not even what was pasted before
+  if (value) input.pause();
+  else input.resume();
+}
+
 function dropInput() {
   clearInterval(waitingTimer);
   waitingTimer = null;
@@ -95,10 +106,12 @@ function connect() {
 
   current.onopen = () => {
     attempts = 0;
-    status.textContent = inputLost
+    if (ending) status.textContent = 'Ending';
+    else status.textContent = inputLost
       ? 'Connected. Some of your input may not have reached the tool: check before you continue'
       : 'Connected';
     end.hidden = false;
+    end.disabled = ending;
     // The gateway sends the recent output again
     terminal.reset();
     sendSize();
@@ -150,8 +163,7 @@ terminal.onResize(sendSize);
 new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
 
 end.addEventListener('click', async () => {
-  end.disabled = true;
-  ending = true;
+  setEnding(true);
   try {
     await call('DELETE', `/terminals/${id}`);
     // The answer can come after the end, whose reason stays
@@ -159,15 +171,17 @@ end.addEventListener('click', async () => {
   } catch (error) {
     if (finished) return;
     status.textContent = error.message;
-    end.disabled = false;
-    ending = false;
+    setEnding(false);
   }
 });
 
 get(`/terminals/${id}`)
-  .then(({ toolName }) => {
+  .then(({ toolName, terminationReason }) => {
     document.title = toolName;
     document.getElementById('title').textContent = toolName;
+    if (!terminationReason || finished) return;
+    setEnding(true);
+    status.textContent = 'Ending';
   })
   .catch(() => {});
 connect();

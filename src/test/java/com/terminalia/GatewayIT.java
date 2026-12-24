@@ -652,6 +652,11 @@ class GatewayIT {
     Browser browser = new Browser(bob, id);
     browser.expect("ready");
     terminate(bob, id);
+    // It's still there, but everyone can see that it's ending
+    JsonNode ending = get(bob, "/terminals/" + id);
+    assertEquals("RUNNING", ending.get("state").asString());
+    assertEquals("USER_REQUEST", ending.get("terminationReason").asString());
+    assertFalse(ending.has("endedAt"));
     assertEquals(1000, browser.closed.get(10, TimeUnit.SECONDS));
     assertEquals("USER_REQUEST", get(bob, "/terminals/" + id).get("terminationReason").asString());
 

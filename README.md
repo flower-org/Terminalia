@@ -20,6 +20,8 @@ The Spring interfaces are generated from `api/openapi.yaml` into `build/` on eve
 TERMINALIA_MYSQL_HOST=127.0.0.1 gradle test   # also _DATABASE, _USER, _PASSWORD: terminalia by default
 ```
 
+`PagesTest` tests the pages in Firefox, without a gateway, and is skipped if there's no `firefox`.
+
 One test needs a cgroup of its own, and is skipped otherwise: put `systemd-run --user --scope -p Delegate=yes` before `gradle --no-daemon test`.
 
 ## Try it

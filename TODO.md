@@ -48,7 +48,9 @@ Users, roles, tools and permissions will be managed in the browser and live only
 - [ ] Say that the connection to an SSH tool's host was lost, instead of "exit code -1". Try it with a real host
 - [ ] Warn before the idle and maximum time run out, and say how long they are, also once a terminal was ended
 - [ ] Test the import's message for tables that can't be created or upgraded
-- [ ] Automated tests in a real browser, such as a large paste to a slow tool, and reconnecting
+- [ ] Tell a tab that's already open if its terminal is ended from elsewhere: it only ignores input until it has ended
+- [ ] Automated tests of a real browser with a real gateway, such as a large paste to a slow tool, and reconnecting.
+      `PagesTest` has only the pages, with a simulated gateway
 - [ ] Refresh the list with one timer for all starting tools, and not while a refresh is still running
 
 ## Database

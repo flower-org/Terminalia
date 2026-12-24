@@ -439,7 +439,11 @@ components:
           type: integer
           format: int32
           description: Present when state is EXITED
-        terminationReason: { $ref: "#/components/schemas/TerminationReason" }
+        terminationReason:
+          allOf: [{ $ref: "#/components/schemas/TerminationReason" }]
+          description: >
+            Present once the terminal is being ended, which can take a few seconds. It takes no more input from then
+            on. It has ended when endedAt is present
         recordingId:
           type: string
           format: uuid

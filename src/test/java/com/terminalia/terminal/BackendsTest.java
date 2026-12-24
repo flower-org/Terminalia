@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -437,6 +438,81 @@ class BackendsTest {
       all.append(part);
       String last = all.substring(Math.max(0, all.length() - 5));
       assertArrayEquals(last.getBytes(StandardCharsets.UTF_8), buffer.contents());
+    }
+  }
+
+  @Test
+  void toolsStartWithoutWhatIsNotSupported() {
+    assertEquals(List.of(), LocalProcesses.supported(List.of("/usr/bin/env", "--no-such-option")));
+    assertEquals(List.of(), LocalProcesses.supported(List.of("/no/such/env")));
+    assertEquals(List.of("/usr/bin/env"), LocalProcesses.supported(List.of("/usr/bin/env")));
+  }
+
+  /** A gateway started with nohup ignores hang-ups, and so would its tools. */
+  @Test
+  @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
+  void toolsHeedHangUpsEvenIfTheGatewayDoesNot() throws Exception {
+    for (boolean heeding : new boolean[] {false, true}) {
+      List<String> command = new ArrayList<>(List.of("/bin/sh", "-c", "trap '' HUP; exec \"$@\"", "sh"));
+      if (heeding) {
+        command.addAll(LocalProcesses.HEEDING_HANG_UPS);
+      }
+      command.addAll(List.of("/bin/grep", "SigIgn", "/proc/self/status"));
+      Process process = new ProcessBuilder(command).start();
+      String ignored = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+      assertEquals(heeding ? 0 : 1, Long.parseUnsignedLong(ignored.substring(ignored.length() - 16), 16) & 1, ignored);
+    }
+  }
+
+  /** Run by the test below in a process of its own, which ignores hang-ups. */
+  static final class HungUp {
+    private HungUp() {}
+
+    public static void main(String... args) throws Exception {
+      var local = new LocalProcesses(new TerminaliaProperties.Local(List.of(), true, false), null);
+      TerminalProcess process =
+          local.start(System.getProperty("user.name"), List.of("/bin/cat"), Map.of(), 80, 24, () -> {});
+      process.input().write("x\n".getBytes(StandardCharsets.UTF_8));
+      process.input().flush();
+      // Once from the terminal, and once from the tool, which runs then
+      for (int seen = 0; seen < 2; ) {
+        if (process.output().read() == 'x') {
+          seen++;
+        }
+      }
+      process.hangUp();
+      Thread killer =
+          new Thread(
+              () -> {
+                try {
+                  Thread.sleep(5000);
+                  process.kill();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+              });
+      killer.setDaemon(true);
+      killer.start();
+      System.out.println("ended with " + process.waitFor());
+      System.exit(0);
+    }
+  }
+
+  @Test
+  @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
+  void aGatewayThatIgnoresHangUpsCanStillHangUpItsTools() throws Exception {
+    Process gateway =
+        new ProcessBuilder(
+                "/bin/sh", "-c", "trap '' HUP; exec \"$@\"", "sh",
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), HungUp.class.getName())
+            .redirectErrorStream(true)
+            .start();
+    try {
+      String output = new String(gateway.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      assertTrue(output.contains("ended with 129"), output);
+    } finally {
+      gateway.destroyForcibly();
     }
   }
 }

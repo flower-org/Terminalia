@@ -28,6 +28,8 @@ import org.jspecify.annotations.Nullable;
 final class LocalProcesses {
   private static final Logger LOGGER = LogManager.getLogger(LocalProcesses.class);
   private static final String KILL = "/bin/kill";
+  /** Makes what follows it end when it's hung up, even if this process ignores that. */
+  static final List<String> HEEDING_HANG_UPS = List.of("/usr/bin/env", "--default-signal=HUP");
 
   /** Does what's left to do after a tool was killed. */
   interface Cleanup {
@@ -37,11 +39,50 @@ final class LocalProcesses {
   private final TerminaliaProperties.Local config;
   private final @Nullable Cgroups cgroups;
   private final String gatewayAccount = System.getProperty("user.name");
+  /** What every tool's command begins with. */
+  private final List<String> prefix;
 
   /** Without {@code cgroups}, some of what a tool starts can go unnoticed. */
   LocalProcesses(TerminaliaProperties.Local config, @Nullable Cgroups cgroups) {
     this.config = config;
     this.cgroups = cgroups;
+    prefix = ignoresHangUps() ? supported(HEEDING_HANG_UPS) : List.of();
+  }
+
+  /** As with nohup: what this process ignores, the tools it starts would ignore too, so they'd have to be killed. */
+  private static boolean ignoresHangUps() {
+    try {
+      return Files.readAllLines(Path.of("/proc/self/status")).stream()
+          .filter(line -> line.startsWith("SigIgn:"))
+          .anyMatch(line -> (Long.parseUnsignedLong(line.substring("SigIgn:".length()).strip(), 16) & 1) != 0);
+    } catch (IOException e) {
+      // Not Linux
+      return false;
+    }
+  }
+
+  /** {@code prefix}, or nothing if commands can't be started with it here. */
+  static List<String> supported(List<String> prefix) {
+    List<String> command = new ArrayList<>(prefix);
+    command.add("/bin/true");
+    try {
+      Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+      try {
+        if (process.waitFor(5, TimeUnit.SECONDS) && process.exitValue() == 0) {
+          return prefix;
+        }
+      } finally {
+        process.destroyForcibly();
+      }
+    } catch (IOException e) {
+      LOGGER.debug("Can't start {}", command, e);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    LOGGER.warn(
+        "The gateway ignores SIGHUP, as with nohup, so its tools do too: they'll only end when they're killed."
+            + " Start it without that, or install GNU coreutils 8.31 or later");
+    return List.of();
   }
 
   /** {@code command} with what makes it run as {@code runAs}, and passes the variables {@code env} on, before it. */
@@ -83,6 +124,7 @@ final class LocalProcesses {
     if (executable.isAbsolute() && (Files.isDirectory(executable) || !Files.isExecutable(executable))) {
       throw new IOException("Can't execute " + executable);
     }
+    full.addAll(0, prefix);
     Cgroups.Group group = cgroups == null ? null : cgroups.create();
     try {
       PtyProcess process =
