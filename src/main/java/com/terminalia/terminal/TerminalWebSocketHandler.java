@@ -22,7 +22,8 @@ import tools.jackson.databind.JsonNode;
 /**
  * The terminal stream: binary messages are the terminal's bytes, both ways. Text messages are JSON: from the client
  * {@code {"type":"resize","cols":80,"rows":24}} and {@code {"type":"ack","bytes":1234}}, to it {@code
- * {"type":"exit","state":"EXITED","exitCode":0}}.
+ * {"type":"exit","state":"EXITED","exitCode":0}} and {@code {"type":"inputRoom","bytes":1234}}, which lets it
+ * send that much more input.
  */
 public final class TerminalWebSocketHandler extends AbstractWebSocketHandler {
   private static final int MAX_MESSAGE_BYTES = 64 * 1024;
@@ -36,6 +37,7 @@ public final class TerminalWebSocketHandler extends AbstractWebSocketHandler {
   /** It can connect again, and then gets the recent output. */
   static final CloseStatus STALLED = new CloseStatus(4408, "The output wasn't acknowledged");
 
+  /** Only for a client that sends more than it was given room for. */
   static final CloseStatus INPUT_FULL = new CloseStatus(4429, "The tool isn't reading its input");
 
   private static final String CONNECTION = "terminalia.connection";
@@ -62,6 +64,11 @@ public final class TerminalWebSocketHandler extends AbstractWebSocketHandler {
     @Override
     public void output(byte[] data, int length) throws IOException {
       send(new BinaryMessage(data, 0, length, true));
+    }
+
+    @Override
+    public void inputRoom(int bytes) throws IOException {
+      send(new TextMessage(Json.write(Map.of("type", "inputRoom", "bytes", bytes))));
     }
 
     @Override

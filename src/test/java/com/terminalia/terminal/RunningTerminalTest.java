@@ -12,6 +12,7 @@ import com.terminalia.recording.Recordings;
 import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -43,6 +44,7 @@ class RunningTerminalTest {
     private final CountDownLatch ended = new CountDownLatch(1);
     volatile int remaining = 1;
     volatile InputStream output = InputStream.nullInputStream();
+    volatile OutputStream input = OutputStream.nullOutputStream();
     volatile boolean closed;
 
     Stubborn(int needed) {
@@ -60,7 +62,7 @@ class RunningTerminalTest {
 
     @Override
     public OutputStream input() {
-      return OutputStream.nullOutputStream();
+      return input;
     }
 
     @Override
@@ -238,6 +240,119 @@ class RunningTerminalTest {
         "RECORDING_FAILED, exit code 7, recording incomplete, 1 process left running", terminal.describeEnd());
   }
 
+  /** Sends as much of its text as it's given room for, like the page. */
+  private static final class Typist implements TerminalClient {
+    private final byte letter;
+    private RunningTerminal.@Nullable Attachment attachment;
+    private int toSend;
+    int room;
+    int sent;
+    boolean refused;
+
+    Typist(char letter, int toSend) {
+      this.letter = (byte) letter;
+      this.toSend = toSend;
+    }
+
+    static Typist attach(RunningTerminal terminal, char letter, int toSend) {
+      Typist typist = new Typist(letter, toSend);
+      RunningTerminal.Attachment attachment = terminal.attach(typist);
+      synchronized (typist) {
+        typist.attachment = attachment;
+        typist.send();
+      }
+      return typist;
+    }
+
+    private void send() {
+      while (attachment != null && room > sent && toSend > 0) {
+        byte[] data = new byte[Math.min(16 * 1024, Math.min(room - sent, toSend))];
+        java.util.Arrays.fill(data, letter);
+        refused |= !attachment.input(data);
+        sent += data.length;
+        toSend -= data.length;
+      }
+    }
+
+    synchronized int room() {
+      return room;
+    }
+
+    @Override
+    public synchronized void inputRoom(int bytes) {
+      room += bytes;
+      send();
+    }
+
+    @Override
+    public void output(byte[] data, int length) {}
+
+    @Override
+    public void ended(TerminalState state, @Nullable Integer exitCode) {}
+
+    @Override
+    public void replaced() {}
+
+    @Override
+    public void stalled() {}
+  }
+
+  /** The tool doesn't read, and one client after the other sends all it may. */
+  @Test
+  void clientsShareTheRoomForInput() throws Exception {
+    Stubborn process = new Stubborn(1);
+    CountDownLatch reads = new CountDownLatch(1);
+    ByteArrayOutputStream read = new ByteArrayOutputStream();
+    process.input =
+        new OutputStream() {
+          @Override
+          public void write(int b) {
+            throw new UnsupportedOperationException();
+          }
+
+          @Override
+          public void write(byte[] data, int offset, int length) throws IOException {
+            try {
+              reads.await();
+            } catch (InterruptedException e) {
+              throw new IOException(e);
+            }
+            synchronized (read) {
+              read.write(data, offset, length);
+            }
+          }
+        };
+    RunningTerminal terminal = terminal(process, LONG);
+    terminal.start();
+    int window = RunningTerminal.INPUT_WINDOW;
+    Typist first = Typist.attach(terminal, 'a', 100_000);
+    assertEquals(window, first.room());
+    // Some of it is being written already, which counts too
+    Thread.sleep(200);
+    Typist second = Typist.attach(terminal, 'b', 1_000_000);
+    assertEquals(window - 100_000, second.room());
+    Typist third = Typist.attach(terminal, 'c', 400_000);
+    assertEquals(0, third.room());
+    assertEquals(0, third.sent);
+
+    reads.countDown();
+    int all = 100_000 + second.sent + 400_000;
+    for (int i = 0; i < 200 && third.room() < all; i++) {
+      Thread.sleep(20);
+    }
+    // All the others' room, and its own again: with nothing outstanding, it has the whole window
+    assertEquals(400_000 + window, third.room());
+    assertEquals(400_000, third.sent);
+    assertEquals(false, first.refused || second.refused || third.refused);
+    String expected = "a".repeat(100_000) + "b".repeat(window - 100_000) + "c".repeat(400_000);
+    synchronized (read) {
+      assertEquals(expected, read.toString(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+    assertEquals(window, Typist.attach(terminal, 'd', 0).room());
+    process.kill();
+    awaitEnd(terminal);
+  }
+
   /** The browser takes the output, but never says so, and the tool's child has to be killed. */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
@@ -256,6 +371,9 @@ class RunningTerminalTest {
           public void output(byte[] data, int length) {
             sent.addAndGet(length);
           }
+
+          @Override
+          public void inputRoom(int bytes) {}
 
           @Override
           public void ended(TerminalState state, @Nullable Integer exitCode) {}

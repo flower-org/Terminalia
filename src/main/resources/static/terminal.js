@@ -1,10 +1,10 @@
 import { call, get } from '/api.js';
+import { InputSender } from '/input.js';
 
 const id = window.location.pathname.split('/').pop();
 const status = document.getElementById('status');
 const end = document.getElementById('end');
 const encoder = new TextEncoder();
-const INPUT_CHUNK = 16 * 1024;
 const ACKNOWLEDGE_EVERY = 64 * 1024;
 
 const terminal = new window.Terminal({ scrollback: 10000, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 14 });
@@ -16,9 +16,13 @@ fit.fit();
 let socket = null;
 let finished = false;
 let attempts = 0;
+let inputLost = false;
+let ending = false;
+let waitingTimer = null;
 
 function finish(message) {
   finished = true;
+  dropInput();
   status.textContent = message;
   end.hidden = true;
   terminal.options.disableStdin = true;
@@ -34,10 +38,33 @@ const isOpen = () => socket?.readyState === WebSocket.OPEN;
 const control = (message) => isOpen() && socket.send(JSON.stringify(message));
 const sendSize = () => control({ type: 'resize', cols: terminal.cols, rows: terminal.rows });
 
+const input = new InputSender((bytes) => socket.send(bytes));
+
 function sendInput(bytes) {
-  for (let from = 0; isOpen() && from < bytes.length; from += INPUT_CHUNK) {
-    socket.send(bytes.subarray(from, from + INPUT_CHUNK));
+  if (!isOpen()) {
+    inputLost = true;
+    return;
   }
+  input.add(bytes);
+  // Not at once: usually the tool is only a little slower
+  if (input.waiting > 0) waitingTimer ??= setInterval(showWaiting, 1000);
+}
+
+function showWaiting() {
+  if (ending) return;
+  if (input.waiting > 0) {
+    status.textContent = `The tool isn't reading its input fast enough: ${Math.ceil(input.waiting / 1024)} KB are waiting`;
+  } else {
+    clearInterval(waitingTimer);
+    waitingTimer = null;
+    status.textContent = 'Connected';
+  }
+}
+
+function dropInput() {
+  clearInterval(waitingTimer);
+  waitingTimer = null;
+  input.reset();
 }
 
 function connect() {
@@ -48,7 +75,10 @@ function connect() {
 
   current.onopen = () => {
     attempts = 0;
-    status.textContent = 'Connected';
+    status.textContent = inputLost
+      ? 'Connected. Some of your input may not have reached the tool: check before you continue'
+      : 'Connected';
+    inputLost = false;
     end.hidden = false;
     // The gateway sends the recent output again
     terminal.reset();
@@ -58,6 +88,7 @@ function connect() {
     if (typeof data === 'string') {
       const message = JSON.parse(data);
       if (message.type === 'exit') finish(describeEnd(message));
+      if (message.type === 'inputRoom') input.allow(message.bytes);
       return;
     }
     // Acknowledged once it's drawn: the gateway stops reading the tool's output if this falls behind
@@ -71,7 +102,13 @@ function connect() {
   };
   current.onclose = async ({ code }) => {
     if (finished) return;
-    if (code === 4409) return finish('Opened in another tab');
+    const discarded = input.waiting > 0;
+    // Never sent again by itself: that could run a command twice
+    if (!input.isDone) inputLost = true;
+    dropInput();
+    if (code === 4409) {
+      return finish(`Opened in another tab${discarded ? '. Some of your input was discarded' : ''}`);
+    }
     if (code === 4404) return finish(await whyGone());
     if (attempts >= 8) return finish('Connection lost. Reload to try again.');
     status.textContent = 'Reconnecting';
@@ -95,12 +132,14 @@ new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'))
 
 end.addEventListener('click', async () => {
   end.disabled = true;
+  ending = true;
   try {
     await call('DELETE', `/terminals/${id}`);
     status.textContent = 'Ending';
   } catch (error) {
     status.textContent = error.message;
     end.disabled = false;
+    ending = false;
   }
 });
 

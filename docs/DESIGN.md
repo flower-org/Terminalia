@@ -154,9 +154,13 @@ Futures free the request thread, but do not make blocking work non-blocking. The
 The handshake uses mTLS like any other request. The gateway checks that the user owns the terminal and that `Origin` is its own. Reconnecting uses the same URL.
 
 - **Binary frames** carry raw terminal bytes in both directions. Bytes are not decoded in the gateway, since a UTF-8 character can be split across reads.
-- **Text frames** carry JSON control messages: `resize` and `ack` from the client; `exit` and `error` from the server.
+- **Text frames** carry JSON control messages: `resize` and `ack` from the client; `exit` and `inputRoom` from the server.
 
 **Flow control.** A command such as `yes` produces output faster than a browser can draw it. The client acknowledges bytes once xterm.js has processed them. The gateway stops reading the PTY when too many are outstanding, which in turn blocks the process.
+
+Input is limited in the other direction, so a large paste is not lost if the tool reads slowly. At most 256 KB may be on its way to the tool, whichever connections it came from. A new connection is told how much of that is left with `{"type":"inputRoom","bytes":262144}`, and sends nothing before. Further `inputRoom` messages allow that much more, once input has been passed on: they do not say whose. The rest waits in the browser, which says so. If a connection is lost, input is never sent again by itself, because it could run a command twice. The page warns that some may be missing instead.
+
+The gateway keeps at most 512 KB of unread input per terminal, plus the up to 16 KB it is writing, so about 50 MB for 100 terminals. Only a client that ignores `inputRoom` can reach that. It is disconnected with code `4429`. One limit remains: if an old connection is stuck just as it is told of new room, input from the one that replaced it can wait for up to about 20 seconds, until the web server gives up on the old one.
 
 ## Authentication
 

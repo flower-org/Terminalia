@@ -41,6 +41,11 @@ Users, roles, tools and permissions will be managed in the browser and live only
 ## Browser
 
 - [ ] The new tab stays blank while a tool is starting: show what it waits for there, with a Cancel button
+- [ ] Cancel a paste that's waiting: drop what the browser still has, and say that the rest may still run. Decide what
+      Ctrl+C does then, which waits behind the paste now. If it overtook it, the rest could go to another program
+- [ ] A lost connection can cut a paste in half, and the first part still reaches the tool. The page only warns
+- [ ] Limit how much input can wait in the browser
+- [ ] Automated tests in a real browser, such as a large paste to a slow tool, and reconnecting
 - [ ] Refresh the list with one timer for all starting tools, and not while a refresh is still running
 
 ## Database

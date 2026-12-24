@@ -99,6 +99,7 @@ class GatewayIT {
         - { id: flood, runAs: "@ME@", executable: /usr/bin/yes, recording: off }
         - { id: stubborn, runAs: "@ME@", executable: /bin/sh, args: ["-c", "trap '' HUP; echo ready; while :; do sleep 1; done"] }
         - { id: leaver, runAs: "@ME@", executable: /bin/sh, args: ["-c", "trap '' HUP; @SLEEP@ & @SLEEP@ >/dev/null 2>&1 </dev/null & echo left; exit 4"] }
+        - { id: digest, runAs: "@ME@", executable: /bin/sh, recording: off, args: ["-c", "stty raw -echo; echo ready; sleep 2; head -c 3000000 | sha256sum"] }
         - { id: missing, runAs: "@ME@", executable: /no/such/tool }
         - { id: leaky, runAs: "@ME@", executable: /usr/bin/env, env: { API_TOKEN: "{secret:demo-token}" } }
         - { id: login, runAs: "@ME@", executable: /bin/echo, args: ["using {token}"], params: { token: { type: string, sensitive: true } } }
@@ -112,6 +113,7 @@ class GatewayIT {
         - { role: staff, tool: flood }
         - { role: staff, tool: stubborn }
         - { role: staff, tool: leaver }
+        - { role: staff, tool: digest }
         - { role: staff, tool: missing }
         - { role: staff, tool: leaky }
         - { role: staff, tool: login }
@@ -347,6 +349,61 @@ class GatewayIT {
     }
   }
 
+  /** How much input the browser was allowed to send so far. */
+  private static long room(Browser browser) {
+    var messages =
+        java.util.regex.Pattern.compile("\"type\":\"inputRoom\",\"bytes\":(\\d+)|\"bytes\":(\\d+),\"type\":\"inputRoom\"");
+    return messages.matcher(browser.messages()).results()
+        .mapToLong(m -> Long.parseLong(m.group(1) == null ? m.group(2) : m.group(1)))
+        .sum();
+  }
+
+  /** As the browser does: only as much as there's room for. The tool doesn't even read at first. */
+  @Test
+  void passesALargePasteOnAsFastAsTheToolReadsIt() throws Exception {
+    String id = launch(bob, "digest", "{}");
+    Browser browser = new Browser(bob, id);
+    browser.expect("ready");
+    byte[] paste = new byte[3_000_000];
+    new java.util.Random(1).nextBytes(paste);
+    for (int sent = 0; sent < paste.length; ) {
+      int from = sent;
+      await("there's room", () -> room(browser) > from);
+      int length = (int) Math.min(16 * 1024, Math.min(room(browser), paste.length) - sent);
+      browser.socket.sendBinary(ByteBuffer.wrap(paste, sent, length), true).join();
+      sent += length;
+    }
+    String digest =
+        java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(paste));
+    browser.expect(digest);
+    assertEquals(1000, browser.closed.get(10, TimeUnit.SECONDS));
+    assertEquals(256 * 1024 + paste.length, room(browser));
+  }
+
+  @Test
+  void refusesMoreInputThanItKeepsForATool() throws Exception {
+    String id = launch(bob, "stubborn", "{}");
+    Browser browser = new Browser(bob, id);
+    browser.expect("ready");
+    String lines = "a line that nobody reads\n".repeat(600);
+    int sent = 0;
+    while (!browser.closed.isDone() && sent < 4_000_000) {
+      try {
+        browser.type(lines);
+      } catch (java.util.concurrent.CompletionException e) {
+        // Closed meanwhile
+        break;
+      }
+      sent += lines.length();
+      Thread.sleep(10);
+    }
+    assertEquals(4429, browser.closed.get(10, TimeUnit.SECONDS));
+    assertTrue(sent >= 512 * 1024 - lines.length() && sent < 800 * 1024, sent + " bytes");
+    // Only the connection is closed: the tool goes on
+    assertEquals("DETACHED", state(id));
+    terminate(bob, id);
+  }
+
   @Test
   void identifiesUsersByCertificate() throws Exception {
     assertEquals("Alice", get(alice, "/me").get("displayName").asString());
@@ -399,7 +456,7 @@ class GatewayIT {
     browser.type("héllo\r");
     assertEquals(1000, browser.closed.get(10, TimeUnit.SECONDS));
     assertTrue(browser.output().contains("33 101\r\ngot héllo one\r\n"), browser.output());
-    assertEquals("{\"type\":\"exit\",\"state\":\"EXITED\",\"exitCode\":3}", browser.messages());
+    assertTrue(browser.messages().endsWith("{\"type\":\"exit\",\"state\":\"EXITED\",\"exitCode\":3}"), browser.messages());
     JsonNode terminal = get(bob, "/terminals/" + id);
     assertEquals("EXITED", terminal.get("state").asString());
     assertEquals(3, terminal.get("exitCode").asInt());

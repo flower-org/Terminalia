@@ -14,8 +14,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.LogManager;
@@ -49,8 +47,14 @@ final class RunningTerminal {
   Duration maxDrain = Duration.ofSeconds(60);
 
   private static final int MAX_KILL_INTERVAL_SECONDS = 30;
-  private static final int MAX_QUEUED_INPUTS = 1024;
-  private static final byte[] END_OF_INPUT = new byte[0];
+  /**
+   * How much input may be on its way to the tool, whichever clients it's from. Less than {@link InputQueue#MAX_BYTES},
+   * so only a client that ignores it can fill the queue.
+   */
+  static final int INPUT_WINDOW = 256 * 1024;
+
+  /** How much input is passed on before the client is told that there's room again, unless that was all of it. */
+  private static final int GRANT_BYTES = 32 * 1024;
 
   interface Listener {
     void ended(RunningTerminal terminal);
@@ -67,12 +71,14 @@ final class RunningTerminal {
   /** The output thread waits for the tool, not for a client or the disk. */
   private volatile boolean reading;
   private volatile long readNanos = System.nanoTime();
-  private final BlockingQueue<byte[]> input = new ArrayBlockingQueue<>(MAX_QUEUED_INPUTS);
+  private final InputQueue input = new InputQueue();
   private final long startedNanos = System.nanoTime();
 
   // Guarded by this
   private final ReplayBuffer replay = new ReplayBuffer(REPLAY_BYTES);
   private @Nullable Attachment attachment;
+  /** Input that clients have sent, and the tool hasn't been given yet. */
+  private int inputOutstanding;
   private @Nullable TerminationReason reason;
   private long terminatedNanos;
   /** How often it was killed, and when that may be repeated if it still runs. */
@@ -127,6 +133,8 @@ final class RunningTerminal {
     private final TerminalClient client;
     // Guarded by RunningTerminal.this
     private long unacknowledged;
+    /** Room for input that the client hasn't been told of. */
+    private int inputRoom;
 
     private Attachment(TerminalClient client) {
       this.client = client;
@@ -148,8 +156,13 @@ final class RunningTerminal {
           return true;
         }
         activeNanos = System.nanoTime();
+        // Still locked, so that a client that replaces this one is told of the room that's left after this
+        if (!input.offer(data)) {
+          return false;
+        }
+        inputOutstanding += data.length;
+        return true;
       }
-      return data.length == 0 || input.offer(data);
     }
 
     void resize(int cols, int rows) throws IOException {
@@ -178,6 +191,15 @@ final class RunningTerminal {
       }
     }
 
+    private void grantInput(int bytes) {
+      try {
+        client.inputRoom(bytes);
+      } catch (IOException | RuntimeException e) {
+        LOGGER.debug("Client of {} is gone", info.id(), e);
+        detach();
+      }
+    }
+
     /** Sends to the client, or detaches it if that fails. */
     private void send(byte[] data, int length) {
       try {
@@ -197,11 +219,14 @@ final class RunningTerminal {
     synchronized (client) {
       byte[] recent;
       boolean ended;
+      int inputRoom;
       synchronized (this) {
         previous = attachment;
         attachment = added;
         recent = replay.contents();
         added.unacknowledged = recent.length;
+        // An earlier client's input takes up room until the tool has been given it
+        inputRoom = Math.max(0, INPUT_WINDOW - inputOutstanding);
         ended = endedAt != null;
         if (!ended) {
           state = TerminalState.RUNNING;
@@ -209,6 +234,7 @@ final class RunningTerminal {
         }
         notifyAll();
       }
+      added.grantInput(inputRoom);
       if (recent.length > 0) {
         added.send(recent, recent.length);
       }
@@ -404,8 +430,7 @@ final class RunningTerminal {
       detachedNanos = System.nanoTime();
       current = attachment;
     }
-    input.clear();
-    input.offer(END_OF_INPUT);
+    input.close();
     listener.ended(this);
     if (current != null) {
       sendEnd(current);
@@ -427,20 +452,43 @@ final class RunningTerminal {
   }
 
   private void writeInput() {
+    byte[] buffer = new byte[16 * 1024];
     try {
       while (true) {
-        byte[] data = input.take();
-        if (data == END_OF_INPUT) {
+        int length = input.take(buffer);
+        if (length < 0) {
           return;
         }
-        process.input().write(data);
+        process.input().write(buffer, 0, length);
         process.input().flush();
+        inputPassedOn(length);
       }
     } catch (IOException e) {
       LOGGER.debug("Input of {} ended", info.id(), e);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }
+  }
+
+  private void inputPassedOn(int length) {
+    Attachment current;
+    int room;
+    synchronized (this) {
+      int before = inputOutstanding;
+      inputOutstanding -= length;
+      current = attachment;
+      if (current == null) {
+        return;
+      }
+      // Nothing if a client has ignored its window, until there's less than that again
+      current.inputRoom += Math.max(0, INPUT_WINDOW - inputOutstanding) - Math.max(0, INPUT_WINDOW - before);
+      room = current.inputRoom;
+      if (room == 0 || (room < GRANT_BYTES && inputOutstanding > 0)) {
+        return;
+      }
+      current.inputRoom = 0;
+    }
+    current.grantInput(room);
   }
 
   private interface RecorderCall {
