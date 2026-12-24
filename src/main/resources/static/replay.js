@@ -1,4 +1,4 @@
-import { call, formatDuration, get, recordingProblem } from '/api.js';
+import { call, formatDuration, get, recordingProblem, terminalStyle } from '/api.js';
 
 const byId = (id) => document.getElementById(id);
 const status = byId('status');
@@ -6,7 +6,7 @@ const play = byId('play');
 const position = byId('position');
 const speed = byId('speed');
 
-const terminal = new window.Terminal({ disableStdin: true, scrollback: 10000, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 14 });
+const terminal = new window.Terminal({ disableStdin: true, scrollback: 10000, ...terminalStyle });
 
 let header;
 let events = [];

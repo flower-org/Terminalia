@@ -1,4 +1,4 @@
-import { call, get } from '/api.js';
+import { call, get, terminalStyle } from '/api.js';
 import { InputSender } from '/input.js';
 
 const id = window.location.pathname.split('/').pop();
@@ -7,7 +7,7 @@ const end = document.getElementById('end');
 const encoder = new TextEncoder();
 const ACKNOWLEDGE_EVERY = 64 * 1024;
 
-const terminal = new window.Terminal({ scrollback: 10000, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 14 });
+const terminal = new window.Terminal({ scrollback: 10000, ...terminalStyle });
 const fit = new window.FitAddon.FitAddon();
 terminal.loadAddon(fit);
 terminal.open(document.getElementById('terminal'));
