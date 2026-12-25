@@ -39,7 +39,19 @@ const asciicast = (events, header) =>
 
 const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000 };
 
-async function replay(page, events = RECORDED, recording = { state: 'COMPLETE' }) {
+/** Opens a recording, and goes from its end, which it shows first, to its start. */
+async function replay(page, events, recording) {
+  await openReplay(page, events, recording);
+  rewind();
+}
+
+function rewind(on = document) {
+  const position = on.getElementById('position');
+  position.value = 0;
+  position.dispatchEvent(new Event('input'));
+}
+
+async function openReplay(page, events = RECORDED, recording = { state: 'COMPLETE' }) {
   (await page.request('GET', '/recordings/1')).answer(200, { ...RECORDING, ...recording });
   (await page.request('GET', '/recordings/1/content')).answer(200, asciicast(events));
   await page.until('the recording', () => !document.getElementById('forward').disabled);
@@ -306,6 +318,22 @@ export const checks = {
     page.equal(page.text('status'), "Still running, but it can't be opened here");
   },
 
+  async 'replay: opens at the end, and plays from the start'(page) {
+    const pass = clock();
+    await openReplay(page);
+    page.equal(`${page.screen} ${page.text('status')}`, 'abcd 00:40 / 00:40');
+    page.equal(document.getElementById('play').title, 'Play from the start');
+    click('back');
+    page.equal(page.screen, 'abc');
+    click('forward');
+    click('forward');
+    page.equal(page.text('status'), '00:40 / 00:40');
+    click('play');
+    page.equal(`${page.screen} ${page.text('status')}`, ' 00:00 / 00:40');
+    pass(1000);
+    page.equal(page.screen, 'a');
+  },
+
   async 'replay: steps from change to change'(page) {
     await replay(page);
     const steps = [
@@ -429,7 +457,7 @@ export const checks = {
     // Nothing happens until the end either
     pass(500);
     at('abcd', '00:40');
-    page.equal(document.getElementById('play').title, 'Play again');
+    page.equal(document.getElementById('play').title, 'Play from the start');
   },
 
   async 'replay: the user sets the longest pause'(page) {
@@ -1013,7 +1041,8 @@ export const checks = {
     page.equal(shown('problem').textContent, 'Incomplete: the gateway stopped unexpectedly, so the end is missing');
     page.equal(shown('error').textContent, '');
     page.equal(shown('download'), null);
-    page.equal(shown('status').textContent, '00:00 / 00:40');
+    page.equal(shown('status').textContent, '00:40 / 00:40');
+    rewind(frame.contentDocument);
     shown('forward').click();
     page.equal(shown('status').textContent, '00:01 / 00:40');
     shown('fast-forward').click();
@@ -1046,12 +1075,14 @@ export const checks = {
     click('play');
     await open(page, asciicast([[2, 'o', 'x'], [3, 'r', '100x30'], [4, 'r', '9999999x1'], [4, 'i', 'typed'], [5, 'o', '']]));
     page.equal(page.text('title'), 'mine.cast');
-    page.equal(page.text('status'), '00:00 / 00:05');
+    page.equal(page.text('status'), '00:05 / 00:05');
     page.equal(document.querySelector('.active'), null);
-    page.equal(page.screen, '');
+    page.equal(page.screen, 'x');
     page.equal(hidden('problem'), true);
     // It's another one
     page.equal(document.getElementById('download'), null);
+    rewind();
+    page.equal(page.screen, '');
     for (const status of ['00:02', '00:03', '00:05']) {
       click('forward');
       page.equal(page.text('status'), `${status} / 00:05`);
@@ -1092,7 +1123,7 @@ export const checks = {
   async 'replay: says if a file may not be whole'(page) {
     await replay(page);
     await open(page, `${asciicast([[1, 'o', 'a']])}\n[2,"o","b`);
-    page.equal(page.text('status'), '00:00 / 00:01');
+    page.equal(page.text('status'), '00:01 / 00:01');
     page.equal(page.text('problem').startsWith('This file has no mark at its end'), true);
   },
 
@@ -1131,8 +1162,10 @@ export const checks = {
   },
 
   async 'player: plays the file chosen on the start page'(page) {
-    await page.until('the file', () => page.text('status') === '00:00 / 00:40');
+    await page.until('the file', () => page.text('status') === '00:40 / 00:40');
     page.equal(page.text('title'), 'chosen.cast');
+    page.equal(page.screen, 'abcd');
+    rewind();
     click('forward');
     page.equal(page.screen, 'a');
     page.equal(page.waiting('GET', '/'), false);
@@ -1146,7 +1179,8 @@ export const checks = {
     page.equal(document.getElementById('forward').disabled, true);
     await open(page, asciicast(RECORDED));
     page.equal(hidden('error'), true);
-    page.equal(page.text('status'), '00:00 / 00:40');
+    page.equal(page.text('status'), '00:40 / 00:40');
+    rewind();
     click('forward');
     page.equal(page.screen, 'a');
     // It has asked the gateway for nothing
@@ -1168,6 +1202,8 @@ export const checks = {
     page.equal(shown('error').hidden, true);
     await open(page, asciicast(RECORDED), 'mine.cast', frame.contentDocument);
     page.equal(shown('title').textContent, 'mine.cast');
+    page.equal(shown('status').textContent, '00:40 / 00:40');
+    rewind(frame.contentDocument);
     shown('forward').click();
     page.equal(shown('status').textContent, '00:01 / 00:40');
   },

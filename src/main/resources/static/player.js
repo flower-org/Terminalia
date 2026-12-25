@@ -88,7 +88,7 @@ function show() {
   status.textContent = `${formatDuration(time * 1000)} / ${formatDuration(duration * 1000)}`;
   for (const mode of modes) {
     const { button } = mode;
-    const title = mode.button === play && time >= duration ? 'Play again' : mode.title;
+    const title = mode.button === play && time >= duration ? 'Play from the start' : mode.title;
     button.title = mode === active ? 'Pause' : title;
     button.setAttribute('aria-label', button.title);
     button.querySelector('path').setAttribute('d', mode === active ? PAUSE : mode.icon);
@@ -275,7 +275,8 @@ export function load(text, { name = 'Recording', problem = null, durationMillis 
   position.max = duration;
   back.disabled = forward.disabled = position.disabled = false;
   for (const { button } of modes) button.disabled = false;
-  seek(0);
+  // What the tool left on the screen is what most people look for
+  seek(duration);
   return recording;
 }
 
