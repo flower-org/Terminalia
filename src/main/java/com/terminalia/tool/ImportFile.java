@@ -1,24 +1,34 @@
 package com.terminalia.tool;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.terminalia.tool.Tool.Arg;
 import com.terminalia.tool.Tool.Container;
 import com.terminalia.tool.Tool.Mount;
 import com.terminalia.tool.Tool.Param;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationContext;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.ValueDeserializer;
+import tools.jackson.databind.annotation.JsonDeserialize;
 import tools.jackson.dataformat.yaml.YAMLMapper;
 
 /** The YAML file administrators define users, roles, tools and permissions in, validated as a whole. */
@@ -74,12 +84,36 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       @Nullable Boolean required,
       @Nullable Boolean sensitive,
       @JsonProperty("default") @Nullable JsonNode defaultValue,
-      @Nullable Long min,
-      @Nullable Long max,
+      @Nullable BigDecimal min,
+      @Nullable BigDecimal max,
       @Nullable Integer maxLength,
       @Nullable String pattern,
       @Nullable List<String> values,
-      @Nullable Boolean allowLeadingDash) {}
+      @Nullable Boolean allowLeadingDash,
+      @Nullable Boolean optional,
+      @Nullable Boolean included,
+      @Nullable List<JsonNode> suggestions) {}
+
+  private record RawArg(
+      @Nullable String constant,
+      @Nullable String flag,
+      @Nullable String option,
+      @Nullable String param,
+      @Nullable Boolean joined,
+      @Nullable Boolean hidden) {}
+
+  /** An argument is either text, just as it's written in the file, or what a {@link RawArg} has. */
+  @JsonDeserialize(using = RawEntryReader.class)
+  private record RawEntry(@Nullable String text, @Nullable RawArg arg) {}
+
+  private static final class RawEntryReader extends ValueDeserializer<RawEntry> {
+    @Override
+    public RawEntry deserialize(JsonParser parser, DeserializationContext context) {
+      return parser.currentToken() == JsonToken.START_OBJECT
+          ? new RawEntry(null, context.readValue(parser, RawArg.class))
+          : new RawEntry(context.readValue(parser, String.class), null);
+    }
+  }
 
   private record RawTool(
       @Nullable String id,
@@ -90,16 +124,20 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       @Nullable String runAs,
       @Nullable String remoteUser,
       @Nullable String executable,
-      @Nullable List<String> args,
+      @Nullable List<@Nullable RawEntry> args,
       @Nullable Map<String, String> env,
       @Nullable RawContainer container,
       @Nullable Map<String, RawParam> params,
-      Tool.@Nullable Recording recording) {}
+      Tool.@Nullable Recording recording,
+      @Nullable Boolean showCommand) {}
 
   private record RawPermission(@Nullable String role, @Nullable String tool, @Nullable Map<String, JsonNode> constraints) {}
 
   private static final YAMLMapper YAML =
       YAMLMapper.builder()
+          // Otherwise numbers are rounded, and of two limits with the same name one is silently dropped
+          .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+          .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
           .enable(MapperFeature.ACCEPT_CASE_INSENSITIVE_ENUMS)
           // A misspelt key must not silently drop a limit
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -213,22 +251,11 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
 
       List<Param> params = new ArrayList<>();
       or(raw.params(), Map.<String, RawParam>of()).forEach((name, param) -> params.add(param(where, name, param)));
-      List<String> args = or(raw.args(), List.<String>of());
       Map<String, Param> byName = params.stream().collect(Collectors.toMap(Param::name, Function.identity()));
       Set<String> used = new HashSet<>();
-      for (String arg : args) {
-        Matcher matcher = CommandResolver.PLACEHOLDER.matcher(arg);
-        while (matcher.find()) {
-          if (matcher.group(1).startsWith(CommandResolver.SECRET)) {
-            continue;
-          }
-          Param param = byName.get(matcher.group(1));
-          used.add(matcher.group(1));
-          require(param != null, where + "no parameter for " + matcher.group());
-          require(
-              param == null || param.required() || param.defaultValue() != null,
-              where + "parameter " + matcher.group(1) + " needs to be required or have a default");
-        }
+      List<Arg> args = new ArrayList<>();
+      for (RawEntry entry : or(raw.args(), List.<@Nullable RawEntry>of())) {
+        args.add(arg(where, entry, byName, used));
       }
       Map<String, String> env = or(raw.env(), Map.<String, String>of());
       env.forEach((name, value) -> {
@@ -254,7 +281,87 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
           env,
           raw.container() == null ? null : container(where, raw.container()),
           params,
-          or(raw.recording(), Tool.Recording.REQUIRED));
+          or(raw.recording(), Tool.Recording.REQUIRED),
+          or(raw.showCommand(), false));
+    }
+
+    private Arg arg(String tool, @Nullable RawEntry entry, Map<String, Param> params, Set<String> used) {
+      if (entry != null && entry.text() != null) {
+        return template(tool, entry.text(), params, used);
+      }
+      RawArg raw = entry == null ? null : entry.arg();
+      if (raw == null) {
+        errors.add(tool + "an argument is empty; write \"\" for an empty string");
+        return Arg.text("");
+      }
+      boolean hidden = or(raw.hidden(), false);
+      String text = raw.constant() != null ? raw.constant() : raw.flag() != null ? raw.flag() : raw.option();
+      String where = tool + "argument " + or(text, or(raw.param(), "")) + ": ";
+      if (Stream.of(raw.constant(), raw.flag(), raw.option()).filter(Objects::nonNull).count() > 1
+          || (raw.constant() == null) == (raw.param() == null)) {
+        errors.add(where + "must be a constant, or a flag or option with its param, or only a param");
+        return Arg.text("");
+      }
+      require(raw.joined() == null || raw.option() != null, where + "joined is for an option");
+      if (raw.constant() != null) {
+        parameters(raw.constant())
+            .forEach(name -> errors.add(where + "a constant can't have {" + name + "} in it; write it as plain text"));
+        return new Arg(Arg.Kind.TEXT, raw.constant(), null, hidden);
+      }
+      if (text != null) {
+        require(
+            !text.isBlank() && text.chars().noneMatch(Character::isISOControl)
+                && !CommandResolver.PLACEHOLDER.matcher(text).find(),
+            where + "the name isn't valid");
+      }
+      boolean joined = or(raw.joined(), false);
+      require(!joined || text == null || !text.endsWith("="), where + "joined adds the =, so leave it out");
+      String name = or(raw.param(), "");
+      Param param = param(where, name, params, used);
+      if (raw.flag() != null && param != null) {
+        require(param.type() == Tool.Type.BOOLEAN, where + "a flag needs a boolean parameter");
+        require(!param.optional(), where + "a flag's parameter can't be optional: false already leaves the flag out");
+      }
+      // Left out, whatever follows would take its place
+      require(
+          text != null || param == null || !param.optional(),
+          where + "an argument without a name can't be optional; use an option");
+      Arg.Kind kind =
+          raw.flag() != null
+              ? Arg.Kind.FLAG
+              : raw.option() == null ? Arg.Kind.PARAM : joined ? Arg.Kind.JOINED : Arg.Kind.OPTION;
+      return new Arg(kind, text, name, hidden);
+    }
+
+    private Arg template(String tool, String text, Map<String, Param> params, Set<String> used) {
+      for (String name : parameters(text)) {
+        Param param = param(tool, name, params, used);
+        require(
+            param == null || !param.optional(),
+            tool + "parameter " + name + " is optional, so it can't be used in the text " + text
+                + ", which is always there; use an option");
+      }
+      return Arg.text(text);
+    }
+
+    private static List<String> parameters(String text) {
+      return CommandResolver.PLACEHOLDER
+          .matcher(text)
+          .results()
+          .map(found -> found.group(1))
+          .filter(name -> !name.startsWith(CommandResolver.SECRET))
+          .toList();
+    }
+
+    /** The parameter an argument uses. */
+    private @Nullable Param param(String where, String name, Map<String, Param> params, Set<String> used) {
+      Param param = params.get(name);
+      used.add(name);
+      require(param != null, where + "no parameter for {" + name + "}");
+      require(
+          param == null || param.required() || param.optional() || param.defaultValue() != null,
+          where + "parameter " + name + " needs to be required or optional, or have a default");
+      return param;
     }
 
     private Container container(String where, RawContainer raw) {
@@ -278,32 +385,43 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
 
     private Param param(String tool, String name, @Nullable RawParam raw) {
       String where = tool + "parameter " + name + ": ";
-      require(CommandResolver.PLACEHOLDER.matcher("{" + name + "}").matches(), where + "the name isn't valid");
+      require(Tool.PARAM_NAME.matcher(name).matches(), where + "the name isn't valid");
       if (raw == null || raw.type() == null) {
         errors.add(where + "type is missing");
-        return new Param(name, null, null, Tool.Type.STRING, true, false, null, null, null, null, null, List.of(), false);
+        return new Param(name, null, null, Tool.Type.STRING, true, false, null, null, null, null, null, List.of(), false,
+            false, false, List.of());
       }
       JsonNode given = raw.defaultValue();
-      String defaultValue = given == null || given.isNull() ? null : given.asString();
+      String defaultValue = given == null || given.isNull() ? null : text(raw.type(), given);
+      boolean optional = or(raw.optional(), false);
+      require(!optional || !or(raw.required(), false), where + "can't be both required and optional");
+      require(optional || raw.included() == null, where + "included is for an optional parameter");
       Param param =
           new Param(
               name,
               raw.label(),
               raw.description(),
               raw.type(),
-              or(raw.required(), defaultValue == null),
+              or(raw.required(), !optional && defaultValue == null),
               or(raw.sensitive(), false),
               defaultValue,
-              raw.min(),
-              raw.max(),
+              bound(where, raw.type(), raw.min()),
+              bound(where, raw.type(), raw.max()),
               raw.maxLength(),
               raw.pattern(),
               or(raw.values(), List.<String>of()),
-              or(raw.allowLeadingDash(), false));
+              or(raw.allowLeadingDash(), false),
+              optional,
+              optional && !or(raw.included(), false),
+              or(raw.suggestions(), List.<JsonNode>of()).stream().map(node -> text(raw.type(), node)).toList());
       require((param.type() == Tool.Type.ENUM) == !param.values().isEmpty(), where + "values are for enum, which needs them");
-      if (param.type() == Tool.Type.INTEGER) {
-        require(param.min() != null && param.max() != null, where + "an integer needs min and max");
+      if (isNumeric(param)) {
+        require(param.min() != null && param.max() != null, where + "a number needs min and max");
+        require(!isInverted(param.min(), param.max()), where + "min is more than max");
       }
+      require(
+          param.suggestions().isEmpty() || param.type() == Tool.Type.STRING || isNumeric(param),
+          where + "suggestions are for strings and numbers");
       param.sensitiveProblems().forEach(problem -> errors.add(where + problem));
       try {
         Pattern.compile(or(param.pattern(), ""));
@@ -311,13 +429,59 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
           String error = CommandResolver.check(param, defaultValue);
           require(error == null, where + "the default " + error);
         }
+        for (String suggestion : param.suggestions()) {
+          String error = CommandResolver.check(param, suggestion);
+          require(error == null, where + "the suggestion " + suggestion + " " + error);
+        }
       } catch (PatternSyntaxException e) {
         errors.add(where + "the pattern isn't valid: " + e.getDescription());
       }
       return param;
     }
 
-    /** {@code [a, b]}, or for an integer also {@code {min: 1, max: 5}}. */
+    private static boolean isNumeric(Param param) {
+      return param.type() == Tool.Type.INTEGER || param.type() == Tool.Type.NUMBER;
+    }
+
+    private @Nullable BigDecimal bound(String where, Tool.Type type, @Nullable BigDecimal bound) {
+      if (bound == null) {
+        return null;
+      }
+      if (type == Tool.Type.INTEGER) {
+        try {
+          return BigDecimal.valueOf(bound.longValueExact());
+        } catch (ArithmeticException e) {
+          errors.add(where + "min and max of an integer must be integers of at most 64 bits");
+          return null;
+        }
+      }
+      if (!Tool.isSupported(bound)) {
+        errors.add(where + "min and max must have at most 15 digits, and at most 30 zeros before or after them");
+        return null;
+      }
+      return Tool.decimal(bound);
+    }
+
+    private static boolean isInverted(@Nullable BigDecimal min, @Nullable BigDecimal max) {
+      return min != null && max != null && min.compareTo(max) > 0;
+    }
+
+    /** As users' values are written, so that they can be compared. */
+    private static String text(Tool.Type type, JsonNode value) {
+      if (type != Tool.Type.NUMBER) {
+        // As earlier versions read it, so that stored tools stay the same
+        return value.isBigDecimal() ? String.valueOf(value.decimalValue().doubleValue()) : value.asString();
+      }
+      // Empty is refused as not a number: a quoted one could be written in any way
+      return isExact(value) ? CommandResolver.number(value.decimalValue().toString()) : "";
+    }
+
+    /** Not infinity, or something else that isn't a decimal. */
+    private static boolean isExact(JsonNode value) {
+      return value.isBigDecimal() || value.isIntegralNumber();
+    }
+
+    /** {@code [a, b]}, or for a number also {@code {min: 1, max: 5}}. */
     private @Nullable Limit limit(Tool tool, String name, JsonNode node, String where) {
       Param param = tool.params().stream().filter(p -> p.name().equals(name)).findFirst().orElse(null);
       if (param == null) {
@@ -331,21 +495,26 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       if (node.isArray() && !node.isEmpty()) {
         List<String> values = new ArrayList<>();
         for (JsonNode value : node) {
-          String error = CommandResolver.check(param, value.asString());
-          require(error == null, where + ": " + value.asString() + " " + error);
-          values.add(value.asString());
+          String text = text(param.type(), value);
+          String error = CommandResolver.check(param, text);
+          require(error == null, where + ": " + text + " " + error);
+          values.add(text);
         }
         return new Limit(values, null, null);
       }
-      if (node.isObject() && param.type() == Tool.Type.INTEGER && !node.isEmpty()
+      boolean integer = param.type() == Tool.Type.INTEGER;
+      if (node.isObject() && isNumeric(param) && !node.isEmpty()
           && node.properties().stream().allMatch(
-              e -> (e.getKey().equals("min") || e.getKey().equals("max")) && e.getValue().isIntegralNumber())) {
-        return new Limit(
-            null,
-            node.has("min") ? node.get("min").asLong() : null,
-            node.has("max") ? node.get("max").asLong() : null);
+              e -> (e.getKey().equals("min") || e.getKey().equals("max"))
+                  && (integer ? e.getValue().isIntegralNumber() : isExact(e.getValue())))) {
+        BigDecimal min = node.has("min") ? bound(where + ": ", param.type(), node.get("min").decimalValue()) : null;
+        BigDecimal max = node.has("max") ? bound(where + ": ", param.type(), node.get("max").decimalValue()) : null;
+        require(!isInverted(min, max), where + ": min is more than max");
+        require(
+            !isInverted(min, param.max()) && !isInverted(param.min(), max), where + ": allows none of the tool's values");
+        return new Limit(null, min, max);
       }
-      errors.add(where + ": must be a list of values" + (param.type() == Tool.Type.INTEGER ? ", or min and max" : ""));
+      errors.add(where + ": must be a list of values" + (isNumeric(param) ? ", or min and max" : ""));
       return null;
     }
 

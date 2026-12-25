@@ -56,6 +56,25 @@ tools:
     # tools that can open a shell, as psql can: their users could get at the value
     env: { QUEUE_TOKEN: "{secret:queue-token}" }
 
+  - id: disk-usage
+    name: Disk usage
+    runAs: logs-reader
+    executable: /usr/bin/du
+    showCommand: true # users see the executable, the constants and a preview; the default is false
+    args:
+      - { constant: --one-file-system } # the same as just writing --one-file-system
+      - { constant: --exclude=.internal, hidden: true } # not shown, even with showCommand
+      - { flag: --human-readable, param: readable } # there if the parameter is true
+      - { option: --max-depth, param: depth, joined: true } # --max-depth=1; without joined, two arguments
+      - { option: --threshold, param: threshold }
+      - { param: directory } # just the value
+    params:
+      directory: { type: enum, values: [/var/log, /srv] }
+      readable: { type: boolean, default: true }
+      # The user can leave these out. The form starts without them, unless there's included: true
+      depth: { type: integer, min: 0, max: 5, default: 1, optional: true, included: true }
+      threshold: { type: integer, min: 0, max: 1000000000, optional: true, suggestions: [1000000, 100000000] } # or any other
+
 permissions:
   - role: support
     tool: tail-app-log
@@ -66,3 +85,5 @@ permissions:
   - { role: dba, tool: db-console }
   - { role: dba, tool: python }
   - { role: support, tool: queue-status }
+  # Limited, so support can't leave depth out
+  - { role: support, tool: disk-usage, constraints: { depth: { max: 2 } } }

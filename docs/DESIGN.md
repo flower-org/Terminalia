@@ -104,6 +104,7 @@ interface TerminalProcess {
 | --- | --- |
 | `GET /api/v1/me` | Current identity and roles |
 | `GET /api/v1/tools` | Tools the caller may run, with their parameters |
+| `POST /api/v1/tools/{id}/preview` | The command a launch would run, for tools that show it |
 | `POST /api/v1/terminals` | Authorize and start a tool; returns its terminal |
 | `GET /api/v1/terminals` | The caller's terminals |
 | `GET /api/v1/terminals/{id}` | State and exit code |
@@ -230,6 +231,7 @@ Launch rules:
 - The executable is an absolute path, and arguments are passed as an array. No shell is involved locally.
 - Every parameter is typed. Free text must match a full-string pattern, and cannot start with `-` unless the tool allows it; otherwise a value could become an option.
 - A placeholder expands within one argument and never splits into several.
+- What a permission limits can't be left out: the program's own default might be more than the permission allows.
 - The environment is built from an allowlist. The gateway's own environment is not inherited.
 - Permissions are checked at launch. The resolved command and tool version are stored with the terminal.
 - Changing a tool or permission affects new launches only. Running terminals continue unless an administrator ends them.
@@ -237,6 +239,44 @@ Launch rules:
 **The allowlist controls what starts, not what the tool does next.** Many interactive programs can open a shell: `vim`, `less`, `psql` (`\!`) and others. In the example above, `db-console` effectively grants a shell as `dbread`. The real boundary is the operating-system account the tool runs as, so each tool needs a low-privilege `runAs` user and, where practical, a sandbox. Adding a tool should include a check for shell escapes.
 
 **Write access to the tool tables amounts to running commands on the gateway.** Only the import command's database account can change them; the gateway's own account can only read them. The privileged launcher also keeps its own list of permitted `runAs` accounts on the host, so a changed row cannot select `root`.
+
+## Arguments
+
+A tool's arguments and its parameters are defined separately. A parameter has a type, and is what the form asks for. An argument says where that value goes on the command line. Arguments always keep the order of the definition.
+
+| In `args` | Becomes |
+| --- | --- |
+| `install`, `"/logs/{service}.log"` | That text, with parameters and secrets put in. It is always there |
+| `{ constant: install }` | The same, without parameters |
+| `{ param: package }` | The value |
+| `{ option: --lines, param: lines }` | Two arguments, `--lines` and `100` |
+| `{ option: --lines, param: lines, joined: true }` | One argument, `--lines=100` |
+| `{ flag: --fix, param: fix }` | `--fix` if the parameter is true, otherwise nothing |
+
+**Types** are `string`, `integer`, `number`, `boolean` and `enum`. Integers and numbers need `min` and `max`. Numbers are always written without an exponent or zeros at the end, such as `0.5`. They are never rounded: one with more than 15 digits, which browsers can't keep, is refused, both in the file and in requests.
+
+**Suggestions**, such as `suggestions: [main, develop]`, are for strings and numbers. The form offers them in a list, but anything else that the parameter accepts can be typed too. For a fixed list of values, use `enum`.
+
+**Optional parameters** have a checkbox beside them in the form. Without it, the whole argument is left out, with its option's name, and its value is cleared. Checking it again brings back the default. A flag needs no second checkbox: `false` already leaves it out, so the import refuses an optional one. An optional parameter can't be used in plain text, which is always there.
+
+Only options can be optional. An argument without a name, `{ param: package }`, is always required: if it were left out, the program would take the next one for it.
+
+| Request | Result |
+| --- | --- |
+| Doesn't name the parameter | Its default. An optional one is left out, unless it has `included: true` |
+| `null` | An optional parameter is left out. Others have their default |
+| `""`, `0`, `false` | That value. It is never the same as leaving it out |
+| The same name twice | Refused |
+
+`included` says whether the form starts with the checkbox checked. It is false unless set, whether or not there is a default.
+
+**Permissions.** If a permission limits an optional parameter, a launch under it must include that parameter. Limits work on flags too: `dryRun: [true]` allows only launches with `--dry-run`. As always, one permission must allow the whole launch.
+
+**The form** is folded under each tool. The line that's left shows the chosen values, but never sensitive ones. It opens by itself if something in it is missing or refused.
+
+**Showing the command.** With `showCommand: true`, the form follows the order of the command, shows the executable and the constants, and has a preview. Without it, which is the default, users see only the parameters. `hidden: true` keeps single arguments out of both; the preview then says that some aren't shown. A secret is shown as `****`, such as `--password=****`, but a password written directly in the file is shown as it is. Hiding an argument doesn't hide its parameter, or what the program itself prints.
+
+The gateway builds the preview with the code that builds the real command, so they can't differ. A preview never reads secrets, and the browser sends `****` instead of sensitive values.
 
 ## Secrets
 

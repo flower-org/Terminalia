@@ -54,7 +54,9 @@ class PagesTest {
               return;
             }
             byte[] content = content(path, String.valueOf(exchange.getRequestURI().getQuery()).startsWith("check="));
-            exchange.getResponseHeaders().set("Content-Type", path.endsWith(".js") ? "text/javascript" : "text/html");
+            // Browsers ignore a style sheet that's sent as something else
+            String type = path.endsWith(".js") ? "text/javascript" : path.endsWith(".css") ? "text/css" : "text/html";
+            exchange.getResponseHeaders().set("Content-Type", type);
             exchange.sendResponseHeaders(content.length == 0 ? 404 : 200, content.length == 0 ? -1 : content.length);
             exchange.getResponseBody().write(content);
           }

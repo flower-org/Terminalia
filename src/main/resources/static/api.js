@@ -13,6 +13,25 @@ function csrfToken() {
   return cookie ? decodeURIComponent(cookie.slice('XSRF-TOKEN='.length)) : '';
 }
 
+/** A number with all its digits, which a Number wouldn't keep. */
+export class Exact {
+  constructor(text) {
+    // JSON doesn't allow 007 or .5, but inputs do
+    this.text = text.replace(/^(-?)0*(?=\d)/, '$1').replace(/^(-?)(?=\.)/, (sign) => `${sign}0`);
+  }
+
+  toString() {
+    return this.text;
+  }
+}
+
+function toJson(value) {
+  if (value instanceof Exact) return value.text;
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(toJson).join()}]`;
+  return `{${Object.entries(value).map(([name, v]) => `${JSON.stringify(name)}:${toJson(v)}`).join()}}`;
+}
+
 export async function call(method, path, body) {
   const headers = {};
   if (method !== 'GET') headers['X-XSRF-TOKEN'] = csrfToken();
@@ -20,7 +39,7 @@ export async function call(method, path, body) {
   const response = await fetch(`/api/v1${path}`, {
     method,
     headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: body === undefined ? undefined : toJson(body),
   });
   if (!response.ok) throw new ApiError(response.status, await response.json().catch(() => null));
   return response;

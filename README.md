@@ -48,6 +48,8 @@ In your browser, import `dev/alice.p12` (password `terminalia`) as your certific
 
 Users, roles, tools and permissions are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. A role needs `downloadRecordings` to save recordings as files, which aren't encrypted and don't expire. Importing the file makes the database match: users and tools that aren't in the file are disabled. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
 
+Arguments can be constant, optional, flags or options with a value, and users can be shown the command: see [Arguments](docs/DESIGN.md#arguments).
+
 Passwords and tokens that tools need go in files in `TERMINALIA_SECRETS_DIRECTORY`, and tools refer to them as `{secret:name}`. Terminalia shows `****` where a tool prints one, but can't catch every case, so give secrets only to tools you trust not to reveal them: see [Secrets](docs/DESIGN.md#secrets).
 
 ## Playing downloaded recordings

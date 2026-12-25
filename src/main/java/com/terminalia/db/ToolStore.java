@@ -24,6 +24,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
 
 /** Tools and permissions. Only the import writes them. */
 public final class ToolStore {
@@ -69,15 +70,19 @@ public final class ToolStore {
   }
 
   private static boolean isUsable(ToolAccess access) {
-    List<String> problems = access.sensitiveProblems();
+    List<String> problems = access.problems();
     if (!problems.isEmpty()) {
       LOGGER.error("Tool {} can't be used until it's corrected and imported again: {}", access.tool().id(), problems);
     }
     return problems.isEmpty();
   }
 
-  private static Tool tool(String definition) {
-    return Json.MAPPER.readValue(definition, Tool.class);
+  /** From the database, where earlier versions may have stored it: what's new since then is missing, and off. */
+  public static Tool tool(String definition) {
+    return Json.MAPPER
+        .readerFor(Tool.class)
+        .without(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+        .readValue(definition);
   }
 
   /** The accounts Podman tools run as, disabled tools included: they may have left containers. */

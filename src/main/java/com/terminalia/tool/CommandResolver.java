@@ -1,10 +1,13 @@
 package com.terminalia.tool;
 
+import com.terminalia.tool.Tool.Arg;
 import com.terminalia.tool.Tool.Param;
 import com.terminalia.web.ApiException;
 import com.terminalia.web.ApiException.Field;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 
@@ -29,11 +33,116 @@ public final class CommandResolver {
    */
   public record Resolved(List<String> args, Map<String, String> env, List<String> maskedArgs, Masker masker) {}
 
+  /** What a launch would run, as its user may see it: the executable and its arguments. Partial if some are hidden. */
+  public record Preview(List<Shown> command, boolean partial) {}
+
+  /** {@code masked} if something in it is replaced by the mask, which a user could also have typed. */
+  public record Shown(String text, boolean masked) {}
+
   /**
    * Fails with 400 for values the tool doesn't accept, and 403 for values none of the permissions allows. An
    * IOException means a secret couldn't be read.
    */
   public static Resolved resolve(ToolAccess access, Map<String, ?> given, Secrets secrets) throws IOException {
+    Tool tool = access.tool();
+    Map<String, String> values = values(access, given, false);
+    Set<String> sensitive = new HashSet<>();
+    for (Param param : tool.params()) {
+      String value = values.get(param.name());
+      if (param.sensitive() && value != null) {
+        sensitive.add(value);
+      }
+    }
+    // Apart from the values, so that neither can ever stand in for the other
+    Map<String, String> secretValues = new HashMap<>();
+    for (String name : secretNames(tool)) {
+      secretValues.put(name, secrets.get(name));
+    }
+    sensitive.addAll(secretValues.values());
+    Map<String, String> env = new LinkedHashMap<>();
+    tool.env().forEach((name, value) -> env.put(name, expand(value, Map.of(), secretValues)));
+    Map<String, String> masked = masked(tool, values);
+    Map<String, String> maskedSecrets = maskedSecrets(tool);
+    return new Resolved(
+        tool.args().stream().flatMap(arg -> expand(arg, values, secretValues).stream()).toList(),
+        env,
+        tool.args().stream().flatMap(arg -> expand(arg, masked, maskedSecrets).stream()).toList(),
+        new Masker(sensitive));
+  }
+
+  /**
+   * What {@link #resolve} would run, without reading any secret. Fails as that does. Values of sensitive parameters
+   * aren't needed, checked or shown: what's given for them only tells whether they're there.
+   */
+  public static Preview preview(ToolAccess access, Map<String, ?> given) {
+    Tool tool = access.tool();
+    if (!tool.showCommand()) {
+      throw ApiException.denied("This tool's command isn't shown");
+    }
+    Map<String, String> masked = masked(tool, values(access, given, true));
+    Map<String, String> maskedSecrets = maskedSecrets(tool);
+    List<Shown> command = new ArrayList<>();
+    if (tool.executable() != null) {
+      command.add(new Shown(tool.executable(), false));
+    }
+    for (Arg arg : tool.args()) {
+      if (!arg.hidden()) {
+        List<String> expanded = expand(arg, masked, maskedSecrets);
+        for (int i = 0; i < expanded.size(); i++) {
+          // Of an option and its value, only the value
+          command.add(new Shown(expanded.get(i), i == expanded.size() - 1 && isMasked(tool, arg)));
+        }
+      }
+    }
+    return new Preview(command, tool.args().stream().anyMatch(Arg::hidden));
+  }
+
+  private static boolean isMasked(Tool tool, Arg arg) {
+    List<String> names = arg.kind() == Arg.Kind.TEXT ? placeholders(arg) : List.of(String.valueOf(arg.param()));
+    return names.stream()
+        .anyMatch(
+            name ->
+                name.startsWith(SECRET) || tool.params().stream().anyMatch(p -> p.sensitive() && p.name().equals(name)));
+  }
+
+  private static List<String> placeholders(Arg arg) {
+    return PLACEHOLDER.matcher(String.valueOf(arg.text())).results().map(found -> found.group(1)).toList();
+  }
+
+  /** A part of the command for the form: the executable, a constant, or a parameter with its option's name. */
+  public record Part(@Nullable String text, @Nullable String param, boolean executable, boolean masked) {}
+
+  /** The parts in the command's order, each parameter once, without what's hidden. Secrets are masked. */
+  public static List<Part> layout(Tool tool) {
+    List<Part> parts = new ArrayList<>();
+    if (tool.executable() != null) {
+      parts.add(new Part(tool.executable(), null, true, false));
+    }
+    Set<String> seen = new HashSet<>();
+    for (Arg arg : tool.args()) {
+      if (arg.hidden()) {
+        continue;
+      }
+      if (arg.kind() != Arg.Kind.TEXT) {
+        if (seen.add(String.valueOf(arg.param()))) {
+          parts.add(new Part(arg.text(), arg.param(), false, false));
+        }
+        continue;
+      }
+      List<String> names = placeholders(arg);
+      if (names.stream().allMatch(name -> name.startsWith(SECRET))) {
+        String masked = PLACEHOLDER.matcher(String.valueOf(arg.text())).replaceAll(Masker.MASK);
+        parts.add(new Part(masked, null, false, !names.isEmpty()));
+      }
+      names.stream()
+          .filter(name -> !name.startsWith(SECRET) && seen.add(name))
+          .forEach(name -> parts.add(new Part(null, name, false, false)));
+    }
+    return parts;
+  }
+
+  /** The values by name, without those left out, if the tool accepts them and one of the permissions allows them. */
+  private static Map<String, String> values(ToolAccess access, Map<String, ?> given, boolean preview) {
     Tool tool = access.tool();
     List<Field> errors = new ArrayList<>();
     Map<String, String> values = new LinkedHashMap<>();
@@ -44,9 +153,16 @@ public final class CommandResolver {
     }
     for (Param param : tool.params()) {
       Object raw = given.get(param.name());
-      String value = raw == null ? param.defaultValue() : text(raw);
+      if (raw == null && param.optional() && (param.startsOmitted() || given.containsKey(param.name()))) {
+        continue;
+      }
+      if (preview && param.sensitive()) {
+        values.put(param.name(), Masker.MASK);
+        continue;
+      }
+      String value = raw == null ? param.defaultValue() : text(param, raw);
       if (value == null) {
-        if (param.required()) {
+        if (param.required() || param.optional()) {
           errors.add(new Field("params." + param.name(), "is required"));
         }
         continue;
@@ -64,29 +180,24 @@ public final class CommandResolver {
     if (access.permissions().stream().noneMatch(limits -> fits(tool, limits, values))) {
       throw ApiException.denied("Your permissions don't allow these parameter values");
     }
+    return values;
+  }
+
+  private static Map<String, String> masked(Tool tool, Map<String, String> values) {
     Map<String, String> masked = new LinkedHashMap<>(values);
-    Set<String> sensitive = new HashSet<>();
-    for (Param param : tool.params()) {
-      String value = values.get(param.name());
-      if (param.sensitive() && value != null) {
-        sensitive.add(value);
-        masked.put(param.name(), Masker.MASK);
-      }
-    }
-    for (String name : secretNames(tool)) {
-      String value = secrets.get(name);
-      sensitive.add(value);
-      values.put(SECRET + name, value);
-      masked.put(SECRET + name, Masker.MASK);
-    }
-    Map<String, String> env = new LinkedHashMap<>();
-    tool.env().forEach((name, value) -> env.put(name, expand(value, values)));
-    return new Resolved(expand(tool.args(), values), env, expand(tool.args(), masked), new Masker(sensitive));
+    tool.params().stream().filter(Param::sensitive).forEach(p -> masked.replace(p.name(), Masker.MASK));
+    return masked;
+  }
+
+  private static Map<String, String> maskedSecrets(Tool tool) {
+    return secretNames(tool).stream().collect(Collectors.toMap(name -> name, name -> Masker.MASK));
   }
 
   static Set<String> secretNames(Tool tool) {
     Set<String> names = new HashSet<>();
-    Stream.concat(tool.args().stream(), tool.env().values().stream())
+    Stream.concat(
+            tool.args().stream().filter(arg -> arg.kind() == Arg.Kind.TEXT).map(arg -> String.valueOf(arg.text())),
+            tool.env().values().stream())
         .forEach(
             text -> {
               Matcher matcher = PLACEHOLDER.matcher(text);
@@ -105,17 +216,32 @@ public final class CommandResolver {
             param -> {
               Limit limit = limits.get(param.name());
               String value = values.get(param.name());
-              return limit == null || value == null || limit.allows(param, value);
+              // One that's left out isn't allowed: the tool would use its own default, whatever that is
+              return limit == null || (value != null && limit.allows(param, value));
             });
   }
 
-  private static @Nullable String text(Object raw) {
+  private static String text(Param param, Object raw) {
+    if (param.type() == Tool.Type.NUMBER && raw instanceof Number) {
+      return number(raw.toString());
+    }
     return raw instanceof String || raw instanceof Number || raw instanceof Boolean ? raw.toString() : "";
+  }
+
+  /** A supported number as it's written in arguments. Others stay as they are, for {@link #check} to refuse. */
+  static String number(String text) {
+    try {
+      BigDecimal number = new BigDecimal(text);
+      return Tool.isSupported(number) ? Tool.decimal(number).toPlainString() : text;
+    } catch (NumberFormatException e) {
+      return text;
+    }
   }
 
   private static boolean hasType(Param param, Object raw) {
     return switch (param.type()) {
       case INTEGER -> raw instanceof Integer || raw instanceof Long;
+      case NUMBER -> raw instanceof Number;
       case BOOLEAN -> raw instanceof Boolean;
       default -> raw instanceof String;
     };
@@ -127,7 +253,7 @@ public final class CommandResolver {
       return "must be at least " + Masker.MIN_LENGTH + " characters, as shorter values can't be masked";
     }
     return switch (param.type()) {
-      case INTEGER -> checkInteger(param, value);
+      case INTEGER, NUMBER -> checkNumber(param, value);
       case BOOLEAN -> value.equals("true") || value.equals("false") ? null : "must be true or false";
       case ENUM -> checkEnum(param, value);
       case STRING -> checkString(param, value);
@@ -141,17 +267,22 @@ public final class CommandResolver {
     return param.sensitive() ? "isn't allowed" : "must be one of " + String.join(", ", param.values());
   }
 
-  private static @Nullable String checkInteger(Param param, String value) {
-    long number;
+  private static @Nullable String checkNumber(Param param, String value) {
+    BigDecimal number;
     try {
-      number = Long.parseLong(value);
+      number = param.type() == Tool.Type.INTEGER ? BigDecimal.valueOf(Long.parseLong(value)) : new BigDecimal(value);
     } catch (NumberFormatException e) {
-      return "must be an integer";
+      return param.type() == Tool.Type.INTEGER ? "must be an integer" : "must be a number";
     }
-    if (param.min() != null && number < param.min()) {
-      return "must be at least " + param.min();
+    if (param.type() == Tool.Type.NUMBER && !Tool.isSupported(number)) {
+      return "must have at most 15 digits, and at most 30 zeros before or after them";
     }
-    return param.max() != null && number > param.max() ? "must be at most " + param.max() : null;
+    if (param.min() != null && number.compareTo(param.min()) < 0) {
+      return "must be at least " + param.min().toPlainString();
+    }
+    return param.max() != null && number.compareTo(param.max()) > 0
+        ? "must be at most " + param.max().toPlainString()
+        : null;
   }
 
   private static @Nullable String checkString(Param param, String value) {
@@ -168,17 +299,33 @@ public final class CommandResolver {
     return param.pattern() != null && !Pattern.matches(param.pattern(), value) ? "has the wrong format" : null;
   }
 
-  /** Each placeholder expands within its own argument: a value never becomes several, nor is it expanded again. */
-  private static List<String> expand(List<String> args, Map<String, String> values) {
-    return args.stream().map(arg -> expand(arg, values)).toList();
+  /** What becomes of one entry: no argument, one or two. A value never becomes several, nor is it expanded again. */
+  private static List<String> expand(Arg arg, Map<String, String> values, Map<String, String> secrets) {
+    String text = String.valueOf(arg.text());
+    if (arg.kind() == Arg.Kind.TEXT) {
+      return List.of(expand(text, values, secrets));
+    }
+    String value = values.get(String.valueOf(arg.param()));
+    if (value == null) {
+      return List.of();
+    }
+    return switch (arg.kind()) {
+      case PARAM -> List.of(value);
+      case OPTION -> List.of(text, value);
+      case JOINED -> List.of(text + "=" + value);
+      case FLAG -> value.equals("true") ? List.of(text) : List.of();
+      case TEXT -> throw new IllegalStateException("Text has no parameter");
+    };
   }
 
-  private static String expand(String text, Map<String, String> values) {
+  private static String expand(String text, Map<String, String> values, Map<String, String> secrets) {
     return PLACEHOLDER
         .matcher(text)
         .replaceAll(
             found -> {
-              String value = values.get(found.group(1));
+              String name = found.group(1);
+              String value =
+                  name.startsWith(SECRET) ? secrets.get(name.substring(SECRET.length())) : values.get(name);
               if (value == null) {
                 // The import refuses tools for which this can happen
                 throw new IllegalStateException("No value for " + found.group());

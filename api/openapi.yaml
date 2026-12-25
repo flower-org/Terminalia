@@ -66,6 +66,35 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         default: { $ref: "#/components/responses/UnexpectedError" }
 
+  /tools/{toolId}/preview:
+    post:
+      tags: [Tools]
+      operationId: previewCommand
+      summary: Show the command a launch would run
+      description: >
+        Only for tools that have a `command`. Nothing is started, and no secret is
+        read. Values are checked as they are at launch, except those of sensitive
+        parameters: don't send them, but any placeholder, such as `****`.
+      parameters:
+        - name: toolId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/ToolId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PreviewRequest" }
+      responses:
+        "200":
+          description: The command
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CommandPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
   /terminals:
     get:
       tags: [Terminals]
@@ -359,6 +388,49 @@ components:
         recorded:
           type: boolean
           description: Whether terminals are recorded, so the UI can tell the user before launch
+        command:
+          type: array
+          description: >
+            The executable and arguments, in order, if the user may see them. What
+            the administrator has hidden is missing.
+          items: { $ref: "#/components/schemas/CommandPart" }
+
+    CommandPart:
+      type: object
+      description: The executable, a constant, or a parameter
+      properties:
+        text: { type: string, description: "The text, with secrets masked, or the name of the parameter's option or flag" }
+        executable: { type: boolean, description: Whether it is the program that runs }
+        masked: { type: boolean, description: Whether the text has a masked secret in it }
+        parameter: { type: string, description: The parameter's name }
+
+    PreviewRequest:
+      type: object
+      properties:
+        params:
+          type: object
+          description: As in CreateTerminalRequest
+          additionalProperties: true
+          maxProperties: 64
+
+    PreviewArgument:
+      type: object
+      required: [text, masked]
+      properties:
+        text: { type: string }
+        masked: { type: boolean, description: Whether something in the text is masked }
+
+    CommandPreview:
+      type: object
+      required: [command, partial]
+      properties:
+        command:
+          type: array
+          description: The executable and its arguments, with sensitive values and secrets masked
+          items: { $ref: "#/components/schemas/PreviewArgument" }
+        partial:
+          type: boolean
+          description: Whether the tool has arguments that aren't shown
 
     ToolParameter:
       type: object
@@ -372,6 +444,12 @@ components:
         description: { type: string }
         type: { $ref: "#/components/schemas/ToolParameterType" }
         required: { type: boolean }
+        optional:
+          type: boolean
+          description: Whether it can be left out, with its option's name, by sending `null`
+        included:
+          type: boolean
+          description: For an optional one, whether it is there if the request doesn't name it
         sensitive:
           type: boolean
           description: >
@@ -379,15 +457,16 @@ components:
             recordings and the audit log. Only a STRING can be sensitive, and it
             has no `defaultValue`.
         defaultValue:
-          description: Used when the parameter is omitted. Its JSON type matches `type`.
+          description: >
+            Used when the request doesn't name the parameter. Its JSON type matches
+            `type`, except for INTEGER and NUMBER: it is a string then, as browsers
+            would round large numbers.
         minimum:
-          type: integer
-          format: int64
-          description: For INTEGER
+          type: string
+          description: For INTEGER and NUMBER, in decimal. A string, as browsers would round large numbers
         maximum:
-          type: integer
-          format: int64
-          description: For INTEGER
+          type: string
+          description: For INTEGER and NUMBER, as `minimum`
         minLength:
           type: integer
           format: int32
@@ -401,12 +480,16 @@ components:
           description: For STRING. The whole value must match.
         allowedValues:
           type: array
-          description: For ENUM
+          description: For ENUM, and a BOOLEAN that the user's permissions limit
+          items: { type: string }
+        suggestions:
+          type: array
+          description: For STRING, INTEGER and NUMBER. Other values are accepted too
           items: { type: string }
 
     ToolParameterType:
       type: string
-      enum: [STRING, INTEGER, BOOLEAN, ENUM]
+      enum: [STRING, INTEGER, NUMBER, BOOLEAN, ENUM]
 
     TerminalSize:
       type: object
@@ -423,8 +506,11 @@ components:
         params:
           type: object
           description: >
-            Values by parameter name. Each is a string, integer or boolean, as
-            the tool's parameter requires. Unknown names are rejected.
+            Values by parameter name. Each is a string, number or boolean, as
+            the tool's parameter requires. Unknown names are rejected. `null`
+            leaves an optional parameter out. One that isn't named has its default,
+            or is left out if it is optional and not `included`. A NUMBER with more
+            than 15 digits is rejected, not rounded, and so is a name given twice.
           additionalProperties: true
           maxProperties: 64
           example: { service: billing, lines: 200 }

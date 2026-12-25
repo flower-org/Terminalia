@@ -136,7 +136,8 @@ class ToolsTest {
   void doesNotQuoteTheValuesOfASensitiveEnum() {
     Tool.Param param =
         new Tool.Param(
-            "p", null, null, Tool.Type.ENUM, true, true, null, null, null, null, null, List.of("dummy-value"), false);
+            "p", null, null, Tool.Type.ENUM, true, true, null, null, null, null, null, List.of("dummy-value"), false,
+            false, false, List.of());
     String error = String.valueOf(CommandResolver.check(param, "another-value"));
     assertEquals("isn't allowed", error);
   }
@@ -153,7 +154,7 @@ class ToolsTest {
   @Test
   void readsTheExamples() throws Exception {
     ImportFile file = ImportFile.parse(Files.readString(Path.of("examples/tools.yaml")));
-    assertEquals(4, file.tools().size());
+    assertEquals(5, file.tools().size());
     assertEquals("dbread", file.tools().get(1).runAs());
     ImportFile.parse(Files.readString(Path.of("examples/dev-tools.yaml")).replace("@ACCOUNT@", "dev"));
   }

@@ -1,4 +1,4 @@
-import { call, element, formatTime, get } from '/api.js';
+import { call, element, Exact, formatTime, get } from '/api.js';
 import { downloadMenu } from '/download.js';
 import { formatDuration, recordingProblem } from '/format.js';
 
@@ -21,51 +21,181 @@ function showError(error) {
   byId('error').hidden = !error;
 }
 
-function field(parameter, id) {
-  const { name, type, allowedValues, defaultValue } = parameter;
+const isNumeric = ({ type }) => type === 'INTEGER' || type === 'NUMBER';
+
+function choice(texts, chosen) {
+  const select = element('select', {}, ...texts.map((v) => element('option', { value: v, textContent: v })));
+  if (texts.includes(String(chosen))) select.value = String(chosen);
+  return select;
+}
+
+/**
+ * `option` is what the parameter is on the command line, if the user may know. Its inputs go into `inputs`, by the
+ * parameter's name: as names of the form's inputs, some would replace what the form itself has, such as `elements`.
+ */
+function field(parameter, option, inputs) {
+  const { name, type, allowedValues, defaultValue, optional } = parameter;
+  const check = type === 'BOOLEAN' && !optional;
   let input;
+  let mustChoose = false;
   if (parameter.sensitive) {
     // Whatever else it is: its value is never shown
     input = element('input', { type: 'password', autocomplete: 'off' });
     input.minLength = parameter.minLength ?? 0;
     if (parameter.maxLength) input.maxLength = parameter.maxLength;
-  } else if (type === 'BOOLEAN') {
+  } else if (check) {
     input = element('input', { type: 'checkbox', checked: defaultValue === true });
+    if (allowedValues?.length === 1) {
+      input.checked = allowedValues[0] === 'true';
+      input.disabled = true;
+    }
+  } else if (type === 'BOOLEAN') {
+    // A second checkbox beside the one that includes it would be confusing
+    input = choice(allowedValues ?? ['true', 'false'], defaultValue);
   } else if (allowedValues) {
-    input = element('select', {}, ...allowedValues.map((v) => element('option', { value: v, textContent: v })));
-    if (!parameter.required) input.prepend(element('option', { value: '', textContent: '' }));
-    if (allowedValues.includes(String(defaultValue))) input.value = String(defaultValue);
-  } else if (type === 'INTEGER') {
-    input = element('input', { type: 'number', step: 1, min: parameter.minimum ?? '', max: parameter.maximum ?? '' });
+    input = choice(allowedValues, defaultValue);
+    // If the user may not use the default, they have to choose
+    mustChoose = !parameter.required && !optional && !allowedValues.includes(String(defaultValue));
+    if (mustChoose) {
+      input.prepend(element('option', { value: '', textContent: '' }));
+      input.value = '';
+    }
+  } else if (isNumeric(parameter)) {
+    input = element('input', {
+      type: 'number', step: type === 'INTEGER' ? 1 : 'any', min: parameter.minimum ?? '', max: parameter.maximum ?? '',
+    });
     input.value = defaultValue ?? '';
   } else {
     input = element('input', { type: 'text', autocomplete: 'off', spellcheck: false });
     if (parameter.maxLength) input.maxLength = parameter.maxLength;
     input.value = defaultValue ?? '';
   }
-  input.name = name;
-  input.id = id;
-  input.required = parameter.required && type !== 'BOOLEAN';
-  const caption = element('span', {}, parameter.label ?? name);
+  input.dataset.parameter = name;
+  // A text may be empty, unless it's required. That isn't the same as its default, or as leaving it out
+  input.required = !check && (parameter.required || mustChoose || isNumeric(parameter) || parameter.sensitive);
+  const text = parameter.label ?? option ?? name;
+  const caption = element('span', {}, text);
+  // A list to choose from, which only its arrow can be seen of, and the input over it
+  const list = parameter.suggestions?.length && !allowedValues && !parameter.sensitive ? choice(parameter.suggestions) : null;
+  const showChosen = () => list && (list.value = input.value);
+  list?.setAttribute('aria-label', `Suggestions for ${text}`);
+  list?.addEventListener('input', () => (input.value = list.value));
+  input.addEventListener('input', showChosen);
+  showChosen();
+  const control = list ? element('div', { className: 'combo' }, input, list) : input;
   const hint = parameter.description && element('small', { className: 'soft', textContent: parameter.description });
   const problem = element('small', { className: 'error' });
   problem.dataset.field = `params.${name}`;
-  return type === 'BOOLEAN'
+  inputs.set(name, { input });
+  if (optional) {
+    const include = element('input', { type: 'checkbox', checked: parameter.included === true });
+    inputs.set(name, { input, include });
+    include.setAttribute('aria-label', `Include ${text}`);
+    input.setAttribute('aria-label', text);
+    const start = input.value;
+    const show = () => {
+      input.disabled = !include.checked;
+      if (list) list.disabled = input.disabled;
+      // A select without that value is blank
+      input.value = include.checked ? start : '';
+      showChosen();
+      problem.textContent = '';
+    };
+    show();
+    include.addEventListener('input', show);
+    return element('div', { className: 'optional' }, element('label', { className: 'check' }, include, caption), control, hint, problem);
+  }
+  return check
     ? element('div', {}, element('label', { className: 'check' }, input, caption), hint, problem)
-    : element('label', {}, caption, input, hint, problem);
+    : element('label', {}, caption, control, hint, problem);
 }
 
-function values(form, parameters) {
-  const params = {};
-  for (const { name, type } of parameters) {
-    const input = form.elements.namedItem(name);
-    if (type === 'BOOLEAN') params[name] = input.checked;
-    else if (input.value !== '') params[name] = type === 'INTEGER' ? Number(input.value) : input.value;
+function values(inputs, parameters) {
+  // Without a prototype, where some names would be found already
+  const params = Object.create(null);
+  for (const parameter of parameters) {
+    const { name, type, optional } = parameter;
+    const { input, include } = inputs.get(name);
+    if (include && !include.checked) params[name] = null;
+    else if (type === 'BOOLEAN') params[name] = optional ? input.value === 'true' : input.checked;
+    else if (!isNumeric(parameter) || input.value === '') params[name] = input.value;
+    // Never as a Number, which would round it
+    else params[name] = new Exact(input.value);
   }
   return params;
 }
 
-async function launch(tool, form, button) {
+/** As it would be typed in a shell, so that it's clear where each argument ends. A mask isn't a wildcard. */
+const quoted = (argument, masked = false) =>
+  /^[\w@%+=:,./-]+$/.test(masked ? argument.replaceAll('****', 'x') : argument) ? argument : `'${argument.replaceAll("'", "'\\''")}'`;
+
+/** The command as the gateway would run it: only it knows how to build one. */
+function preview(tool, form, inputs) {
+  const command = element('code', {});
+  const note = element('small', { className: 'soft', textContent: 'Some arguments aren\'t shown.', hidden: true });
+  const details = element('details', { className: 'fold preview' }, element('summary', { textContent: 'Command preview' }), command, note);
+  let number = 0;
+  let timer = null;
+  const show = (text, partial = false) => {
+    command.textContent = text;
+    note.hidden = !partial;
+    updating(false);
+  };
+  // What's shown until the answer comes isn't what would run
+  const updating = (is) => command.setAttribute('aria-busy', is);
+  const ask = async () => {
+    const mine = ++number;
+    updating(true);
+    if (!form.checkValidity()) {
+      show('Fill in the form to see the command.');
+      return;
+    }
+    const params = values(inputs, tool.parameters);
+    // The gateway only needs to know that they're there
+    for (const { name, sensitive } of tool.parameters) if (sensitive && params[name] != null) params[name] = '****';
+    try {
+      const answer = await (await call('POST', `/tools/${tool.id}/preview`, { params })).json();
+      if (mine === number) show(answer.command.map(({ text, masked }) => quoted(text, masked)).join(' '), answer.partial);
+    } catch (error) {
+      if (mine !== number) return;
+      const label = (field) => tool.parameters.find(({ name }) => field === `params.${name}`)?.label ?? field.replace('params.', '');
+      show(error.fields?.length ? error.fields.map((f) => `${label(f.field)}: ${f.message}`).join('\n') : error.message);
+    }
+  };
+  details.addEventListener('toggle', () => details.open && ask());
+  form.addEventListener('input', () => {
+    // What's on its way is about other values
+    number++;
+    updating(true);
+    clearTimeout(timer);
+    if (details.open) timer = setTimeout(ask, 300);
+  });
+  return details;
+}
+
+/** What the user can't change. One with a value, or a secret, looks like the other inputs. */
+function constant({ text, executable, masked }) {
+  const kind = element('small', { className: executable ? 'soft' : 'kind', textContent: executable ? 'command' : 'const' });
+  const named = text.match(/^(-[^=]*)=(.*)$/s);
+  if (executable || !(named || masked)) {
+    return element('div', { className: executable ? 'const command' : 'const' }, element('code', { textContent: quoted(text) }), kind);
+  }
+  const [, option, value] = named ?? [null, 'Secret', text];
+  const caption = element('span', { className: 'const' }, element('span', { textContent: option }), kind);
+  return element('label', {}, caption, element('input', { type: 'text', readOnly: true, value }));
+}
+
+/** In the order of the command, if the user may see it. */
+function fields(tool, inputs) {
+  const inCommand = (tool.command ?? []).map((part) => {
+    const found = tool.parameters.find(({ name }) => name === part.parameter);
+    return found ? field(found, part.text, inputs) : constant(part);
+  });
+  const shown = new Set((tool.command ?? []).map(({ parameter }) => parameter));
+  return [...inCommand, ...tool.parameters.filter(({ name }) => !shown.has(name)).map((p) => field(p, undefined, inputs))];
+}
+
+async function launch(tool, form, inputs, button) {
   // Opened before the request: browsers block tabs opened later as pop-ups
   const tab = window.open('about:blank', '_blank');
   button.disabled = true;
@@ -76,7 +206,7 @@ async function launch(tool, form, button) {
   try {
     const response = await call('POST', '/terminals', {
       toolId: tool.id,
-      params: values(form, tool.parameters),
+      params: values(inputs, tool.parameters),
       size: { cols: 80, rows: 24 },
     });
     const url = `/terminals/${(await response.json()).id}`;
@@ -88,25 +218,57 @@ async function launch(tool, form, button) {
     refresh();
     const elsewhere = (error.fields ?? []).filter(({ field: name, message }) => {
       const target = [...form.querySelectorAll('[data-field]')].find((e) => e.dataset.field === name);
-      if (target) target.textContent = message;
+      if (target) {
+        target.textContent = message;
+        target.closest('details').open = true;
+      }
       return !target;
     });
     if (!error.fields?.length || elsewhere.length) showError(error);
+    // The gateway doesn't say which value it was, or whether it was their combination
+    if (error.status === 403) form.querySelector('.args')?.setAttribute('open', '');
   } finally {
     clearInterval(slow);
     button.disabled = false;
   }
 }
 
+/** What's chosen, in short: the tip of the iceberg while the form is folded. */
+function glimpse(tool, inputs) {
+  const params = values(inputs, tool.parameters);
+  return tool.parameters
+    .filter(({ name, type, optional }) => params[name] != null && (type !== 'BOOLEAN' || optional || params[name]))
+    .map(({ name, label, type, optional, sensitive }) => {
+      const text = label ?? tool.command?.find(({ parameter }) => parameter === name)?.text ?? name;
+      if (type === 'BOOLEAN' && !optional) return text;
+      return `${text}: ${params[name] === '' ? 'empty' : sensitive ? '****' : params[name]}`;
+    })
+    .join(', ');
+}
+
 function toolItem(tool) {
   const button = element('button', { type: 'submit', className: 'main', textContent: 'Start' });
   button.setAttribute('aria-label', `Start ${tool.name}`);
-  const form = element('form', {}, ...tool.parameters.map((p) => field(p, `${tool.id}-${p.name}`)));
+  const form = element('form');
+  const inputs = new Map();
+  const content = fields(tool, inputs);
+  if (tool.command) content.push(preview(tool, form, inputs));
+  if (content.length) {
+    const tip = element('span', { className: 'tip' });
+    const summary = element('summary', { title: 'Show all arguments' }, element('strong', { textContent: 'args' }), tip);
+    const fold = element('details', { className: 'fold args' }, summary, element('div', { className: 'fields' }, ...content));
+    form.append(fold);
+    const showTip = () => (tip.textContent = glimpse(tool, inputs));
+    form.addEventListener('input', showTip);
+    showTip();
+    // The browser can't point to a problem in there while it's closed. This event doesn't bubble
+    form.addEventListener('invalid', () => (fold.open = true), true);
+  }
   form.id = `form-${tool.id}`;
   button.setAttribute('form', form.id);
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    launch(tool, form, button);
+    launch(tool, form, inputs, button);
   });
   const about = [tool.description, tool.recorded ? 'This tool is recorded.' : null].filter(Boolean).join(' ');
   return element(

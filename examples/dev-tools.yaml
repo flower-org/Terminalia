@@ -33,6 +33,41 @@ tools:
     runAs: "@ACCOUNT@"
     executable: /usr/bin/env
     env: { DEMO_TOKEN: "{secret:demo-token}" }
+  - id: arguments
+    name: Arguments
+    description: Prints the arguments it gets, one per line in brackets. It has one of every kind.
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/printf
+    showCommand: true
+    args:
+      - { constant: '[%s]\n', hidden: true }
+      - install
+      - { constant: --no-install-recommends }
+      - { constant: --mirror=eu.example.com }
+      - { constant: "--password={secret:demo-token}" } # users see --password=****
+      - { flag: --fix-broken, param: fixBroken }
+      - { flag: --dry-run, param: dryRun }
+      - { option: --branch, param: branch }
+      - { option: --target-release, param: release }
+      - { option: --lines, param: lines, joined: true }
+      - { option: --ratio, param: ratio }
+      - { option: --color, param: color }
+      - { option: --comment, param: comment }
+      - { option: --token, param: token }
+      - "/var/log/{service}.log"
+      - { param: package }
+    params:
+      package: { type: enum, label: Package, values: [nginx, curl, wget], description: Only what's in the list. }
+      fixBroken: { type: boolean, default: false }
+      dryRun: { type: boolean, default: true, description: Bob can't turn it off. }
+      branch: { type: string, label: Branch, default: main, suggestions: [main, develop, stable], description: Choose from the list or type your own. }
+      release: { type: enum, label: Release, values: [stable, testing], default: stable, optional: true }
+      lines: { type: integer, label: Lines, min: 0, max: 1000, default: 100, optional: true, included: true }
+      ratio: { type: number, label: Ratio, min: -1, max: 1.5, default: 0.25, optional: true }
+      color: { type: boolean, label: Color, optional: true, description: "Left out, true or false: three different things." }
+      comment: { type: string, label: Comment, optional: true, description: May be empty. }
+      token: { type: string, label: Token, sensitive: true, optional: true }
+      service: { type: enum, label: Service, values: [billing, orders], default: billing }
 
 permissions:
   - { role: everyone, tool: read-file, constraints: { file: [os-release, hosts] } }
@@ -40,3 +75,5 @@ permissions:
   - { role: everyone, tool: environment }
   - { role: admin, tool: read-file }
   - { role: admin, tool: top }
+  - { role: everyone, tool: arguments, constraints: { dryRun: [true] } }
+  - { role: admin, tool: arguments }

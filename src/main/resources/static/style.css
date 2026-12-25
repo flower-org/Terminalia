@@ -35,10 +35,42 @@ button.icon { display: flex; padding: .45rem .7rem; }
 button.active { border-color: var(--accent); color: var(--accent); }
 button.icon svg { width: 1rem; height: 1rem; fill: currentColor; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-form { display: grid; gap: .75rem; max-width: 26rem; margin-top: .75rem; }
+form { max-width: 26rem; margin-top: .5rem; }
+.fields { display: grid; gap: .75rem; margin-top: .75rem; }
 form:empty { margin: 0; }
 label { display: grid; gap: .2rem; }
 label.check { display: flex; gap: .5rem; align-items: center; }
+/* Inputs would otherwise be wider than a narrow window */
+.fields, .fields label, .optional { grid-template-columns: minmax(0, 1fr); }
+.args > summary { display: flex; gap: .6rem; align-items: baseline; white-space: nowrap; }
+.args > summary:hover { color: var(--text); }
+.args > summary strong { color: var(--accent); }
+/* An arrow after the text, as a select has */
+.args > summary::after { content: ""; align-self: center; width: .45em; height: .45em; margin: -.25em .1em 0 0;
+  flex: none; border: solid var(--accent); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.args[open] > summary::after { margin-top: .25em; transform: rotate(-135deg); }
+/* It fades out where there's more */
+.tip { min-width: 0; overflow: hidden; mask-image: linear-gradient(to right, #000 calc(100% - 3rem), rgb(0 0 0 / .3)); }
+.args[open] .tip { display: none; }
+.optional { display: grid; gap: .2rem; }
+.combo { display: grid; }
+.combo > * { grid-area: 1 / 1; }
+.combo > input:not([type=checkbox]):not([type=range]) { z-index: 1; width: calc(100% - 2rem); border-radius: 3px 0 0 3px; }
+form :disabled { opacity: .5; }
+form input:read-only:not([type=checkbox]):not(:disabled) { background: none; border-style: dashed; color: var(--soft); cursor: default; }
+.const { display: flex; gap: .75rem; justify-content: space-between; align-items: baseline; }
+.kind { color: #86a3c7; }
+/* The program itself, as at a prompt */
+.command { padding-bottom: .5rem; border-bottom: 1px solid var(--line); }
+.command code { color: var(--accent); font-weight: 600; }
+.command code::before { content: "$ "; color: var(--soft); }
+code { font: inherit; overflow-wrap: anywhere; white-space: pre-wrap; }
+.fold > summary { cursor: pointer; color: var(--soft); }
+.preview > summary::before { content: "▸ "; }
+.preview[open] > summary::before { content: "▾ "; }
+.preview code[aria-busy=true] { opacity: .35; }
+.preview code { display: block; margin-top: .4rem; padding: .5rem; border: 1px solid var(--line); border-radius: 3px;
+  background: var(--raised); }
 input:not([type=checkbox]):not([type=range]), select { font: inherit; padding: .35rem .5rem; width: 100%;
   border: 1px solid var(--line); border-radius: 3px; background: var(--raised); color: inherit; }
 input { accent-color: var(--accent); }

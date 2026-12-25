@@ -43,12 +43,12 @@ class Socket {
 const requests = [];
 const realFetch = window.fetch.bind(window);
 const windowsFile = async (url) => new Response((await (await realFetch(url)).text()).replaceAll('\n', '\r\n'));
-function fetchStub(url, { method } = {}) {
+function fetchStub(url, { method, body } = {}) {
   if (!url.startsWith('/api/')) return page.windows ? windowsFile(url) : realFetch(url);
   return new Promise((done) => {
     const answer = (status, body) =>
       done(new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
-    requests.push({ method, path: url.slice('/api/v1'.length), answer });
+    requests.push({ method, path: url.slice('/api/v1'.length), text: body, body: body && JSON.parse(body), answer });
   });
 }
 

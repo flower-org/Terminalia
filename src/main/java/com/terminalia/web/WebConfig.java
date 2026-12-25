@@ -2,12 +2,16 @@ package com.terminalia.web;
 
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.terminal.TerminalWebSocketHandler;
+import org.springframework.boot.jackson.autoconfigure.JsonMapperBuilderCustomizer;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.config.annotation.ViewControllerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.socket.config.annotation.EnableWebSocket;
 import org.springframework.web.socket.config.annotation.WebSocketConfigurer;
 import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
 
 @Configuration
 @EnableWebSocket
@@ -16,6 +20,15 @@ public class WebConfig implements WebMvcConfigurer, WebSocketConfigurer {
 
   public WebConfig(TerminalManager manager) {
     this.manager = manager;
+  }
+
+  /** Requests are read as they are: without rounding numbers, or choosing between two values for the same name. */
+  @Bean
+  static JsonMapperBuilderCustomizer exactRequests() {
+    return mapper ->
+        mapper
+            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION);
   }
 
   @Override

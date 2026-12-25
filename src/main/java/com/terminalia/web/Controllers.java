@@ -4,8 +4,12 @@ import com.terminalia.api.IdentityApi;
 import com.terminalia.api.RecordingsApi;
 import com.terminalia.api.TerminalsApi;
 import com.terminalia.api.ToolsApi;
+import com.terminalia.api.model.CommandPart;
 import com.terminalia.api.model.CreateTerminalRequest;
+import com.terminalia.api.model.CommandPreview;
 import com.terminalia.api.model.CurrentUser;
+import com.terminalia.api.model.PreviewArgument;
+import com.terminalia.api.model.PreviewRequest;
 import com.terminalia.api.model.Recording;
 import com.terminalia.api.model.RecordingPage;
 import com.terminalia.api.model.RecordingState;
@@ -26,17 +30,20 @@ import com.terminalia.db.ToolStore;
 import com.terminalia.recording.Recordings;
 import com.terminalia.security.AppUser;
 import com.terminalia.terminal.TerminalManager;
+import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool.Param;
 import com.terminalia.tool.ToolAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -118,7 +125,38 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             tool.params().stream().map(p -> parameter(p, access.permissions())).toList(),
             tool.recording() != com.terminalia.tool.Tool.Recording.OFF);
     result.setDescription(tool.description());
+    // Null rather than none, which would say that it's shown but empty
+    result.setCommand(null);
+    if (tool.showCommand()) {
+      result.setCommand(
+          CommandResolver.layout(tool).stream()
+              .map(
+                  shown -> {
+                    CommandPart part = new CommandPart();
+                    part.setText(shown.text());
+                    part.setParameter(shown.param());
+                    part.setExecutable(shown.executable());
+                    part.setMasked(shown.masked());
+                    return part;
+                  })
+              .toList());
+    }
     return result;
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<CommandPreview>> previewCommand(String toolId, PreviewRequest body) {
+    Map<String, Object> params = body.getParams();
+    return tools
+        .permitted(user().user().id(), toolId)
+        .thenApply(
+            access -> {
+              ToolAccess found = access.orElseThrow(() -> ApiException.denied("You may not run this tool"));
+              var preview = CommandResolver.preview(found, params == null ? Map.of() : params);
+              return ResponseEntity.ok(new CommandPreview(
+                      preview.command().stream().map(a -> new PreviewArgument(a.text(), a.masked())).toList(),
+                      preview.partial()));
+            });
   }
 
   /** The parameter, narrowed to what at least one of the permissions allows. */
@@ -134,6 +172,8 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
       // Nothing that could have a value in it. ToolStore doesn't load such tools, but this mustn't rely on that
       result.setType(ToolParameterType.STRING);
       result.setMinLength(Masker.MIN_LENGTH);
+      result.setOptional(param.optional());
+      result.setIncluded(param.optional() && !param.startsOmitted());
       return result;
     }
 
@@ -147,22 +187,27 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         limits.add(limit);
       }
     }
-    Long min = param.min();
-    Long max = param.max();
+    // A limited one can't be left out: see CommandResolver
+    boolean optional = param.optional() && (unlimited || limits.isEmpty());
+    result.setOptional(optional);
+    result.setIncluded(optional && !param.startsOmitted());
+    result.setRequired(param.required() || (param.optional() && !optional));
+    BigDecimal min = param.min();
+    BigDecimal max = param.max();
     List<String> values = param.values();
     if (!unlimited && !limits.isEmpty()) {
-      if (param.type() == com.terminalia.tool.Tool.Type.INTEGER && min != null && max != null) {
-        long lowest = max;
-        long highest = min;
+      if (isNumeric(param) && min != null && max != null) {
+        BigDecimal lowest = max;
+        BigDecimal highest = min;
         for (Limit limit : limits) {
-          Long from = limit.min();
-          Long to = limit.max();
+          BigDecimal from = limit.min();
+          BigDecimal to = limit.max();
           if (limit.values() != null) {
-            from = limit.values().stream().mapToLong(Long::parseLong).min().orElse(min);
-            to = limit.values().stream().mapToLong(Long::parseLong).max().orElse(max);
+            from = limit.values().stream().map(BigDecimal::new).min(Comparator.naturalOrder()).orElse(min);
+            to = limit.values().stream().map(BigDecimal::new).max(Comparator.naturalOrder()).orElse(max);
           }
-          lowest = Math.min(lowest, from == null ? min : Math.max(from, min));
-          highest = Math.max(highest, to == null ? max : Math.min(to, max));
+          lowest = lowest.min(from == null ? min : from.max(min));
+          highest = highest.max(to == null ? max : to.min(max));
         }
         min = lowest;
         max = highest;
@@ -175,18 +220,27 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         }
       }
     }
-    result.setMinimum(min);
-    result.setMaximum(max);
+    result.setMinimum(min == null ? null : min.toPlainString());
+    result.setMaximum(max == null ? null : max.toPlainString());
     result.setAllowedValues(values.isEmpty() ? null : values);
+    // Only what the user may choose
+    boolean any = unlimited || limits.isEmpty();
+    List<String> suggestions =
+        param.suggestions().stream().filter(s -> any || limits.stream().anyMatch(l -> l.allows(param, s))).toList();
+    result.setSuggestions(suggestions.isEmpty() ? null : suggestions);
     String given = param.defaultValue();
     if (given != null) {
       switch (param.type()) {
-        case INTEGER -> result.setDefaultValue(Long.parseLong(given));
+        case INTEGER, NUMBER -> result.setDefaultValue(new BigDecimal(given).toPlainString());
         case BOOLEAN -> result.setDefaultValue(Boolean.parseBoolean(given));
         default -> result.setDefaultValue(given);
       }
     }
     return result;
+  }
+
+  private static boolean isNumeric(Param param) {
+    return param.type() == com.terminalia.tool.Tool.Type.INTEGER || param.type() == com.terminalia.tool.Tool.Type.NUMBER;
   }
 
   @Override

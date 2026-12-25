@@ -103,6 +103,24 @@ class GatewayIT {
         - { id: missing, runAs: "@ME@", executable: /no/such/tool }
         - { id: leaky, runAs: "@ME@", executable: /usr/bin/env, env: { API_TOKEN: "{secret:demo-token}" } }
         - { id: login, runAs: "@ME@", executable: /bin/echo, args: ["using {token}"], params: { token: { type: string, sensitive: true } } }
+        - id: arguments
+          runAs: "@ME@"
+          executable: /usr/bin/printf
+          showCommand: true
+          args:
+            - { constant: '[%s]\\n', hidden: true }
+            - { flag: --fix, param: fix }
+            - { option: --lines, param: lines, joined: true }
+            - { option: --ratio, param: ratio }
+            - { option: --comment, param: comment }
+            - { option: --token, param: token }
+            - "{secret:demo-token}"
+          params:
+            fix: { type: boolean, default: false }
+            lines: { type: integer, min: 0, max: 9, default: 5, optional: true, included: true }
+            ratio: { type: number, min: 0, max: 2.5, optional: true }
+            comment: { type: string, optional: true }
+            token: { type: string, sensitive: true, optional: true }
         - { id: casual, runAs: "@ME@", executable: /bin/echo, args: [hello], recording: best_effort }
         - { id: silent, backend: ssh, host: "127.0.0.1:@PORT@", remoteUser: tester, executable: /bin/true }
         - { id: marker, runAs: "@ME@", executable: /usr/bin/touch, args: ["@MARKER@"] }
@@ -118,6 +136,7 @@ class GatewayIT {
         - { role: staff, tool: leaky }
         - { role: staff, tool: login }
         - { role: staff, tool: casual }
+        - { role: staff, tool: arguments, constraints: { fix: [true] } }
         - { role: staff, tool: silent }
         - { role: staff, tool: marker }
         - { role: admin, tool: secret }
@@ -584,6 +603,73 @@ class GatewayIT {
     String replay = send(bob, "GET", "/api/v1/recordings/" + recording + "/content", null, false).body();
     assertTrue(replay.contains("API_TOKEN=****"), replay);
     assertFalse(replay.contains(secret));
+  }
+
+  @Test
+  void passesEveryKindOfArgument() throws Exception {
+    String params = "{\"fix\":true,\"lines\":0,\"ratio\":1.50,\"comment\":\"\",\"token\":\"open-sesame\"}";
+    Browser browser = new Browser(bob, launch(bob, "arguments", params));
+    assertEquals(1000, browser.closed.get(10, TimeUnit.SECONDS));
+    assertEquals(
+        "[--fix]\r\n[--lines=0]\r\n[--ratio]\r\n[1.5]\r\n[--comment]\r\n[]\r\n[--token]\r\n[****]\r\n[****]\r\n",
+        browser.output());
+    String none = "{\"fix\":true,\"lines\":null,\"comment\":\"it's $(id) {fix}\"}";
+    Browser other = new Browser(bob, launch(bob, "arguments", none));
+    assertEquals(1000, other.closed.get(10, TimeUnit.SECONDS));
+    assertEquals("[--fix]\r\n[--comment]\r\n[it's $(id) {fix}]\r\n[****]\r\n", other.output());
+    for (String refused : List.of("{}", "{\"fix\":false}", "{\"fix\":null}")) {
+      assertEquals(403, post(bob, "arguments", refused).statusCode());
+      assertEquals(403, preview(bob, "arguments", refused).statusCode());
+    }
+  }
+
+  private static HttpResponse<String> preview(HttpClient client, String tool, String params) throws Exception {
+    return send(client, "POST", "/api/v1/tools/" + tool + "/preview", "{\"params\":" + params + "}", true);
+  }
+
+  private static String texts(String preview) {
+    List<String> texts = new ArrayList<>();
+    Json.MAPPER.readTree(preview).get("command").forEach(a -> texts.add(a.get("text").asString()));
+    return Json.write(texts);
+  }
+
+  /** Whatever sends the request, it may not be the gateway's page. */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "\"ratio\":2.50000000000000001",
+        "\"ratio\":0.99999999999999999",
+        "\"ratio\":1e-350",
+        "\"ratio\":1e999999999",
+        "\"ratio\":\"1\"",
+        "\"lines\":5.0",
+        "\"lines\":99999999999999999999",
+        "\"lines\":[5]",
+        "\"lines\":5,\"lines\":6",
+        "\"fix\":false",
+        "\"secret:demo-token\":\"x\"",
+      })
+  void refusesWhatIsntExact(String params) throws Exception {
+    String all = "{\"fix\":true," + params + "}";
+    assertEquals(400, post(bob, "arguments", all).statusCode());
+    assertEquals(400, preview(bob, "arguments", all).statusCode());
+  }
+
+  @Test
+  void previewsOnlyCommandsTheUserMaySee() throws Exception {
+    HttpResponse<String> shown = preview(bob, "arguments", "{\"fix\":true,\"token\":\"****\"}");
+    assertEquals(200, shown.statusCode(), shown.body());
+    assertEquals(
+        "[\"/usr/bin/printf\",\"--fix\",\"--lines=5\",\"--token\",\"****\",\"****\"]",
+        texts(shown.body()));
+    assertTrue(Json.MAPPER.readTree(shown.body()).get("partial").asBoolean());
+    assertEquals(400, preview(bob, "arguments", "{\"fix\":true,\"lines\":10}").statusCode());
+    assertEquals(403, preview(bob, "cat", "{}").statusCode());
+    assertEquals(403, preview(bob, "secret", "{}").statusCode());
+    assertEquals(403, preview(bob, "no-such-tool", "{}").statusCode());
+    get(bob, "/tools")
+        .get("items")
+        .forEach(t -> assertEquals(t.get("id").asString().equals("arguments"), t.has("command"), t.toString()));
   }
 
   @Test

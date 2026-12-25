@@ -8,12 +8,15 @@ import java.util.Map;
 public record ToolAccess(Tool tool, long version, List<Map<String, Limit>> permissions) {
 
   /**
-   * Why the tool can't be used without showing sensitive values. The import refuses such tools, but earlier versions
+   * Why the tool can't be used without the risk of showing sensitive values. The import refuses such tools, but earlier versions
    * of it didn't, so they may be in the database.
    */
-  public List<String> sensitiveProblems() {
+  public List<String> problems() {
     List<String> problems = new ArrayList<>();
     for (Tool.Param param : tool.params()) {
+      if (!Tool.PARAM_NAME.matcher(param.name()).matches()) {
+        problems.add("parameter " + param.name() + ": the name isn't valid");
+      }
       param.sensitiveProblems().forEach(problem -> problems.add("parameter " + param.name() + ": " + problem));
       if (param.sensitive() && permissions.stream().anyMatch(limits -> limits.containsKey(param.name()))) {
         problems.add("parameter " + param.name() + ": a permission lists the values of a sensitive parameter");

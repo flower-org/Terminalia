@@ -695,6 +695,134 @@ export const checks = {
     page.equal((await page2.blob.text()).includes('id="recording"'), true);
   },
 
+  async 'list: builds a form for every kind of argument, and previews the command'(page) {
+    const parameter = (name, type, more) => ({ name, type, required: false, sensitive: false, ...more });
+    const tool = {
+      id: 'args', name: 'Arguments', recorded: false,
+      command: [{ text: '/bin/x', executable: true }, { text: '--password=****', masked: true }, { text: '--mirror=eu' }, { text: "it's" }, { text: 'a****' }, { text: '--fix', parameter: 'fix' }, { text: '--release', parameter: 'release' }, { parameter: 'pkg' }],
+      parameters: [
+        parameter('pkg', 'ENUM', { required: true, allowedValues: ['nginx', 'curl'], label: 'Package' }),
+        parameter('fix', 'BOOLEAN', { defaultValue: false }),
+        parameter('forced', 'BOOLEAN', { defaultValue: false, allowedValues: ['true'] }),
+        parameter('release', 'STRING', { optional: true, included: false, defaultValue: 'stable', suggestions: ['stable', 'testing'] }),
+        parameter('lines', 'INTEGER', { optional: true, included: true, defaultValue: '0', minimum: '0', maximum: '9' }),
+        parameter('ratio', 'NUMBER', { defaultValue: '1.5', minimum: '0', maximum: '2' }),
+        parameter('large', 'INTEGER', { defaultValue: '9007199254740993', minimum: '0', maximum: '9223372036854775807' }),
+        parameter('color', 'BOOLEAN', { optional: true, included: false }),
+        // What a form and an object have themselves
+        ...['elements', 'checkValidity', 'constructor'].map((name) => parameter(name, 'STRING', { defaultValue: name })),
+        parameter('token', 'STRING', { optional: true, included: true, sensitive: true, minLength: 8 }),
+      ],
+    };
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool, { id: 'old', name: 'Old', recorded: false, parameters: [] }] });
+    await answer(page, await list(page), []);
+    const form = document.getElementById('form-args');
+    const input = (name) => form.querySelector(`[data-parameter=${name}]`);
+    const include = (name) => input(name).closest('.optional')?.querySelector('.check input') ?? null;
+    const change = (target, value) => {
+      if (typeof value === 'boolean') target.click();
+      else target.value = value;
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    // Folded, until the user opens it or something in it needs attention
+    const fold = form.querySelector('.fold');
+    page.equal(fold.open, false);
+    const tip = fold.querySelector('.tip');
+    page.equal(tip.textContent, 'Package: nginx, forced, lines: 0, ratio: 1.5, large: 9007199254740993, elements: elements, checkValidity: checkValidity, constructor: constructor, token: empty');
+    page.equal(tip.getBoundingClientRect().width > 50, true);
+    form.requestSubmit();
+    page.equal(fold.open, true);
+    page.equal(page.waiting('POST', '/terminals'), false);
+    // In the command's order, then what isn't in it. Only flags have a single checkbox
+    page.equal([...form.querySelectorAll('[data-parameter]')].map((e) => e.dataset.parameter).join(), 'fix,release,pkg,forced,lines,ratio,large,color,elements,checkValidity,constructor,token');
+    page.equal([...form.querySelectorAll('.const')].map((e) => e.textContent).join(' '), "/bin/xcommand --passwordconst --mirrorconst 'it'\\''s'const 'a****'const");
+    page.equal(include('fix'), null);
+    const [secret, mirror, ...others] = form.querySelectorAll('input:read-only:not([type=checkbox]):not(:disabled)');
+    page.equal(`${secret.value} ${mirror.value} ${secret.readOnly && mirror.readOnly} ${others.length}`, '**** eu true 0');
+    page.equal(input('fix').labels[0].textContent, '--fix');
+    page.equal(include('release').getAttribute('aria-label'), 'Include --release');
+    page.equal(`${input('forced').checked} ${input('forced').disabled}`, 'true true');
+    page.equal([...form.querySelectorAll('input, select, summary')].filter((e) => e.tabIndex !== 0).map((e) => e.outerHTML).join(), '');
+    page.equal(`${input('release').disabled} ${input('lines').disabled}`, 'true false');
+    page.equal(document.querySelector('#form-old details'), null);
+
+    // Its value goes when it's left out, and its default comes back
+    page.equal(input('release').value + input('color').value, '');
+    change(input('lines'), '99');
+    page.equal(input('lines').checkValidity(), false);
+    change(include('lines'), true);
+    page.equal(`${input('lines').disabled} ${input('lines').value}`, 'true ');
+    change(include('lines'), true);
+    page.equal(`${input('lines').disabled} ${input('lines').value}`, 'false 0');
+    change(include('lines'), true);
+    page.equal(form.checkValidity(), false);
+    change(input('token'), 'open-sesame');
+    page.equal(form.checkValidity(), true);
+
+    page.equal(tip.textContent, 'Package: nginx, forced, ratio: 1.5, large: 9007199254740993, elements: elements, checkValidity: checkValidity, constructor: constructor, token: ****');
+    const details = form.querySelector('.preview');
+    page.equal(details.open, false);
+    page.equal(page.waiting('POST', '/tools/args/preview'), false);
+    details.querySelector('summary').click();
+    const first = await page.request('POST', '/tools/args/preview');
+    page.equal(first.text.includes('"large":9007199254740993,'), true);
+    delete first.body.params.large;
+    page.equal(JSON.stringify(first.body.params), JSON.stringify({ pkg: 'nginx', fix: false, forced: true, release: null, lines: null, ratio: 1.5, color: null, elements: 'elements', checkValidity: 'checkValidity', constructor: 'constructor', token: '****' }));
+    page.equal(details.querySelector('code').getAttribute('aria-busy'), 'true');
+    // Empty isn't the default. Digits that a Number would lose are the gateway's to refuse
+    change(input('elements'), '');
+    change(input('ratio'), '.99999999999999999');
+    change(input('large'), '9223372036854775807');
+    change(include('release'), true);
+    const suggestions = input('release').parentElement.querySelector('select');
+    page.equal(`${input('release').value} ${suggestions.value} ${suggestions.disabled}`, 'stable stable false');
+    change(suggestions, 'testing');
+    page.equal(input('release').value, 'testing');
+    change(input('release'), 'my own');
+    page.equal(suggestions.selectedIndex, -1);
+    page.equal(tip.textContent.includes('release: my own'.replace('release', '--release')), true);
+    change(input('release'), '');
+    change(include('color'), true);
+    change(input('color'), 'false');
+    const second = await page.request('POST', '/tools/args/preview');
+    page.equal(second.body.params.release, '');
+    page.equal(second.body.params.elements, '');
+    page.equal(second.text.includes('"ratio":0.99999999999999999,"large":9223372036854775807,'), true);
+    page.equal(second.body.params.color, false);
+    second.answer(200, { command: [['/bin/x'], ['--token'], ['****', true], ['****'], [''], ['a b']].map(([text, masked = false]) => ({ text, masked })), partial: true });
+    const shown = details.querySelector('code');
+    await page.until('the preview', () => shown.textContent === "/bin/x --token **** '****' '' 'a b'");
+    page.equal(shown.getAttribute('aria-busy'), 'false');
+    page.equal(details.querySelector('small').hidden, false);
+    // Late, and about other values
+    first.answer(200, { command: [{ text: 'old', masked: false }], partial: false });
+    await page.sleep(50);
+    page.equal(shown.textContent.includes('old'), false);
+    change(input('fix'), true);
+    page.equal(shown.getAttribute('aria-busy'), 'true');
+    (await page.request('POST', '/tools/args/preview')).answer(400, { detail: 'No', errors: [{ field: 'params.pkg', message: 'is bad' }] });
+    await page.until('the problem', () => shown.textContent === 'Package: is bad');
+
+    form.style.width = '10rem';
+    const right = form.getBoundingClientRect().right;
+    page.equal([...form.querySelectorAll('*')].filter((e) => e.getBoundingClientRect().right > right + 1).map((e) => e.outerHTML).join(), '');
+    window.open = () => null;
+    form.requestSubmit();
+    const launched = await page.request('POST', '/terminals');
+    const { params } = launched.body;
+    page.equal(params.token, 'open-sesame');
+    fold.open = false;
+    launched.answer(400, { detail: 'No', errors: [{ field: 'params.pkg', message: 'is bad' }] });
+    await page.until('the problem in the form', () => fold.open && fold.textContent.includes('is bad'));
+    fold.open = false;
+    form.requestSubmit();
+    (await page.request('POST', '/terminals')).answer(403, { detail: 'Not these' });
+    await page.until('the refused form', () => fold.open);
+    page.equal(params.fix, true);
+    page.equal(params.lines, null);
+  },
+
   async 'list: says that a download failed after its menu is gone'(page) {
     const show = async (items) => {
       (await page.request('GET', '/terminals?')).answer(200, { items: [] });
