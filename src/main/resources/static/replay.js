@@ -1,5 +1,5 @@
 import { call, get } from '/api.js';
-import { setUpDownload } from '/download.js';
+import { downloadMenu } from '/download.js';
 import { recordingProblem } from '/format.js';
 import { byId, load, showError } from '/player.js';
 
@@ -10,7 +10,13 @@ try {
   // Unless the user has opened a file meanwhile
   if (byId('download')) load(content, { problem: recordingProblem(recording), durationMillis: recording.durationMillis });
   get('/me').then(
-    (me) => me.downloadRecordings && setUpDownload(recording),
+    (me) => {
+      // Gone if the user has opened a file
+      const place = byId('download');
+      if (!place || !me.downloadRecordings) return;
+      place.append(downloadMenu(recording));
+      place.hidden = false;
+    },
     (error) => showError(error.message),
   );
 } catch (error) {

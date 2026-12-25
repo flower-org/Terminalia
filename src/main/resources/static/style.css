@@ -53,6 +53,10 @@ header.bar { position: relative; }
 .menu { position: absolute; z-index: 20; top: 100%; right: .75rem; width: 22rem; max-width: calc(100% - 1.5rem); display: grid;
   gap: .4rem; padding: .75rem; border: 1px solid var(--line); border-radius: 3px; background: var(--raised); }
 .menu small + button { margin-top: .5rem; }
+.menu .warning { color: var(--bad); }
+/* On the start page, it belongs to one recording */
+.list .download { position: relative; }
+.list .menu { right: 0; max-width: calc(100vw - 2rem); }
 .bar input[type=number] { width: 5rem; }
 .bar h1 { font-size: 1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #terminal { flex: 1; min-height: 0; padding: .4rem; overflow: auto; }

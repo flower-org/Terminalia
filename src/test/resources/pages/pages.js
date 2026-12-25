@@ -82,6 +82,8 @@ async function timed(page, events) {
 
 const click = (id) => document.getElementById(id).click();
 const hidden = (id) => document.getElementById(id).hidden;
+const downloadButton = (type) => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.endsWith(`(.${type})`));
+const clickDownload = (type) => downloadButton(type).click();
 
 /** Chooses a file, as the user would, and waits until it was read. */
 async function open(page, content, name = 'mine.cast') {
@@ -652,6 +654,72 @@ export const checks = {
     if (page.written > 2.5e6) throw new Error(`Wrote ${page.written}`);
   },
 
+  async 'list: downloads recordings, if permitted'(page) {
+    const files = saved();
+    const [me, recordings] = [{ id: 'u1', displayName: 'Alice', downloadRecordings: true }, { ...RECORDING, userId: 'u1' }];
+    const show = async (items) => {
+      (await page.request('GET', '/terminals?')).answer(200, { items: [] });
+      (await page.request('GET', '/recordings')).answer(200, { items });
+      await page.sleep(50);
+    };
+    (await page.request('GET', '/me')).answer(200, me);
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    await show([{ ...recordings, state: 'COMPLETE' }, { ...recordings, id: 'r2', state: 'FAILED' }]);
+    const menus = () => document.querySelectorAll('#recordings details');
+    page.equal(menus().length, 1);
+    const [menu] = menus();
+    menu.querySelector('summary').click();
+    page.equal(menu.open, true);
+
+    // A refresh doesn't close it, and is shown afterwards
+    refresh();
+    await show([]);
+    page.equal(menu.isConnected && menu.open, true);
+    clickDownload('cast');
+    (await page.request('GET', '/recordings/r1/download')).answer(200, 'content');
+    page.equal((await page.until('the file', () => files[0])).name, 'echo_2026-01-02T03-04-05.cast');
+    await page.until('the new list', () => hidden('recordings-section'));
+
+    refresh();
+    await show([{ ...recordings, state: 'COMPLETE' }]);
+    clickDownload('html');
+    (await page.request('GET', '/recordings/r1/download')).answer(200, asciicast(RECORDED));
+    const page2 = await page.until('the page', () => files[1]);
+    page.equal((await page2.blob.text()).includes('id="recording"'), true);
+  },
+
+  async 'list: says that a download failed after its menu is gone'(page) {
+    const show = async (items) => {
+      (await page.request('GET', '/terminals?')).answer(200, { items: [] });
+      (await page.request('GET', '/recordings')).answer(200, { items });
+      await page.sleep(50);
+    };
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice', downloadRecordings: true });
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    await show([{ ...RECORDING, userId: 'u1', state: 'COMPLETE' }]);
+    const menu = document.querySelector('#recordings details');
+    menu.querySelector('summary').click();
+    clickDownload('cast');
+    const request = await page.request('GET', '/recordings/r1/download');
+    document.body.click();
+    page.equal(menu.open, false);
+    refresh();
+    await show([]);
+    page.equal(menu.isConnected, false);
+    request.answer(404, { detail: 'Not found' });
+    await page.until('the error', () => !hidden('error'));
+    page.equal(page.text('error'), "Echo: Can't download: Not found");
+  },
+
+  async 'list: offers no downloads without permission'(page) {
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Bob', downloadRecordings: false });
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    (await page.request('GET', '/terminals?')).answer(200, { items: [] });
+    (await page.request('GET', '/recordings')).answer(200, { items: [{ ...RECORDING, userId: 'u1', state: 'COMPLETE' }] });
+    await page.until('the list', () => document.querySelector('#recordings a'));
+    page.equal(document.querySelector('.download'), null);
+  },
+
   async 'replay: offers downloads only with permission'(page) {
     await replay(page);
     page.equal(hidden('download'), true);
@@ -664,7 +732,7 @@ export const checks = {
     const files = saved();
     await replay(page);
     await mayDownload(page);
-    click('download-cast');
+    clickDownload('cast');
     (await page.request('GET', '/recordings/r1/download')).answer(200, asciicast(RECORDED));
     const file = await page.until('the file', () => files[0]);
     page.equal(file.name, 'echo_2026-01-02T03-04-05.cast');
@@ -675,18 +743,35 @@ export const checks = {
     const files = saved();
     await replay(page);
     await mayDownload(page);
-    click('download-html');
+    document.querySelector('summary').click();
+    clickDownload('html');
     (await page.request('GET', '/recordings/r1/download')).answer(403, { detail: 'No permission' });
-    await page.until('the error', () => page.text('error') === "Can't download: No permission");
+    await page.until('the error', () => page.text('download').includes("Can't download: No permission"));
     page.equal(files.length, 0);
-    page.equal(document.getElementById('download-html').disabled, false);
+    page.equal(hidden('error'), true);
+    page.equal(downloadButton('html').disabled, false);
+  },
+
+  async 'replay: says that a download failed after its menu was closed'(page) {
+    await replay(page);
+    await mayDownload(page);
+    document.querySelector('summary').click();
+    clickDownload('cast');
+    const request = await page.request('GET', '/recordings/r1/download');
+    document.body.click();
+    request.answer(403, { detail: 'No permission' });
+    await page.until('the error', () => !hidden('error'));
+    page.equal(page.text('error'), "Echo: Can't download: No permission");
+    // Gone with the next try
+    clickDownload('cast');
+    page.equal(hidden('error'), true);
   },
 
   async 'replay: a downloaded page plays by itself'(page) {
     const files = saved();
     await replay(page, RECORDED, { state: 'INCOMPLETE', problem: 'GATEWAY_STOPPED', toolName: '</title><script>parent.hacked = 1</script>' });
     await mayDownload(page);
-    click('download-html');
+    clickDownload('html');
     // Neither may become part of the page
     const evil = '</script><script>parent.hacked = 1</script>\u2028 \u00e4\u{1f600}';
     (await page.request('GET', '/recordings/r1/download')).answer(200, asciicast([[1, 'o', evil], [30, 'o', 'b']], { title: evil }));
@@ -719,7 +804,7 @@ export const checks = {
     page.windows = true;
     await replay(page);
     await mayDownload(page);
-    click('download-html');
+    clickDownload('html');
     (await page.request('GET', '/recordings/r1/download')).answer(200, asciicast(RECORDED));
     const file = await page.until('the file', () => files[0]);
     const frame = document.createElement('iframe');

@@ -17,17 +17,7 @@
     <span id="status" class="soft" role="status">Loading</span>
     <button id="open" type="button" title="Play a .cast file from your disk. It isn't uploaded">Open file</button>
     <input id="file" type="file" accept=".cast" hidden>
-    <details id="download" hidden>
-      <summary class="button">Download</summary>
-      <div class="menu">
-        <button id="download-html" type="button">Web page (.html)</button>
-        <small class="soft">Has the player in it, so it plays in any browser, without the gateway</small>
-        <button id="download-cast" type="button">Recording only (.cast)</button>
-        <small class="soft">For asciinema, or Open file in this player</small>
-        <small class="error">Files aren't encrypted and don't expire. Whoever has one can play it, with anything secret that was
-          on the screen.</small>
-      </div>
-    </details>
+    <div id="download" hidden></div>
   </header>
   <div class="bar controls">
     <div class="buttons">

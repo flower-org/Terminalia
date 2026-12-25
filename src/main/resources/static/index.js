@@ -1,4 +1,5 @@
 import { call, element, formatTime, get } from '/api.js';
+import { downloadMenu } from '/download.js';
 import { formatDuration, recordingProblem } from '/format.js';
 
 const byId = (id) => document.getElementById(id);
@@ -12,6 +13,8 @@ const ended = new Set();
 let runningTerminals = [];
 let watching = false;
 let watchTimer = null;
+/** Recordings to show once no menu is open. */
+let waiting = null;
 
 function showError(error) {
   byId('error').textContent = error ? error.message : '';
@@ -177,6 +180,7 @@ function recordingItem(recording) {
       'div',
       { className: 'actions' },
       replayable ? element('a', { className: 'button', href: `/recordings/${recording.id}`, textContent: 'Replay' }) : null,
+      replayable && me.downloadRecordings ? downloadMenu(recording) : null,
     ),
   );
 }
@@ -184,6 +188,15 @@ function recordingItem(recording) {
 function showRunning() {
   byId('running').replaceChildren(...runningTerminals.map(runningItem));
   byId('running-section').hidden = runningTerminals.length === 0;
+}
+
+function showRecordings(page) {
+  // It would close the user's menu
+  waiting = byId('recordings').querySelector('details[open]') ? page : null;
+  if (waiting) return;
+  byId('recordings').replaceChildren(...page.items.map(recordingItem));
+  byId('recordings-section').hidden = page.items.length === 0;
+  showMore(page.nextCursor);
 }
 
 async function refresh() {
@@ -202,9 +215,7 @@ async function refresh() {
     // Only for a moment, so it's worth watching
     watching = runningTerminals.some(isEnding);
     watch(500);
-    byId('recordings').replaceChildren(...recordings.items.map(recordingItem));
-    byId('recordings-section').hidden = recordings.items.length === 0;
-    showMore(recordings.nextCursor);
+    showRecordings(recordings);
   } catch (error) {
     if (number < shown) return;
     refreshFailed = true;
@@ -231,6 +242,9 @@ function showMore(cursor) {
     }
   };
 }
+
+// This event doesn't bubble
+byId('recordings').addEventListener('toggle', () => waiting && showRecordings(waiting), true);
 
 try {
   me = await get('/me');

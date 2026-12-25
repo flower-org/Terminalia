@@ -1,6 +1,5 @@
-import { call } from '/api.js';
+import { call, element } from '/api.js';
 import { recordingProblem } from '/format.js';
-import { byId, showError } from '/player.js';
 
 /** The downloaded page's script, in this order. Their imports are only of each other. */
 const SCRIPTS = ['/format.js', '/player.js', '/offline.js'];
@@ -73,46 +72,76 @@ function save(blob, name) {
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
 }
 
-/** Shows the menu to download that recording. The gateway checks the permission again, and audits it. */
-export function setUpDownload(recording) {
-  const menu = byId('download');
-  // The user has opened a file meanwhile
-  if (!menu) return;
+const small = (className, textContent) => element('small', { className, textContent });
+
+/** The menu to download that recording. The gateway checks the permission again, and audits it. */
+export function downloadMenu(recording) {
+  const menu = element('details', { className: 'download' });
+  const problem = element('small', { className: 'error', role: 'alert' });
+  const pageError = document.getElementById('error');
   const name = `${recording.toolId}_${recording.startedAt.slice(0, 19).replaceAll(':', '-')}`;
   const content = async () => (await call('GET', `/recordings/${recording.id}/download`)).blob();
-  const files = {
-    async html() {
-      // First, as only what's asked for next is audited
-      const fill = await standalone();
-      return fill(await base64(await content()), {
-        problem: recordingProblem(recording),
-        duration: recording.durationMillis,
-        title: recording.toolName,
-      });
-    },
-    cast: content,
-  };
-  for (const [type, file] of Object.entries(files)) {
-    const button = byId(`download-${type}`);
+
+  function showProblem(text) {
+    if (menu.isConnected && menu.open) {
+      problem.textContent = text;
+      return;
+    }
+    // The user has closed the menu meanwhile, and the list may have been refreshed
+    pageError.textContent = `${recording.toolName}: ${text}`;
+    pageError.hidden = false;
+    pageError.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function html() {
+    // First, as only what's asked for next is audited
+    const fill = await standalone();
+    return fill(await base64(await content()), {
+      problem: recordingProblem(recording),
+      duration: recording.durationMillis,
+      title: recording.toolName,
+    });
+  }
+
+  function item(type, label, file) {
+    const button = element('button', { type: 'button', textContent: `${label} (.${type})` });
     button.addEventListener('click', async () => {
       button.disabled = true;
-      showError(null);
+      problem.textContent = '';
+      pageError.hidden = true;
       try {
         save(await file(), `${name}.${type}`);
         menu.open = false;
       } catch (error) {
-        menu.open = false;
-        showError(`Can't download: ${error.message}`);
+        showProblem(`Can't download: ${error.message}`);
       } finally {
         button.disabled = false;
       }
     });
+    return button;
   }
+
+  menu.append(
+    element('summary', { className: 'button', textContent: 'Download' }),
+    element(
+      'div',
+      { className: 'menu' },
+      item('html', 'Web page', html),
+      small('soft', 'Has the player in it, so it plays in any browser, without the gateway'),
+      item('cast', 'Recording only', content),
+      small('soft', 'For asciinema, or Open file in the player'),
+      small('warning', "Files aren't encrypted and don't expire. Whoever has one can play it, with anything secret that was on the screen."),
+      problem,
+    ),
+  );
   menu.addEventListener('keydown', ({ key }) => {
     if (key !== 'Escape') return;
     menu.open = false;
     menu.querySelector('summary').focus();
   });
-  document.addEventListener('click', ({ target }) => menu.contains(target) || (menu.open = false));
-  menu.hidden = false;
+  return menu;
 }
+
+document.addEventListener('click', ({ target }) => {
+  for (const menu of document.querySelectorAll('.download[open]')) if (!menu.contains(target)) menu.open = false;
+});
