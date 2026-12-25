@@ -391,6 +391,32 @@ function runningItem(terminal) {
   );
 }
 
+/** Where the tool is and its name. Only that if it's not in any zone or system. */
+const pathOf = ({ zone, system, toolName }) =>
+  zone === 'General' && system === 'General' ? toolName : `${zone} → ${system} → ${toolName}`;
+
+/** Goes to the tool in the list above, wherever it is, and highlights it until the user goes on. */
+function showTool(form) {
+  const item = form.closest('li');
+  const zone = item.closest('[role=tabpanel]');
+  if (zone) byId(zone.getAttribute('aria-labelledby')).click();
+  item.closest('.system')?.setAttribute('open', '');
+  item.tabIndex = -1;
+  item.addEventListener('blur', () => item.removeAttribute('tabindex'), { once: true });
+  item.focus({ preventScroll: true });
+  // Not all of it: with its arguments open, it can be longer than the window
+  item.querySelector('.row').scrollIntoView({ block: 'center' });
+}
+
+function showToolButton({ toolId, toolName }) {
+  const form = byId(`form-${toolId}`);
+  const title = form ? `Show ${toolName} in the tools` : "You can't run this tool";
+  const button = element('button', { type: 'button', className: 'show-tool', textContent: '↑', title, disabled: !form });
+  button.setAttribute('aria-label', title);
+  button.addEventListener('click', () => showTool(form));
+  return button;
+}
+
 function recordingItem(recording) {
   const replayable = recording.state === 'COMPLETE' || recording.state === 'INCOMPLETE';
   const length = replayable ? `, ${formatDuration(recording.durationMillis)}` : recording.state === 'RECORDING' ? ', still recording' : '';
@@ -399,10 +425,11 @@ function recordingItem(recording) {
   return element(
     'li',
     { className: 'row' },
+    showToolButton(recording),
     element(
       'div',
       {},
-      element('strong', { textContent: recording.toolName }),
+      element('strong', { textContent: pathOf(recording) }),
       element('p', { className: 'soft', textContent: `${formatTime(recording.startedAt)}${length}${whose}` }),
       problem && element('p', { className: 'error', textContent: problem }),
     ),

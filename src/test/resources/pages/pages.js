@@ -37,7 +37,7 @@ const RECORDED = [[1, 'o', 'a'], [10, 'o', 'b'], [10.05, 'o', 'c'], [30, 'o', 'd
 const asciicast = (events, header) =>
   [{ version: 2, width: 80, height: 24, ...header }, ...events].map((line) => JSON.stringify(line)).join('\n');
 
-const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000 };
+const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', zone: 'General', system: 'General', startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000 };
 
 /** Opens a recording, and goes from its end, which it shows first, to its start. */
 async function replay(page, events, recording) {
@@ -932,6 +932,68 @@ export const checks = {
     page.equal([...document.querySelectorAll('#tools > ul > li form')].map((form) => form.id).join(), 'form-b,form-a');
     page.equal(document.querySelector('#tools details, [role=tab]'), null);
     page.equal(document.getElementById('tools-title').hidden, false);
+  },
+
+  async 'list: shows where recorded tools are'(page) {
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice', downloadRecordings: true });
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    const [terminals, recordings] = await list(page);
+    terminals.answer(200, { items: [] });
+    const recording = (zone, system) => ({ ...RECORDING, userId: 'u1', state: 'COMPLETE', zone, system });
+    recordings.answer(200, { items: [
+      recording('ClickHouse', 'Recovery'), recording('General', 'General'), recording('ClickHouse', 'General'), recording('<b>W</b>'.repeat(8), 'M'.repeat(64)),
+    ] });
+    const items = await page.until('the recordings', () => {
+      const found = [...document.querySelectorAll('#recordings > li')];
+      return found.length === 4 && found;
+    });
+    const names = items.map((item) => item.querySelector('strong').textContent);
+    page.equal(names.slice(0, 3).join('|'), 'ClickHouse → Recovery → Echo|Echo|ClickHouse → General → Echo');
+    page.equal(document.querySelector('#recordings b'), null);
+    const text = items[0].querySelector('strong').parentElement;
+    for (const width of [700, 320, 240]) {
+      window.frameElement.style.width = `${width}px`;
+      await page.until('the width', () => window.innerWidth === width);
+      items[0].querySelector('details').open = true;
+      const { left, right } = document.querySelector('main').getBoundingClientRect();
+      const outside = [...document.querySelectorAll('#recordings *')].filter((e) => e.checkVisibility())
+        .filter((e) => e.getBoundingClientRect().right > right + 1 || e.getBoundingClientRect().left < left - 1);
+      page.equal(outside.map((e) => e.outerHTML).join(), '');
+      // All but the arrow's, however many buttons there are
+      if (width < 700) page.equal(text.getBoundingClientRect().width > width - 100, true);
+    }
+  },
+
+  async 'list: goes from a recording to its tool'(page) {
+    const parameters = Array.from({ length: 30 }, (_, i) => ({ name: `p${i}`, type: 'STRING', required: false, sensitive: false }));
+    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone, system, parameters });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool('a', 'A', 'One'), tool('b', 'B', 'One'), tool('echo', 'B', 'Two')] });
+    const [terminals, recordings] = await list(page);
+    terminals.answer(200, { items: [] });
+    recordings.answer(200, { items: [{ ...RECORDING, userId: 'u1', state: 'COMPLETE' }, { ...RECORDING, toolId: 'gone', userId: 'u1', state: 'COMPLETE' }] });
+    const [show, gone] = await page.until('the recordings', () => {
+      const found = document.querySelectorAll('.show-tool');
+      return found.length === 2 && found;
+    });
+    page.equal(`${show.disabled} ${gone.disabled}`, 'false true');
+    const item = document.getElementById('form-echo').closest('li');
+    page.equal(item.checkVisibility(), false);
+    item.querySelector('.args').open = true;
+    const [first] = item.querySelectorAll('[data-parameter]');
+    first.value = 'mine';
+    show.click();
+    page.equal(item.checkVisibility(), true);
+    // Its name and button, although it's longer than the window
+    page.equal(item.getBoundingClientRect().height > window.innerHeight, true);
+    const start = item.querySelector('.main').getBoundingClientRect();
+    page.equal(start.top >= 0 && start.bottom <= window.innerHeight, true);
+    page.equal(`${item.querySelector('.args').open} ${first.value}`, 'true mine');
+    page.equal(document.activeElement, item);
+    page.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, 'B');
+    page.equal([...document.querySelectorAll('.system[open] h3')].map((e) => e.textContent).join(), 'One,Two');
+    show.focus();
+    page.equal(item.hasAttribute('tabindex'), false);
   },
 
   async 'list: says that there are no tools'(page) {

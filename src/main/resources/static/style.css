@@ -35,7 +35,14 @@ a { color: var(--accent); }
 .list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
 .list > li { border-bottom: 1px solid var(--line); padding: .75rem 0; }
 .row { display: flex; gap: 1rem; justify-content: space-between; align-items: center; }
-.row > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.row > div:first-child, .show-tool + div { min-width: 0; overflow-wrap: anywhere; }
+.show-tool { flex: none; padding: .1rem .5rem; color: var(--accent); }
+.show-tool + div { flex: 1; }
+@media (max-width: 34rem) {
+  #recordings .row { flex-wrap: wrap; gap: .5rem 1rem; }
+  #recordings .actions { flex: 1 0 100%; justify-content: flex-end; }
+}
+#tools li:focus { outline: none; box-shadow: -.6rem 0 var(--page), -.75rem 0 var(--accent); }
 .row .actions { display: flex; gap: .5rem; flex: none; }
 .row p { margin: 0; }
 button, .button { font: inherit; padding: .3rem .8rem; border: 1px solid var(--line); border-radius: 3px;

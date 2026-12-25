@@ -27,7 +27,7 @@ One test needs a cgroup of its own, and is skipped otherwise: put `systemd-run -
 
 ## Try it
 
-Needs an empty MySQL or MariaDB database. The tools here run as your own account, which is for development only: such a tool can read the gateway's keys.
+Needs an empty MySQL (8.0.21 or later) or MariaDB (10.2.6 or later) database. The tools here run as your own account, which is for development only: such a tool can read the gateway's keys.
 
 ```sh
 scripts/dev-setup.sh        # certificates, keys and example tools, in dev/

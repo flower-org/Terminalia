@@ -59,7 +59,9 @@ public final class TerminalStore {
       @Nullable Long sizeBytes,
       @Nullable Long durationMillis,
       LocalDateTime startedAt,
-      LocalDateTime expiresAt) {}
+      LocalDateTime expiresAt,
+      @Nullable String zone,
+      @Nullable String system) {}
 
   /** How a recording ended. The size and duration are of what can be replayed. */
   public record RecordingEnd(
@@ -84,10 +86,12 @@ public final class TerminalStore {
           + " t.ended_at, r.id AS recording_id FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id"
           + " AND r.state <> 'FAILED' WHERE ";
 
+  /** The zone and system are where the tool is now, so that it's found in the same place as on the start page. */
   private static final String RECORDINGS =
       "SELECT r.id, r.user_id, r.terminal_id, t.tool_id, t.tool_name, r.input_recorded, r.size_bytes,"
-          + " r.duration_millis, r.started_at, r.expires_at, r.state, r.problem"
-          + " FROM recordings r JOIN terminals t ON t.id = r.terminal_id WHERE ";
+          + " r.duration_millis, r.started_at, r.expires_at, r.state, r.problem,"
+          + " JSON_VALUE(d.definition, '$.zone'), JSON_VALUE(d.definition, '$.system')"
+          + " FROM recordings r JOIN terminals t ON t.id = r.terminal_id LEFT JOIN tools d ON d.id = t.tool_id WHERE ";
 
   private final Database database;
 
@@ -357,6 +361,7 @@ public final class TerminalStore {
     return new RecordingRow(
         row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getBoolean(5),
         RecordingState.fromValue(row.getString(10)), problem == null ? null : RecordingProblem.fromValue(problem),
-        row.getLong(6), row.getLong(7), row.getLocalDateTime(8), row.getLocalDateTime(9));
+        row.getLong(6), row.getLong(7), row.getLocalDateTime(8), row.getLocalDateTime(9),
+        row.getString(12), row.getString(13));
   }
 }

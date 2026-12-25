@@ -117,7 +117,10 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         .thenApply(found -> ResponseEntity.ok(new ToolList(found.stream().map(Controllers::tool).toList())));
   }
 
-  private static final String UNGROUPED = "General";
+  /** The zone or system of a tool, also if it has none. */
+  private static String group(@Nullable String name) {
+    return Objects.requireNonNullElse(name, "General");
+  }
 
   static Tool tool(ToolAccess access) {
     com.terminalia.tool.Tool tool = access.tool();
@@ -127,8 +130,8 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             tool.name(),
             tool.params().stream().map(p -> parameter(p, access.permissions())).toList(),
             tool.recording() != com.terminalia.tool.Tool.Recording.OFF,
-            Objects.requireNonNullElse(tool.zone(), UNGROUPED),
-            Objects.requireNonNullElse(tool.system(), UNGROUPED));
+            group(tool.zone()),
+            group(tool.system()));
     result.setDescription(tool.description());
     // Null rather than none, which would say that it's shown but empty
     result.setCommand(null);
@@ -328,8 +331,9 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
   private static Recording recording(RecordingRow row) {
     Recording result =
         new Recording(
-            UUID.fromString(row.id()), UUID.fromString(row.terminalId()), row.toolId(), row.toolName(), row.userId(),
-            row.state(), Database.utc(row.startedAt()), row.inputRecorded(), Database.utc(row.expiresAt()));
+            UUID.fromString(row.id()), UUID.fromString(row.terminalId()), row.toolId(), row.toolName(),
+            group(row.zone()), group(row.system()), row.userId(), row.state(), Database.utc(row.startedAt()),
+            row.inputRecorded(), Database.utc(row.expiresAt()));
     result.setProblem(row.problem());
     result.setSizeBytes(row.sizeBytes());
     result.setDurationMillis(row.durationMillis());

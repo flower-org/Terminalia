@@ -90,7 +90,7 @@ interface TerminalProcess {
 | Remote PTY | Apache MINA SSHD client |
 | Containers | Podman, rootless |
 | Browser terminal | xterm.js with the fit addon, served by the gateway from WebJars: no CDN, no npm build |
-| Database | MySQL, MariaDB or Percona, standalone or on Galera |
+| Database | MySQL or Percona from 8.0.21, or MariaDB from 10.2.6, for `JSON_VALUE`; standalone or on Galera |
 | Database access | Vert.x MySQL client, with `flower-mysql-transactions` |
 | Recordings | Files on disk, asciicast v2 |
 
@@ -245,7 +245,8 @@ Launch rules:
 A tool can have a `zone`, such as ClickHouse, and a `system` in it, such as Recovery. The start page has a tab for each zone, with its systems as sections that open. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. A tool without a zone or system is in `General`; if all of a user's tools are, they get a plain list.
 
 - **They are only names for finding tools.** Permissions, launches and the audit log don't use them, and a tool's ID is still unique everywhere.
-- **The page makes the groups** from the tools the user may run, so nobody sees the name of a group they have nothing in.
+- **The page makes the groups** from the tools the user may run, so its tabs and sections have only groups the user has something in.
+- **Recordings are listed with them**, as `ClickHouse → Recovery → Verify backup`. It's where the tool is now, also if it was somewhere else when it ran, or is disabled. Whoever may see a recording sees this too, even if they may not run the tool. The arrow beside it goes to the tool, if they may.
 - **They are stored with the tool, as null if the file doesn't have them.** Tools stored before there were zones load as they are, and importing them again makes no new version. Moving a tool to another zone does.
 - **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 

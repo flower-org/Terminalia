@@ -605,12 +605,18 @@ components:
 
     Recording:
       type: object
-      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt]
+      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt, zone, system]
       properties:
         id: { type: string, format: uuid }
         terminalId: { type: string, format: uuid }
         toolId: { $ref: "#/components/schemas/ToolId" }
         toolName: { type: string }
+        zone:
+          type: string
+          description: Where the tool is listed now, as in `Tool`
+        system:
+          type: string
+          description: Where the tool is listed in its zone now, as in `Tool`
         userId:
           type: string
           description: The user who ran the tool
