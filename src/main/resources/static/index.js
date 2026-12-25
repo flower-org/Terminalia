@@ -343,52 +343,17 @@ function zoneTabs(tools) {
   return [bar, ...panels];
 }
 
+/** The tools the user may run, by ID. */
+let permitted = new Map();
+
 function showTools(tools) {
+  permitted = new Map(tools.map((tool) => [tool.id, tool]));
   const flat = tools.every(({ zone, system }) => zone === 'General' && system === 'General');
   byId('tools-title').hidden = !flat;
   byId('tools').replaceChildren(...(flat ? [toolList(tools)] : zoneTabs(tools)));
   if (tools.length === 0) {
     byId('tools').firstChild.append(element('li', { className: 'soft', textContent: 'You have no permission to run any tool yet.' }));
   }
-}
-
-const isEnding = (terminal) => Boolean(terminal.terminationReason) || ended.has(terminal.id);
-
-function runningItem(terminal) {
-  const end = element('button', { type: 'button', textContent: 'End' });
-  end.addEventListener('click', async () => {
-    ended.add(terminal.id);
-    showRunning();
-    try {
-      await call('DELETE', `/terminals/${terminal.id}`);
-      watching = true;
-    } catch (error) {
-      ended.delete(terminal.id);
-      showRunning();
-      showError(error);
-    }
-    await refresh();
-  });
-  const starting = terminal.state === 'STARTING';
-  const ending = isEnding(terminal);
-  end.disabled = ending;
-  const state = ending ? 'ending' : starting ? 'still starting' : terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
-  return element(
-    'li',
-    { className: 'row' },
-    element(
-      'div',
-      {},
-      element('strong', { textContent: terminal.toolName }),
-      element('p', { className: 'soft', textContent: `Started ${formatTime(terminal.createdAt)}, ${state}` }),
-    ),
-    element(
-      'div',
-      { className: 'actions' },
-      starting || ending ? null : element('a', { className: 'button', href: `/terminals/${terminal.id}`, target: '_blank', textContent: 'Open' }),
-      end,
-    ),
-  );
 }
 
 /** Where the tool is and its name. Only that if it's not in any zone or system. */
@@ -415,6 +380,48 @@ function showToolButton({ toolId, toolName }) {
   button.setAttribute('aria-label', title);
   button.addEventListener('click', () => showTool(form));
   return button;
+}
+
+const isEnding = (terminal) => Boolean(terminal.terminationReason) || ended.has(terminal.id);
+
+function runningItem(terminal) {
+  const end = element('button', { type: 'button', textContent: 'End' });
+  end.addEventListener('click', async () => {
+    ended.add(terminal.id);
+    showRunning();
+    try {
+      await call('DELETE', `/terminals/${terminal.id}`);
+      watching = true;
+    } catch (error) {
+      ended.delete(terminal.id);
+      showRunning();
+      showError(error);
+    }
+    await refresh();
+  });
+  const starting = terminal.state === 'STARTING';
+  const ending = isEnding(terminal);
+  end.disabled = ending;
+  const state = ending ? 'ending' : starting ? 'still starting' : terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
+  // Without a path if the user may not run it any more
+  const { zone, system } = permitted.get(terminal.toolId) ?? { zone: 'General', system: 'General' };
+  return element(
+    'li',
+    { className: 'row' },
+    showToolButton(terminal),
+    element(
+      'div',
+      {},
+      element('strong', { textContent: pathOf({ zone, system, toolName: terminal.toolName }) }),
+      element('p', { className: 'soft', textContent: `Started ${formatTime(terminal.createdAt)}, ${state}` }),
+    ),
+    element(
+      'div',
+      { className: 'actions' },
+      starting || ending ? null : element('a', { className: 'button', href: `/terminals/${terminal.id}`, target: '_blank', textContent: 'Open' }),
+      end,
+    ),
+  );
 }
 
 function recordingItem(recording) {

@@ -246,7 +246,7 @@ A tool can have a `zone`, such as ClickHouse, and a `system` in it, such as Reco
 
 - **They are only names for finding tools.** Permissions, launches and the audit log don't use them, and a tool's ID is still unique everywhere.
 - **The page makes the groups** from the tools the user may run, so its tabs and sections have only groups the user has something in.
-- **Recordings are listed with them**, as `ClickHouse → Recovery → Verify backup`. It's where the tool is now, also if it was somewhere else when it ran, or is disabled. Whoever may see a recording sees this too, even if they may not run the tool. The arrow beside it goes to the tool, if they may.
+- **Running terminals and recordings are listed with them**, as `ClickHouse → Recovery → Verify backup`. It's where the tool is now, also if it was somewhere else when it ran, or is disabled. The arrow beside it goes to the tool. If the user may not run the tool, the arrow is disabled; a recording still has its path, but a running terminal only its name. The start page gets the tools once, so running terminals show changes to them after a reload.
 - **They are stored with the tool, as null if the file doesn't have them.** Tools stored before there were zones load as they are, and importing them again makes no new version. Moving a tool to another zone does.
 - **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 

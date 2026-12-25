@@ -2,8 +2,8 @@
 const WINDOW = 256 * 1024;
 const MAY_BE_LOST = 'Connected. Some of your input may not have reached the tool: check before you continue';
 
-const running = (more) => ({ id: 't1', toolName: 'Echo', state: 'RUNNING', createdAt: '2026-01-01T00:00:00Z', ...more });
-const endButton = () => document.querySelector('#running button');
+const running = (more) => ({ id: 't1', toolId: 'echo', toolName: 'Echo', state: 'RUNNING', createdAt: '2026-01-01T00:00:00Z', ...more });
+const endButton = () => document.querySelector('#running .actions button');
 const openLink = () => document.querySelector('#running a');
 
 /** The start page with one running terminal. */
@@ -994,6 +994,33 @@ export const checks = {
     page.equal([...document.querySelectorAll('.system[open] h3')].map((e) => e.textContent).join(), 'One,Two');
     show.focus();
     page.equal(item.hasAttribute('tabindex'), false);
+  },
+
+  async 'list: shows where running tools are, and goes to them'(page) {
+    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone, system, parameters: [] });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool('a', 'A', 'One'), tool('echo', 'ClickHouse', 'Recovery'), tool('b', 'ClickHouse', 'Reporter'), tool('flat', 'General', 'General')] });
+    await answer(page, await list(page), [running(), running({ id: 't2', toolId: 'flat' }), running({ id: 't3', toolId: 'gone' })]);
+    const items = await page.until('the terminals', () => {
+      const found = [...document.querySelectorAll('#running > li')];
+      return found.length === 3 && found;
+    });
+    page.equal(items.map((item) => item.querySelector('strong').textContent).join('|'), 'ClickHouse → Recovery → Echo|Echo|Echo');
+    const arrows = items.map((item) => item.querySelector('.show-tool'));
+    page.equal(arrows.map((arrow) => arrow.disabled).join(), 'false,false,true');
+    page.equal(items.map((item) => [...item.querySelector('.actions').children].map((e) => e.textContent).join('+')).join(), 'Open+End,Open+End,Open+End');
+    arrows[0].click();
+    const shown = document.getElementById('form-echo').closest('li');
+    page.equal(document.activeElement, shown);
+    page.equal(shown.checkVisibility(), true);
+    page.equal(document.querySelector('[role=tab][aria-selected=true]').textContent, 'ClickHouse');
+    for (const width of [320, 240]) {
+      window.frameElement.style.width = `${width}px`;
+      await page.until('the width', () => window.innerWidth === width);
+      const { left, right } = document.querySelector('main').getBoundingClientRect();
+      page.equal([...document.querySelectorAll('#running *')].filter((e) => e.getBoundingClientRect().right > right + 1 || e.getBoundingClientRect().left < left - 1).map((e) => e.outerHTML).join(), '');
+      page.equal(items[0].querySelector('strong').parentElement.getBoundingClientRect().width > width - 100, true);
+    }
   },
 
   async 'list: says that there are no tools'(page) {

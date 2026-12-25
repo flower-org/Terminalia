@@ -39,8 +39,8 @@ a { color: var(--accent); }
 .show-tool { flex: none; padding: .1rem .5rem; color: var(--accent); }
 .show-tool + div { flex: 1; }
 @media (max-width: 34rem) {
-  #recordings .row { flex-wrap: wrap; gap: .5rem 1rem; }
-  #recordings .actions { flex: 1 0 100%; justify-content: flex-end; }
+  #running .row, #recordings .row { flex-wrap: wrap; gap: .5rem 1rem; }
+  #running .actions, #recordings .actions { flex: 1 0 100%; justify-content: flex-end; }
 }
 #tools li:focus { outline: none; box-shadow: -.6rem 0 var(--page), -.75rem 0 var(--accent); }
 .row .actions { display: flex; gap: .5rem; flex: none; }
