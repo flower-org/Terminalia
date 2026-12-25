@@ -47,6 +47,7 @@ import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -116,6 +117,8 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         .thenApply(found -> ResponseEntity.ok(new ToolList(found.stream().map(Controllers::tool).toList())));
   }
 
+  private static final String UNGROUPED = "General";
+
   static Tool tool(ToolAccess access) {
     com.terminalia.tool.Tool tool = access.tool();
     Tool result =
@@ -123,7 +126,9 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             tool.id(),
             tool.name(),
             tool.params().stream().map(p -> parameter(p, access.permissions())).toList(),
-            tool.recording() != com.terminalia.tool.Tool.Recording.OFF);
+            tool.recording() != com.terminalia.tool.Tool.Recording.OFF,
+            Objects.requireNonNullElse(tool.zone(), UNGROUPED),
+            Objects.requireNonNullElse(tool.system(), UNGROUPED));
     result.setDescription(tool.description());
     // Null rather than none, which would say that it's shown but empty
     result.setCommand(null);

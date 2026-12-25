@@ -26,7 +26,7 @@ Out of scope for the first version:
 ## User flow
 
 1. The user opens Terminalia. The browser presents their certificate, so there is no login form.
-2. The start page lists the tools they have permission to run, from `GET /tools`.
+2. The start page lists the tools they have permission to run, from `GET /tools`, by [zone and system](#zones-and-systems).
 3. They select a tool and fill in its parameters, if it has any.
 4. Pressing Start opens a new browser tab and calls `POST /terminals`. The tab then goes to `/terminals/{id}` and attaches.
 5. If the launch fails, the new tab closes and the start page shows the reason.
@@ -239,6 +239,15 @@ Launch rules:
 **The allowlist controls what starts, not what the tool does next.** Many interactive programs can open a shell: `vim`, `less`, `psql` (`\!`) and others. In the example above, `db-console` effectively grants a shell as `dbread`. The real boundary is the operating-system account the tool runs as, so each tool needs a low-privilege `runAs` user and, where practical, a sandbox. Adding a tool should include a check for shell escapes.
 
 **Write access to the tool tables amounts to running commands on the gateway.** Only the import command's database account can change them; the gateway's own account can only read them. The privileged launcher also keeps its own list of permitted `runAs` accounts on the host, so a changed row cannot select `root`.
+
+### Zones and systems
+
+A tool can have a `zone`, such as ClickHouse, and a `system` in it, such as Recovery. The start page has a tab for each zone, with its systems as sections that open. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. A tool without a zone or system is in `General`; if all of a user's tools are, they get a plain list.
+
+- **They are only names for finding tools.** Permissions, launches and the audit log don't use them, and a tool's ID is still unique everywhere.
+- **The page makes the groups** from the tools the user may run, so nobody sees the name of a group they have nothing in.
+- **They are stored with the tool, as null if the file doesn't have them.** Tools stored before there were zones load as they are, and importing them again makes no new version. Moving a tool to another zone does.
+- **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 
 ## Arguments
 

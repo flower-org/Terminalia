@@ -121,10 +121,10 @@ class GatewayIT {
             ratio: { type: number, min: 0, max: 2.5, optional: true }
             comment: { type: string, optional: true }
             token: { type: string, sensitive: true, optional: true }
-        - { id: casual, runAs: "@ME@", executable: /bin/echo, args: [hello], recording: best_effort }
+        - { id: casual, zone: Service A, system: Greetings, runAs: "@ME@", executable: /bin/echo, args: [hello], recording: best_effort }
         - { id: silent, backend: ssh, host: "127.0.0.1:@PORT@", remoteUser: tester, executable: /bin/true }
         - { id: marker, runAs: "@ME@", executable: /usr/bin/touch, args: ["@MARKER@"] }
-        - { id: secret, runAs: "@ME@", executable: /bin/true }
+        - { id: secret, zone: Hidden, system: Vault, runAs: "@ME@", executable: /bin/true }
       permissions:
         - { role: staff, tool: cat }
         - { role: staff, tool: script, constraints: { word: [one] } }
@@ -453,6 +453,43 @@ class GatewayIT {
     assertEquals(400, post(bob, "BAD ID", "{}").statusCode());
     HttpResponse<String> failed = post(bob, "missing", "{}");
     assertEquals(502, failed.statusCode(), failed.body());
+  }
+
+  @Test
+  void showsWhereToolsAre() throws Exception {
+    assertEquals("Service A/Greetings", group(bob, "casual"));
+    assertEquals("General/General", group(bob, "cat"));
+    assertEquals("Hidden/Vault", group(alice, "secret"));
+    String shown = get(bob, "/tools").toString();
+    assertFalse(shown.contains("Hidden") || shown.contains("Vault"), shown);
+  }
+
+  /** What was stored before there were zones is the same as a file without them. Only a move makes a new version. */
+  @Test
+  void keepsVersionsOfToolsWithoutZones() {
+    String versions = "SELECT CONCAT_WS(' ', id, version) FROM tools WHERE enabled = 1 ORDER BY id";
+    String cat = "SELECT CAST(version AS CHAR) FROM tools WHERE id = 'cat'";
+    List<String> before = strings(versions);
+    strings("UPDATE tools SET definition = JSON_REMOVE(definition, '$.zone', '$.system') WHERE id = 'cat'");
+    assertEquals(List.of("0"), strings("SELECT CAST(definition LIKE '%\"zone\"%' AS CHAR) FROM tools WHERE id = 'cat'"));
+    importTools(tools);
+    assertEquals(before, strings(versions));
+    String version = strings(cat).get(0);
+    try {
+      importTools(tools.replace("{ id: cat, ", "{ id: cat, zone: Moved, "));
+      assertEquals(Long.parseLong(version) + 1, Long.parseLong(strings(cat).get(0)));
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  private static String group(HttpClient user, String tool) throws Exception {
+    for (JsonNode each : get(user, "/tools").get("items")) {
+      if (each.get("id").asString().equals(tool)) {
+        return each.get("zone").asString() + "/" + each.get("system").asString();
+      }
+    }
+    return "none";
   }
 
   @Test

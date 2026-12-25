@@ -224,7 +224,9 @@ async function launch(tool, form, inputs, button) {
       }
       return !target;
     });
-    if (!error.fields?.length || elsewhere.length) showError(error);
+    // The user may have gone to another zone meanwhile
+    if (!form.closest('li').checkVisibility()) showError(new Error(`${tool.zone} / ${tool.system} / ${tool.name}: ${error.message}`));
+    else if (!error.fields?.length || elsewhere.length) showError(error);
     // The gateway doesn't say which value it was, or whether it was their combination
     if (error.status === 403) form.querySelector('.args')?.setAttribute('open', '');
   } finally {
@@ -282,6 +284,72 @@ function toolItem(tool) {
     ),
     form,
   );
+}
+
+const toolList = (tools) => element('ul', { className: 'list' }, ...tools.map(toolItem));
+
+/** The tools by zone or system, in alphabetical order. In a group, they keep theirs. */
+function grouped(tools, by) {
+  const groups = new Map();
+  for (const tool of tools) groups.set(tool[by], [...(groups.get(tool[by]) ?? []), tool]);
+  return [...groups].sort(([a], [b]) => a.localeCompare(b));
+}
+
+function systemItem([name, tools], only) {
+  const count = `${tools.length} ${tools.length === 1 ? 'command' : 'commands'}`;
+  const summary = element('summary', {}, element('h3', { textContent: name }), element('small', { className: 'soft', textContent: count }));
+  // If it's the only one, there's nothing to choose
+  return element('details', { className: 'fold system', open: only }, summary, toolList(tools));
+}
+
+/** A tab for each zone. Those not selected are only hidden, so all that's entered in them stays. */
+function zoneTabs(tools) {
+  const zones = grouped(tools, 'zone');
+  const panels = zones.map(([, inZone], i) => {
+    const systems = grouped(inZone, 'system');
+    const panel = element('div', { id: `zone-${i}` }, ...systems.map((system) => systemItem(system, systems.length === 1)));
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', `zone-tab-${i}`);
+    return panel;
+  });
+  const tabs = zones.map(([name], i) => {
+    const tab = element('button', { type: 'button', id: `zone-tab-${i}`, textContent: name });
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-controls', `zone-${i}`);
+    tab.addEventListener('click', () => select(i));
+    return tab;
+  });
+  const select = (selected) => {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', i === selected);
+      // The tab key goes on to the zone, and the arrows to the other tabs
+      tab.tabIndex = i === selected ? 0 : -1;
+      panels[i].hidden = i !== selected;
+    });
+  };
+  const bar = element('div', { className: 'tabs' }, ...tabs);
+  bar.setAttribute('role', 'tablist');
+  bar.setAttribute('aria-label', 'Zones');
+  bar.addEventListener('keydown', (event) => {
+    const from = tabs.indexOf(event.target);
+    const to = { ArrowLeft: from - 1, ArrowRight: from + 1, Home: 0, End: tabs.length - 1 }[event.key];
+    if (to === undefined || event.ctrlKey || event.altKey || event.metaKey) return;
+    event.preventDefault();
+    const next = (to + tabs.length) % tabs.length;
+    select(next);
+    tabs[next].focus();
+  });
+  select(0);
+  return [bar, ...panels];
+}
+
+function showTools(tools) {
+  const flat = tools.every(({ zone, system }) => zone === 'General' && system === 'General');
+  byId('tools-title').hidden = !flat;
+  byId('tools').replaceChildren(...(flat ? [toolList(tools)] : zoneTabs(tools)));
+  if (tools.length === 0) {
+    byId('tools').firstChild.append(element('li', { className: 'soft', textContent: 'You have no permission to run any tool yet.' }));
+  }
 }
 
 const isEnding = (terminal) => Boolean(terminal.terminationReason) || ended.has(terminal.id);
@@ -435,11 +503,7 @@ byId('recordings').addEventListener('toggle', () => waiting && showRecordings(wa
 try {
   me = await get('/me');
   byId('user').textContent = me.displayName;
-  const tools = (await get('/tools')).items;
-  byId('tools').replaceChildren(...tools.map(toolItem));
-  if (tools.length === 0) {
-    byId('tools').append(element('li', { className: 'soft', textContent: 'You have no permission to run any tool yet.' }));
-  }
+  showTools((await get('/tools')).items);
   await refresh();
   // Terminals end, and tabs close, without this page knowing
   document.addEventListener('visibilitychange', () => document.hidden || refresh());

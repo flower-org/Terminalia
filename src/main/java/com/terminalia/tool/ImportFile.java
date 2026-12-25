@@ -129,7 +129,9 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       @Nullable RawContainer container,
       @Nullable Map<String, RawParam> params,
       Tool.@Nullable Recording recording,
-      @Nullable Boolean showCommand) {}
+      @Nullable Boolean showCommand,
+      @Nullable String zone,
+      @Nullable String system) {}
 
   private record RawPermission(@Nullable String role, @Nullable String tool, @Nullable Map<String, JsonNode> constraints) {}
 
@@ -282,7 +284,21 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
           raw.container() == null ? null : container(where, raw.container()),
           params,
           or(raw.recording(), Tool.Recording.REQUIRED),
-          or(raw.showCommand(), false));
+          or(raw.showCommand(), false),
+          group(where + "zone", raw.zone()),
+          group(where + "system", raw.system()));
+    }
+
+    /** Words with a space between them, without other spaces, control characters or ones without a width. */
+    private static final Pattern GROUP_NAME =
+        Pattern.compile("[^\\p{Z}\\p{Cc}\\p{Cf}]+( [^\\p{Z}\\p{Cc}\\p{Cf}]+)*");
+
+    /** Names that look the same must be the same, or there would be two groups with one name. */
+    private @Nullable String group(String what, @Nullable String name) {
+      require(
+          name == null || (name.length() <= 64 && GROUP_NAME.matcher(name).matches()),
+          what + " must be 1 to 64 characters, with single spaces between words and no invisible characters");
+      return name;
     }
 
     private Arg arg(String tool, @Nullable RawEntry entry, Map<String, Param> params, Set<String> used) {

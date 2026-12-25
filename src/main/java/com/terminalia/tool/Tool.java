@@ -31,7 +31,10 @@ public record Tool(
     List<Param> params,
     Recording recording,
     /* Whether users see the command: its fixed arguments in the form, and a preview */
-    boolean showCommand) {
+    boolean showCommand,
+    /* Where the start page lists it, and nothing else. Null if the file doesn't say */
+    @Nullable String zone,
+    @Nullable String system) {
 
   public enum Backend { LOCAL, SSH, PODMAN }
 

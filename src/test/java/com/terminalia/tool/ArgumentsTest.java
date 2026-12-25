@@ -250,6 +250,14 @@ class ArgumentsTest {
         """;
     // Equal, so importing it again doesn't make a new version
     assertEquals(ImportFile.parse(yaml).tools().get(0), ToolStore.tool(old));
+    Tool grouped = ImportFile.parse(yaml.replace("runAs:", "zone: Service A\n    system: Files\n    runAs:")).tools().get(0);
+    assertEquals("Service A Files", grouped.zone() + " " + grouped.system());
+    assertEquals(grouped, ToolStore.tool(Json.write(grouped)));
+    for (String name : List.of("''", "' A'", "'A '", "\"A\\nB\"", "Service  A", "\"\\u00a0\"", "\"\\u00a0A\"", "\"A\\u2003B\"",
+        "\"A\\u200bB\"", "x".repeat(65))) {
+      String invalid = yaml.replace("runAs:", "zone: " + name + "\n    runAs:");
+      assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(invalid), name);
+    }
     assertTrue(Json.write(ToolStore.tool(old)).contains("\"args\":[\"-n\",\"{lines}\",\"/etc/{file}\"]"));
   }
 

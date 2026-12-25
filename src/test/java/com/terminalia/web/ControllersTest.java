@@ -23,7 +23,8 @@ class ControllersTest {
     var tool =
         new Tool(
             "t", "t", null, Tool.Backend.LOCAL, null, "nobody", "/bin/echo", List.of(Tool.Arg.text("{p}")), Map.of(),
-            null, List.of(param), Tool.Recording.OFF, false);
+            null, List.of(param), Tool.Recording.OFF, false,
+            null, null);
     return Controllers.tool(new ToolAccess(tool, 1, List.of(limits)));
   }
 
@@ -49,7 +50,8 @@ class ControllersTest {
     var tool =
         new Tool(
             "t", "t", null, Tool.Backend.LOCAL, null, "nobody", "/bin/echo", List.of(Tool.Arg.text("{p}")), Map.of(),
-            null, List.of(param), Tool.Recording.OFF, false);
+            null, List.of(param), Tool.Recording.OFF, false,
+            null, null);
     Map<String, Limit> limited = Map.of("p", new Limit(null, null, BigDecimal.valueOf(5)));
     assertEquals(List.of("2"), suggestions(tool, List.of(limited)));
     assertEquals(List.of("2", "9"), suggestions(tool, List.of(limited, Map.of())));
@@ -65,7 +67,8 @@ class ControllersTest {
     var tool =
         new Tool(
             "t", "t", null, Tool.Backend.LOCAL, null, "nobody", "/bin/echo", List.of(Tool.Arg.text("{p}")), Map.of(),
-            null, List.of(param), Tool.Recording.OFF, false);
+            null, List.of(param), Tool.Recording.OFF, false,
+            null, null);
     var shown = Controllers.tool(new ToolAccess(tool, 1, List.of(Map.of()))).getParameters().get(0);
     assertEquals("9007199254740993", shown.getDefaultValue());
     assertEquals("-9223372036854775808", shown.getMinimum());

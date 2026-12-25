@@ -10,11 +10,15 @@ users:
 
 tools:
   - id: top
+    zone: This machine
+    system: Monitoring
     name: Processes
     description: Shows what's running on this machine.
     runAs: "@ACCOUNT@"
     executable: /usr/bin/top
   - id: read-file
+    zone: This machine
+    system: Files
     name: Read a system file
     runAs: "@ACCOUNT@"
     executable: /usr/bin/head
@@ -22,18 +26,23 @@ tools:
     params:
       file: { type: enum, label: File, values: [os-release, hosts, services] }
       lines: { type: integer, label: Lines, min: 1, max: 1000, default: 20 }
+  # Without a zone and system, it's in General
   - id: cat
     name: Echo
     description: Repeats what you type. End it with Ctrl+D.
     runAs: "@ACCOUNT@"
     executable: /bin/cat
   - id: environment
+    zone: Examples
+    system: Secrets
     name: Environment
     description: Prints its environment. It has a secret token in it, which you won't see.
     runAs: "@ACCOUNT@"
     executable: /usr/bin/env
     env: { DEMO_TOKEN: "{secret:demo-token}" }
   - id: arguments
+    zone: Examples
+    system: Arguments
     name: Arguments
     description: Prints the arguments it gets, one per line in brackets. It has one of every kind.
     runAs: "@ACCOUNT@"
@@ -68,6 +77,55 @@ tools:
       comment: { type: string, label: Comment, optional: true, description: May be empty. }
       token: { type: string, label: Token, sensitive: true, optional: true }
       service: { type: enum, label: Service, values: [billing, orders], default: billing }
+  - id: uptime
+    zone: This machine
+    system: Monitoring
+    name: Uptime
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/uptime
+  - id: disk-space
+    zone: This machine
+    system: Monitoring
+    name: Disk space
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/df
+    args: [-h]
+  # These only print what they would do
+  - id: ch-restore
+    zone: ClickHouse
+    system: Recovery
+    name: Restore from backup
+    description: Only pretends to.
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/echo
+    args: ["Would restore {database} from {backup}"]
+    params:
+      database: { type: enum, label: Database, values: [reporting, production] }
+      backup: { type: string, label: Backup, default: latest, suggestions: [latest, yesterday] }
+  - id: ch-verify
+    zone: ClickHouse
+    system: Recovery
+    name: Verify backup
+    description: Only pretends to.
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/echo
+    args: ["Would verify the backups of {database}"]
+    params:
+      database: { type: enum, label: Database, values: [reporting, production] }
+  - id: ch-compactor-status
+    zone: ClickHouse
+    system: Compactor
+    name: Check status
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/echo
+    args: [The compactor would be fine]
+  - id: mysql-status
+    zone: MySQL
+    system: Monitoring
+    name: Check status
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/echo
+    args: [MySQL would be fine]
 
 permissions:
   - { role: everyone, tool: read-file, constraints: { file: [os-release, hosts] } }
@@ -77,3 +135,11 @@ permissions:
   - { role: admin, tool: top }
   - { role: everyone, tool: arguments, constraints: { dryRun: [true] } }
   - { role: admin, tool: arguments }
+  - { role: everyone, tool: uptime }
+  - { role: everyone, tool: disk-space }
+  - { role: everyone, tool: ch-verify, constraints: { database: [reporting] } }
+  # Alice alone sees MySQL, the compactor and the restore
+  - { role: admin, tool: ch-verify }
+  - { role: admin, tool: ch-restore }
+  - { role: admin, tool: ch-compactor-status }
+  - { role: admin, tool: mysql-status }

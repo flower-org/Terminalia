@@ -376,7 +376,7 @@ components:
 
     Tool:
       type: object
-      required: [id, name, parameters, recorded]
+      required: [id, name, parameters, recorded, zone, system]
       properties:
         id: { $ref: "#/components/schemas/ToolId" }
         name: { type: string, example: Tail application log }
@@ -388,6 +388,14 @@ components:
         recorded:
           type: boolean
           description: Whether terminals are recorded, so the UI can tell the user before launch
+        zone:
+          type: string
+          description: Where to list the tool, `General` if it has no zone. It has no other effect
+          example: ClickHouse
+        system:
+          type: string
+          description: Where to list the tool in its zone, `General` if it has no system
+          example: Recovery
         command:
           type: array
           description: >

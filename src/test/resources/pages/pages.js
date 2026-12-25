@@ -698,7 +698,7 @@ export const checks = {
   async 'list: builds a form for every kind of argument, and previews the command'(page) {
     const parameter = (name, type, more) => ({ name, type, required: false, sensitive: false, ...more });
     const tool = {
-      id: 'args', name: 'Arguments', recorded: false,
+      id: 'args', name: 'Arguments', recorded: false, zone: 'General', system: 'General',
       command: [{ text: '/bin/x', executable: true }, { text: '--password=****', masked: true }, { text: '--mirror=eu' }, { text: "it's" }, { text: 'a****' }, { text: '--fix', parameter: 'fix' }, { text: '--release', parameter: 'release' }, { parameter: 'pkg' }],
       parameters: [
         parameter('pkg', 'ENUM', { required: true, allowedValues: ['nginx', 'curl'], label: 'Package' }),
@@ -715,7 +715,7 @@ export const checks = {
       ],
     };
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
-    (await page.request('GET', '/tools')).answer(200, { items: [tool, { id: 'old', name: 'Old', recorded: false, parameters: [] }] });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool, { id: 'old', name: 'Old', recorded: false, zone: 'General', system: 'General', parameters: [] }] });
     await answer(page, await list(page), []);
     const form = document.getElementById('form-args');
     const input = (name) => form.querySelector(`[data-parameter=${name}]`);
@@ -821,6 +821,97 @@ export const checks = {
     await page.until('the refused form', () => fold.open);
     page.equal(params.fix, true);
     page.equal(params.lines, null);
+  },
+
+  async 'list: has a tab for each zone, and its systems in it'(page) {
+    const count = { type: 'INTEGER', name: 'count', required: false, sensitive: false, optional: true, included: false, defaultValue: '1' };
+    const tool = (id, zone, system) => ({ id, name: `Tool ${id}`, recorded: false, zone, system, parameters: [count, { ...count, name: 'token', type: 'STRING', defaultValue: undefined, sensitive: true }], command: [{ text: '/bin/x', executable: true }] });
+    const items = [
+      tool('b', 'MySQL', 'Recovery'), tool('z', 'ClickHouse', 'Reporter'), tool('a', 'ClickHouse', 'Recovery'), tool('old', 'General', 'General'),
+      tool('c', 'ClickHouse', 'Reporter'), tool('evil', '<img src=x onerror=alert(1)>', '<b>bold</b>'), tool('long', 'W'.repeat(64), 'M'.repeat(64)),
+    ];
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
+    (await page.request('GET', '/tools')).answer(200, { items });
+    await answer(page, await list(page), []);
+    const all = (selector, from = document) => [...from.querySelectorAll(selector)];
+    const tabs = all('[role=tab]');
+    const shown = () => all('[role=tabpanel]').filter((panel) => panel.checkVisibility());
+    page.equal(tabs.map((tab) => tab.textContent).join(), `<img src=x onerror=alert(1)>,ClickHouse,General,MySQL,${'W'.repeat(64)}`);
+    page.equal(document.querySelector('#tools img, #tools b'), null);
+    page.equal(`${shown().length} ${shown()[0].getAttribute('aria-labelledby') === tabs[0].id} ${document.getElementById('tools-title').hidden}`, '1 true true');
+
+    // Only the arrows go from tab to tab, and around
+    const press = (key) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    tabs[0].focus();
+    press('ArrowLeft');
+    page.equal(document.activeElement, tabs[4]);
+    press('Home');
+    press('ArrowRight');
+    page.equal(document.activeElement, tabs[1]);
+    page.equal(tabs.map((tab) => `${tab.getAttribute('aria-selected')} ${tab.tabIndex}`).join(), 'false -1,true 0,false -1,false -1,false -1');
+    page.equal(shown()[0].id, tabs[1].getAttribute('aria-controls'));
+
+    const systems = all('.system', shown()[0]);
+    page.equal(systems.map((system) => `${system.querySelector('h3').textContent} ${system.querySelector('small').textContent}`).join(), 'Recovery 1 command,Reporter 2 commands');
+    page.equal(all('form', systems[1]).map((form) => form.id).join(), 'form-z,form-c');
+    page.equal(systems.map((system) => system.open).join(), 'false,false');
+    systems.forEach((system) => system.querySelector('summary').click());
+    page.equal(systems.map((system) => system.open).join(), 'true,true');
+
+    // What's entered stays, wherever the user goes
+    const form = document.getElementById('form-c');
+    const input = form.querySelector('[data-parameter=count]');
+    const token = form.querySelector('[data-parameter=token]');
+    form.querySelector('.args > summary').click();
+    all('.optional .check input', form).forEach((include) => include.click());
+    input.value = '7';
+    token.value = 'open-sesame';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    form.querySelector('.preview summary').click();
+    const preview = await page.request('POST', '/tools/c/preview');
+    page.equal(preview.body.params.count, 7);
+    preview.answer(200, { command: [{ text: '/bin/x', masked: false }], partial: false });
+    window.open = () => null;
+    form.requestSubmit();
+    const launched = await page.request('POST', '/terminals');
+    page.equal(`${launched.body.toolId} ${launched.body.params.count}`, 'c 7');
+    systems[1].querySelector('summary').click();
+    tabs[3].click();
+    page.equal(all('.system', shown()[0]).map((system) => system.open).join(), 'true');
+    launched.answer(502, { detail: 'It failed' });
+    await page.until('the problem', () => page.text('error') === 'ClickHouse / Reporter / Tool c: It failed');
+    tabs[1].click();
+    page.equal(systems.map((system) => system.open).join(), 'true,false');
+    systems[1].querySelector('summary').click();
+    page.equal(`${input.value} ${token.value} ${input.disabled} ${form.querySelector('.args').open}`, '7 open-sesame false true');
+    page.equal(`${localStorage.length} ${sessionStorage.length}`, '0 0');
+
+    page.equal(document.getElementById('open').checkVisibility(), true);
+    const main = document.querySelector('main');
+    main.style.width = '15rem';
+    for (const tab of tabs) {
+      tab.click();
+      const right = main.getBoundingClientRect().right;
+      page.equal(all('#tools *').filter((e) => e.checkVisibility() && e.getBoundingClientRect().right > right + 1).map((e) => e.outerHTML).join(), '');
+    }
+  },
+
+  async 'list: stays flat without zones'(page) {
+    const tool = (id) => ({ id, name: id, recorded: false, zone: 'General', system: 'General', parameters: [] });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool('b'), tool('a')] });
+    await answer(page, await list(page), []);
+    page.equal([...document.querySelectorAll('#tools > ul > li form')].map((form) => form.id).join(), 'form-b,form-a');
+    page.equal(document.querySelector('#tools details, [role=tab]'), null);
+    page.equal(document.getElementById('tools-title').hidden, false);
+  },
+
+  async 'list: says that there are no tools'(page) {
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    await answer(page, await list(page), []);
+    page.equal(page.text('tools'), 'You have no permission to run any tool yet.');
+    page.equal(document.querySelector('[role=tab]'), null);
   },
 
   async 'list: says that a download failed after its menu is gone'(page) {

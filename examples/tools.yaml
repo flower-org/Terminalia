@@ -12,7 +12,10 @@ users:
   - { certIdentity: carol@example.com, displayName: Carol, roles: [auditor], enabled: false }
 
 tools:
+  # The start page has a tab for each zone, and the systems in it. Both are optional, and only for finding tools
   - id: tail-app-log
+    zone: Applications
+    system: Logs
     name: Follow an application log
     backend: local
     runAs: logs-reader
@@ -23,6 +26,8 @@ tools:
       service: { type: enum, values: [billing, orders, auth] }
 
   - id: db-console
+    zone: Databases
+    system: Reporting
     name: Database console
     description: Read-only access to the reporting databases.
     backend: ssh

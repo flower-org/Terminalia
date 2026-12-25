@@ -17,6 +17,19 @@ h2 { font-size: 1rem; margin: 2.25rem 0 .5rem; color: var(--accent); }
 .title { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; margin: 2.25rem 0 .5rem; }
 .title h2 { margin: 0; }
 a { color: var(--accent); }
+.tabs { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin-top: 2rem; border-bottom: 1px solid var(--line); }
+.tabs button { padding: .4rem 0; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+  color: var(--soft); max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.tabs button:hover { color: var(--text); }
+.tabs button[aria-selected=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.system { border-bottom: 1px solid var(--line); }
+.system > summary { display: flex; gap: .6rem; align-items: baseline; padding: .75rem 0; }
+.system > summary::before { content: "▸"; }
+.system[open] > summary::before { content: "▾"; }
+.system > summary:hover h3 { color: var(--accent); }
+.system h3 { flex: 1; min-width: 0; margin: 0; font-size: 1em; color: var(--text); overflow-wrap: anywhere; }
+.system > .list { margin-left: 1.2rem; }
+.system > .list > li:last-child { border-bottom: 0; }
 .soft { color: var(--soft); }
 .error { color: var(--bad); }
 .list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
