@@ -81,10 +81,11 @@ function clock() {
   };
 }
 
-/** The default recording, with a clock of its own. */
+/** The default recording, with a clock of its own, and pauses of half a second when fast. */
 async function timed(page, events) {
   const pass = clock();
   await replay(page, events);
+  document.getElementById('pause').value = '0.5';
   const at = (screen, status) => {
     page.equal(page.screen, screen);
     page.equal(page.text('status'), `${status} / 00:40`);
@@ -460,6 +461,20 @@ export const checks = {
     page.equal(document.getElementById('play').title, 'Play from the start');
   },
 
+  async 'replay: fast shortens pauses to 0.1 seconds by default'(page) {
+    const pass = clock();
+    await replay(page);
+    page.equal(document.getElementById('pause').value, '0.1');
+    click('fast-forward');
+    pass(50);
+    page.equal(page.screen, '');
+    pass(50);
+    page.equal(page.screen, 'a');
+    // Three more pauses, and the change in two parts
+    pass(400);
+    page.equal(`${page.screen} ${page.text('status')}`, 'abcd 00:40 / 00:40');
+  },
+
   async 'replay: the user sets the longest pause'(page) {
     const { pass, at } = await timed(page);
     const pause = document.getElementById('pause');
@@ -476,7 +491,9 @@ export const checks = {
     at('abcd', '00:30');
     click('back');
     pause.value = '';
-    pass(500);
+    pass(50);
+    at('abc', '00:10');
+    pass(50);
     at('abcd', '00:30');
   },
 

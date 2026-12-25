@@ -21,7 +21,7 @@ const PAUSE = 'M3 2h4v12H3zM9 2h4v12H9z';
 /** Milliseconds. What appears within this time counts as one change, as a tool often writes a screen in several parts. */
 const ONE_CHANGE = 100;
 /** Seconds. The longest pause, if the user's isn't a number. */
-const LONGEST_PAUSE = 0.5;
+const LONGEST_PAUSE = 0.1;
 /** Characters given to the terminal at once. What's left can still be dropped if the user goes back meanwhile. */
 const BATCH = 256 * 1024;
 /** Ends an escape sequence that isn't complete. A reset doesn't, and what follows would be taken as part of it. */
