@@ -3,7 +3,8 @@
 roles:
   support: { description: First-line support }
   dba: { description: Database administrators }
-  auditor: { viewRecordings: true }
+  # Sees everyone's recordings, and may keep copies: files that aren't encrypted, don't expire, and anyone can play
+  auditor: { viewRecordings: true, downloadRecordings: true }
 
 users:
   - { certIdentity: alice@example.com, displayName: Alice, roles: [support, dba] }

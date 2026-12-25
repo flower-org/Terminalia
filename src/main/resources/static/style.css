@@ -47,6 +47,12 @@ body.terminal { height: 100vh; height: 100dvh; display: flex; flex-direction: co
 /* In a narrow window, what doesn't fit goes below the buttons */
 .bar.controls, .bar .buttons { flex-wrap: wrap; }
 .bar.controls .grow { flex-basis: 8rem; }
+summary { list-style: none; }
+summary::-webkit-details-marker { display: none; }
+header.bar { position: relative; }
+.menu { position: absolute; z-index: 20; top: 100%; right: .75rem; width: 22rem; max-width: calc(100% - 1.5rem); display: grid;
+  gap: .4rem; padding: .75rem; border: 1px solid var(--line); border-radius: 3px; background: var(--raised); }
+.menu small + button { margin-top: .5rem; }
 .bar input[type=number] { width: 5rem; }
 .bar h1 { font-size: 1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #terminal { flex: 1; min-height: 0; padding: .4rem; overflow: auto; }

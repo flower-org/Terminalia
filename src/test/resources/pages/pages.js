@@ -34,10 +34,14 @@ const shows = (page, ending) => {
 /** By default, changes at 1, 10 and 30 seconds, the second in two parts, and the end at 40. */
 const RECORDED = [[1, 'o', 'a'], [10, 'o', 'b'], [10.05, 'o', 'c'], [30, 'o', 'd'], [40, 'o', '']];
 
-async function replay(page, events = RECORDED) {
-  (await page.request('GET', '/recordings/1')).answer(200, { state: 'COMPLETE', durationMillis: 40000 });
-  const lines = [{ version: 2, width: 80, height: 24 }, ...events].map((line) => JSON.stringify(line));
-  (await page.request('GET', '/recordings/1/content')).answer(200, lines.join('\n'));
+const asciicast = (events, header) =>
+  [{ version: 2, width: 80, height: 24, ...header }, ...events].map((line) => JSON.stringify(line)).join('\n');
+
+const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000 };
+
+async function replay(page, events = RECORDED, recording = { state: 'COMPLETE' }) {
+  (await page.request('GET', '/recordings/1')).answer(200, { ...RECORDING, ...recording });
+  (await page.request('GET', '/recordings/1/content')).answer(200, asciicast(events));
   await page.until('the recording', () => !document.getElementById('forward').disabled);
 }
 
@@ -77,6 +81,38 @@ async function timed(page, events) {
 }
 
 const click = (id) => document.getElementById(id).click();
+const hidden = (id) => document.getElementById(id).hidden;
+
+/** Chooses a file, as the user would, and waits until it was read. */
+async function open(page, content, name = 'mine.cast') {
+  const input = document.getElementById('file');
+  const chosen = new DataTransfer();
+  chosen.items.add(new File([content], name));
+  input.files = chosen.files;
+  input.dispatchEvent(new Event('change'));
+  await page.until('the file was read', () => input.value === '');
+}
+
+/** The files the page saves from now on, instead of saving them. */
+function saved() {
+  const files = [];
+  const blobs = new Map();
+  const create = URL.createObjectURL;
+  URL.createObjectURL = (blob) => {
+    const url = create.call(URL, blob);
+    blobs.set(url, blob);
+    return url;
+  };
+  HTMLAnchorElement.prototype.click = function () {
+    files.push({ name: this.download, blob: blobs.get(this.href), url: this.href });
+  };
+  return files;
+}
+
+async function mayDownload(page) {
+  (await page.request('GET', '/me')).answer(200, { downloadRecordings: true });
+  await page.until('the menu', () => !hidden('download'));
+}
 
 export const checks = {
   async 'list: an answer from before End does not undo it'(page) {
@@ -614,5 +650,147 @@ export const checks = {
     await line(page, 'B');
     // Once in full, and the batch that was being drawn
     if (page.written > 2.5e6) throw new Error(`Wrote ${page.written}`);
+  },
+
+  async 'replay: offers downloads only with permission'(page) {
+    await replay(page);
+    page.equal(hidden('download'), true);
+    (await page.request('GET', '/me')).answer(200, { downloadRecordings: false });
+    await page.sleep(50);
+    page.equal(hidden('download'), true);
+  },
+
+  async 'replay: downloads the recording only'(page) {
+    const files = saved();
+    await replay(page);
+    await mayDownload(page);
+    click('download-cast');
+    (await page.request('GET', '/recordings/r1/download')).answer(200, asciicast(RECORDED));
+    const file = await page.until('the file', () => files[0]);
+    page.equal(file.name, 'echo_2026-01-02T03-04-05.cast');
+    page.equal(await file.blob.text(), asciicast(RECORDED));
+  },
+
+  async 'replay: says why it could not download'(page) {
+    const files = saved();
+    await replay(page);
+    await mayDownload(page);
+    click('download-html');
+    (await page.request('GET', '/recordings/r1/download')).answer(403, { detail: 'No permission' });
+    await page.until('the error', () => page.text('error') === "Can't download: No permission");
+    page.equal(files.length, 0);
+    page.equal(document.getElementById('download-html').disabled, false);
+  },
+
+  async 'replay: a downloaded page plays by itself'(page) {
+    const files = saved();
+    await replay(page, RECORDED, { state: 'INCOMPLETE', problem: 'GATEWAY_STOPPED', toolName: '</title><script>parent.hacked = 1</script>' });
+    await mayDownload(page);
+    click('download-html');
+    // Neither may become part of the page
+    const evil = '</script><script>parent.hacked = 1</script>\u2028 \u00e4\u{1f600}';
+    (await page.request('GET', '/recordings/r1/download')).answer(200, asciicast([[1, 'o', evil], [30, 'o', 'b']], { title: evil }));
+    const file = await page.until('the file', () => files[0]);
+    page.equal(file.name, 'echo_2026-01-02T03-04-05.html');
+
+    const frame = document.createElement('iframe');
+    frame.src = file.url;
+    document.body.append(frame);
+    const shown = (id) => frame.contentDocument.getElementById(id);
+    await page.until('the recording', () => shown('forward') && !shown('forward').disabled);
+    page.equal(shown('title').textContent, evil);
+    page.equal(shown('problem').textContent, 'Incomplete: the gateway stopped unexpectedly, so the end is missing');
+    page.equal(shown('error').textContent, '');
+    page.equal(shown('download'), null);
+    page.equal(shown('status').textContent, '00:00 / 00:40');
+    shown('forward').click();
+    page.equal(shown('status').textContent, '00:01 / 00:40');
+    shown('fast-forward').click();
+    page.equal(shown('fast-forward').title, 'Pause');
+    page.equal(window.hacked, undefined);
+    // It has asked for nothing, and couldn't
+    page.equal(frame.contentWindow.performance.getEntriesByType('resource').filter((r) => !r.name.startsWith('data:')).length, 0);
+    const reached = await frame.contentWindow.fetch(`${window.location.origin}/style.css`).then(() => true, () => false);
+    page.equal(reached, false);
+  },
+
+  async 'replay: a downloaded page plays whatever the line ends of its parts'(page) {
+    const files = saved();
+    page.windows = true;
+    await replay(page);
+    await mayDownload(page);
+    click('download-html');
+    (await page.request('GET', '/recordings/r1/download')).answer(200, asciicast(RECORDED));
+    const file = await page.until('the file', () => files[0]);
+    const frame = document.createElement('iframe');
+    frame.src = file.url;
+    document.body.append(frame);
+    await page.until('the recording', () => frame.contentDocument.getElementById('forward')?.disabled === false);
+  },
+
+  async 'replay: opens a file instead of the recording'(page) {
+    await replay(page);
+    await mayDownload(page);
+    click('forward');
+    click('play');
+    await open(page, asciicast([[2, 'o', 'x'], [3, 'r', '100x30'], [4, 'r', '9999999x1'], [4, 'i', 'typed'], [5, 'o', '']]));
+    page.equal(page.text('title'), 'mine.cast');
+    page.equal(page.text('status'), '00:00 / 00:05');
+    page.equal(document.querySelector('.active'), null);
+    page.equal(page.screen, '');
+    page.equal(hidden('problem'), true);
+    // It's another one
+    page.equal(document.getElementById('download'), null);
+    for (const status of ['00:02', '00:03', '00:05']) {
+      click('forward');
+      page.equal(page.text('status'), `${status} / 00:05`);
+    }
+    page.equal(page.screen, 'x');
+  },
+
+  async 'replay: keeps the recording if a file is no good'(page) {
+    await replay(page);
+    await mayDownload(page);
+    click('forward');
+    const header = asciicast([]);
+    for (const [content, why] of [
+      ['', "it isn't a recording in asciicast v2 format"],
+      ['hello', "it isn't a recording in asciicast v2 format"],
+      [asciicast([], { version: 3 }), "it isn't a recording in asciicast v2 format"],
+      [asciicast([], { width: 1e9 }), "it isn't a recording in asciicast v2 format"],
+      [`${header}\nnull\n[1,"o","a"]`, "line 2 isn't valid"],
+      [`${header}\n[1e999,"o","a"]`, "line 2 isn't valid"],
+      [`${header}\n[1,"o",{}]`, "line 2 isn't valid"],
+      [`${header}\n[null,"o","a"]`, "line 2 isn't valid"],
+      [`${header}\n[true,"o","a"]`, "line 2 isn't valid"],
+      [`${header}\n["1","o","a"]`, "line 2 isn't valid"],
+      [`${header}\n[-1,"o","a"]`, "line 2 isn't valid"],
+      [`${header}\n[1,null,"a"]`, "line 2 isn't valid"],
+      // Nothing but a part of an event, or something else
+      [`${header}\n[1,"o`, "line 2 isn't valid"],
+      [`${header}\n[1,"o","a"]\nhello`, "line 3 isn't valid"],
+    ]) {
+      await open(page, content);
+      page.equal(page.text('error'), `Can't open mine.cast: ${why}`);
+      page.equal(page.text('status'), '00:01 / 00:40');
+      page.equal(page.screen, 'a');
+      page.equal(hidden('download'), false);
+    }
+  },
+
+  async 'replay: says if a file may not be whole'(page) {
+    await replay(page);
+    await open(page, `${asciicast([[1, 'o', 'a']])}\n[2,"o","b`);
+    page.equal(page.text('status'), '00:00 / 00:01');
+    page.equal(page.text('problem').startsWith('This file has no mark at its end'), true);
+  },
+
+  async 'xterm: a file starts on an empty screen'(page) {
+    await replay(page, [[1, 'o', 'ABC\x1b]0;foo'], [40, 'o', '']]);
+    click('forward');
+    await line(page, 'ABC');
+    await open(page, asciicast([[0, 'o', 'X'], [5, 'o', '']], { width: 60, height: 10 }));
+    await line(page, 'X');
+    page.equal(page.terminal.cols, 60);
   },
 };

@@ -1,7 +1,7 @@
 # For development: tools that run as your own account, @ACCOUNT@.
 roles:
   everyone: { description: Harmless tools }
-  auditor: { description: Sees everyone's recordings, viewRecordings: true }
+  auditor: { description: Sees and downloads everyone's recordings, viewRecordings: true, downloadRecordings: true }
   admin: { description: Ends everyone's terminals, manageTerminals: true }
 
 users:

@@ -228,8 +228,36 @@ paths:
     get:
       tags: [Recordings]
       operationId: getRecordingContent
-      summary: Download a recording for replay
-      description: Each download is written to the audit log.
+      summary: Get a recording's content, for replay
+      description: Each request is written to the audit log, as a view.
+      parameters:
+        - name: recordingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The recording in asciicast v2 format
+          content:
+            application/x-asciicast:
+              schema: { type: string, format: binary }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The state is not COMPLETE or INCOMPLETE, so there is nothing to download now
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /recordings/{recordingId}/download:
+    get:
+      tags: [Recordings]
+      operationId: downloadRecording
+      summary: Get a recording's content, to keep it as a file
+      description: >
+        Needs a role that may download recordings, besides access to this one.
+        Each request is written to the audit log, as a download.
       parameters:
         - name: recordingId
           in: path
@@ -292,7 +320,7 @@ components:
   schemas:
     CurrentUser:
       type: object
-      required: [id, displayName, roles, certificateExpiresAt]
+      required: [id, displayName, roles, certificateExpiresAt, downloadRecordings]
       properties:
         id: { type: string }
         displayName: { type: string }
@@ -300,6 +328,9 @@ components:
           type: array
           items: { type: string }
         certificateExpiresAt: { type: string, format: date-time }
+        downloadRecordings:
+          type: boolean
+          description: Whether the user may download the recordings they may view
 
     ToolId:
       type: string

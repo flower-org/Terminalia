@@ -84,7 +84,7 @@ class GatewayIT {
 
   private static final String TOOLS =
       """
-      roles: { staff: {}, admin: { viewRecordings: true, manageTerminals: true } }
+      roles: { staff: {}, admin: { viewRecordings: true, downloadRecordings: true, manageTerminals: true } }
       users:
         - { certIdentity: alice@example.com, displayName: Alice, roles: [staff, admin] }
         - { certIdentity: bob@example.com, displayName: Bob, roles: [staff] }
@@ -519,6 +519,57 @@ class GatewayIT {
     terminate(alice, hers);
     assertEquals(404, send(bob, "GET", "/api/v1/recordings/" + her + "/content", null, false).statusCode());
     assertFalse(get(bob, "/recordings").toString().contains(her));
+  }
+
+  @Test
+  void downloadsOnlyWithPermission() throws Exception {
+    assertTrue(get(alice, "/me").get("downloadRecordings").asBoolean());
+    assertFalse(get(bob, "/me").get("downloadRecordings").asBoolean());
+    String his = launch(bob, "casual", "{}");
+    awaitRecording(his, "COMPLETE");
+    String recording = recordingOf(his);
+    String path = "/api/v1/recordings/" + recording;
+
+    // He can view it, as it's his own
+    assertEquals(403, send(bob, "GET", path + "/download", null, false).statusCode());
+    String viewed = send(bob, "GET", path + "/content", null, false).body();
+    HttpResponse<String> downloaded = send(alice, "GET", path + "/download", null, false);
+    assertEquals(200, downloaded.statusCode(), downloaded.body());
+    assertEquals(viewed, downloaded.body());
+    assertEquals(
+        "attachment; filename=\"recording-" + recording + ".cast\"",
+        downloaded.headers().firstValue("Content-Disposition").orElseThrow());
+    String audited =
+        "SELECT CONCAT(event_type, ' ', outcome) FROM audit_events WHERE details = ? ORDER BY event_type, outcome";
+    List<String> expected =
+        List.of("DOWNLOAD_RECORDING ALLOWED", "DOWNLOAD_RECORDING DENIED", "VIEW_RECORDING ALLOWED");
+    await("they're audited", () -> strings(audited, recording).equals(expected));
+
+    // As if it didn't exist
+    String hers = launch(alice, "casual", "{}");
+    awaitRecording(hers, "COMPLETE");
+    for (String id : List.of(recordingOf(hers), java.util.UUID.randomUUID().toString())) {
+      for (String what : List.of("/download", "/content")) {
+        assertEquals(404, send(bob, "GET", "/api/v1/recordings/" + id + what, null, false).statusCode());
+      }
+      // But that he tried is known
+      List<String> denied = List.of("DOWNLOAD_RECORDING DENIED", "VIEW_RECORDING DENIED");
+      await("it's audited", () -> strings(audited, id).equals(denied));
+    }
+    assertEquals(
+        2, strings("SELECT id FROM audit_events WHERE terminal_id = ? AND outcome = 'DENIED'", hers).size());
+  }
+
+  @Test
+  void upgradesRolesWithoutDownloads() throws Exception {
+    strings("ALTER TABLE roles DROP COLUMN download_recordings");
+    try {
+      context.getBean(Database.class).createSchema().get(20, TimeUnit.SECONDS);
+      assertFalse(get(alice, "/me").get("downloadRecordings").asBoolean());
+    } finally {
+      importTools(tools);
+    }
+    assertTrue(get(alice, "/me").get("downloadRecordings").asBoolean());
   }
 
   @Test
@@ -1455,7 +1506,8 @@ class GatewayIT {
 
   @Test
   void servesThePages() throws Exception {
-    for (String path : List.of("/", "/terminals/x", "/recordings/x", "/index.js", "/webjars/xterm__xterm/lib/xterm.js",
+    for (String path : List.of("/", "/terminals/x", "/recordings/x", "/index.js", "/replay.html",
+        "/replay.js", "/player.js", "/format.js", "/download.js", "/offline.js", "/style.css", "/webjars/xterm__xterm/lib/xterm.js",
         "/webjars/xterm__xterm/css/xterm.css", "/webjars/xterm__addon-fit/lib/addon-fit.js")) {
       assertEquals(200, send(alice, "GET", path, null, false).statusCode(), path);
     }

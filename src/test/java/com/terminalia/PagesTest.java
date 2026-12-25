@@ -28,7 +28,9 @@ class PagesTest {
 
   /** All that's served, besides the pages. */
   private static final Set<String> FILES =
-      Set.of("/index.js", "/terminal.js", "/replay.js", "/input.js", "/api.js", "/style.css");
+      Set.of(
+          "/index.js", "/terminal.js", "/replay.js", "/replay.html", "/player.js", "/download.js", "/offline.js",
+          "/format.js", "/input.js", "/api.js", "/style.css");
   private static final Set<String> CHECK_FILES = Set.of("/test/harness.js", "/test/pages.js");
 
   @Test
@@ -99,11 +101,13 @@ class PagesTest {
           .replaceAll("src=\"/(index|terminal|replay)\\.js\"", "src=\"/test/harness.js\"")
           .getBytes(StandardCharsets.UTF_8);
     }
-    if (path.equals("/test/xterm.js")) {
+    if (path.startsWith("/webjars/")) {
+      // Without a version, as Spring serves them
+      String[] parts = path.substring("/webjars/".length()).split("/", 2);
       Resource[] found =
           new PathMatchingResourcePatternResolver()
-              .getResources("classpath*:META-INF/resources/webjars/xterm__xterm/*/lib/xterm.js");
-      return found[0].getContentAsByteArray();
+              .getResources("classpath*:META-INF/resources/webjars/" + parts[0] + "/*/" + parts[1]);
+      return found.length == 0 ? new byte[0] : found[0].getContentAsByteArray();
     }
     if (CHECK_FILES.contains(path)) {
       return Files.readAllBytes(CHECKS.resolve(path.substring("/test/".length())));

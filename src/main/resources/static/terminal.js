@@ -1,4 +1,5 @@
-import { call, get, terminalStyle } from '/api.js';
+import { call, get } from '/api.js';
+import { terminalStyle } from '/format.js';
 import { InputSender } from '/input.js';
 
 const id = window.location.pathname.split('/').pop();

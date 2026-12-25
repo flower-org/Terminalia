@@ -141,8 +141,9 @@ public final class ToolStore {
           .compose(x -> run("DELETE FROM user_roles"))
           .compose(x -> run("DELETE FROM roles"))
           .compose(x -> each(file.roles(), r -> run(
-              "INSERT INTO roles (id, description, view_recordings, manage_terminals) VALUES (?, ?, ?, ?)",
-              r.id(), r.description(), r.viewRecordings(), r.manageTerminals())))
+              "INSERT INTO roles (id, description, view_recordings, download_recordings, manage_terminals)"
+                  + " VALUES (?, ?, ?, ?, ?)",
+              r.id(), r.description(), r.viewRecordings(), r.downloadRecordings(), r.manageTerminals())))
           .compose(x -> users())
           .compose(x -> tools())
           .compose(x -> each(file.permissions(), p -> run(

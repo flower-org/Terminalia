@@ -165,7 +165,10 @@ public final class Database implements AutoCloseable {
       }
     }
     return completing(
-        created.compose(ignored -> addRecordingStates(patient)).eventually(() -> patient.close()));
+        created
+            .compose(ignored -> addRecordingStates(patient))
+            .compose(ignored -> addDownloadPermission(patient))
+            .eventually(() -> patient.close()));
   }
 
   /**
@@ -209,6 +212,22 @@ public final class Database implements AutoCloseable {
                                   + " WHERE state = 'RECORDING'"))
                   .compose(ignored -> statement(pool, "ALTER TABLE recordings MODIFY state VARCHAR(16) NOT NULL"));
             });
+  }
+
+  /** Upgrades a roles table without it. Nobody has it until the next import. */
+  private static Future<Void> addDownloadPermission(Pool pool) {
+    return pool.query(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE()"
+                + " AND table_name = 'roles' AND column_name = 'download_recordings'")
+        .execute()
+        .compose(
+            rows ->
+                rows.size() > 0
+                    ? Future.succeededFuture()
+                    : statement(
+                        pool,
+                        "ALTER TABLE roles ADD COLUMN download_recordings BOOLEAN NOT NULL DEFAULT FALSE"
+                            + " AFTER view_recordings"));
   }
 
   private static Future<Void> statement(Pool pool, String sql) {

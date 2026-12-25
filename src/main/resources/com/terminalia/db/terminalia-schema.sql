@@ -13,12 +13,14 @@ CREATE TABLE IF NOT EXISTS users (
 ) ENGINE = InnoDB;
 
 CREATE TABLE IF NOT EXISTS roles (
-  id                VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
-  description       VARCHAR(255) CHARACTER SET utf8mb4 NULL,
+  id                   VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+  description          VARCHAR(255) CHARACTER SET utf8mb4 NULL,
   -- May view everyone's recordings, not only their own
-  view_recordings   BOOLEAN      NOT NULL,
+  view_recordings      BOOLEAN      NOT NULL,
+  -- May download the recordings they may view
+  download_recordings  BOOLEAN      NOT NULL DEFAULT FALSE,
   -- May terminate everyone's terminals, not only their own
-  manage_terminals  BOOLEAN      NOT NULL
+  manage_terminals     BOOLEAN      NOT NULL
 ) ENGINE = InnoDB;
 
 CREATE TABLE IF NOT EXISTS user_roles (

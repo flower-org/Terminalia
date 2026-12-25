@@ -111,6 +111,7 @@ interface TerminalProcess {
 | `GET /api/v1/recordings` | Recordings the caller may view |
 | `GET /api/v1/recordings/{id}` | One recording's state, size and duration |
 | `GET /api/v1/recordings/{id}/content` | The recording, for replay |
+| `GET /api/v1/recordings/{id}/download` | The recording, to keep as a file |
 
 A client never sends a command string. It sends a tool ID and named parameters:
 
@@ -352,6 +353,10 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 - Output and resize events are recorded. **Input is not recorded**, because it would capture passwords that are never shown on screen.
 - Output can also contain secrets. Recordings are encrypted with AES-256-GCM and expire after 30 days by default. Users can replay their own; a role with `viewRecordings` can replay everyone's. Each view is audited.
 - Replay shows what appeared on the terminal. It does not run the command again.
+- **A downloaded recording has none of this protection.** It is not encrypted, does not expire, and anyone who has the file can play it. So downloading needs a role with `downloadRecordings`, besides access to the recording, and is audited separately from viewing. This controls the feature, not the data: whoever can view a recording has it in their browser, and could save it by other means.
+- A recording is downloaded as an asciicast file (`.cast`), or as a web page (`.html`) that has the recording, the player and xterm.js in it. The browser puts that page together. It works without the gateway and connects to nothing: its content security policy forbids it.
+- The player, also the downloaded one, opens `.cast` files from the user's disk. They are not uploaded. **Recordings are untrusted input**, as a tool can print anything: the page has its recording in Base64, so nothing in it can become HTML or a script. That makes it a third larger.
+- Opened files that do not have the end marker described below are shown with a note that their end may be missing.
 - Each tool sets `recording`: `required` (the default) ends the terminal if recording fails, `best_effort` continues, and `off` does not record.
 
 **A recording is shown as complete only if it was finished without an error.** It has one of these states:
@@ -373,7 +378,7 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 
 ## Audit
 
-The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recording views and tool and permission changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
+The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recording views and downloads, also refused ones, and tool and permission changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
 
 ## Data model
 
@@ -407,6 +412,7 @@ erDiagram
         varchar id PK "such as support or dba"
         varchar description
         boolean view_recordings "everyone's, not only their own"
+        boolean download_recordings "those they may view"
         boolean manage_terminals "may end everyone's"
     }
     tools {

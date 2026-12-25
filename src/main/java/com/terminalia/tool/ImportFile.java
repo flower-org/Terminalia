@@ -23,7 +23,12 @@ import tools.jackson.dataformat.yaml.YAMLMapper;
 
 /** The YAML file administrators define users, roles, tools and permissions in, validated as a whole. */
 public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, List<Permission> permissions) {
-  public record Role(String id, @Nullable String description, boolean viewRecordings, boolean manageTerminals) {}
+  public record Role(
+      String id,
+      @Nullable String description,
+      boolean viewRecordings,
+      boolean downloadRecordings,
+      boolean manageTerminals) {}
 
   public record User(String certIdentity, String displayName, List<String> roles, boolean enabled) {}
 
@@ -43,7 +48,11 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       @Nullable List<RawTool> tools,
       @Nullable List<RawPermission> permissions) {}
 
-  private record RawRole(@Nullable String description, @Nullable Boolean viewRecordings, @Nullable Boolean manageTerminals) {}
+  private record RawRole(
+      @Nullable String description,
+      @Nullable Boolean viewRecordings,
+      @Nullable Boolean downloadRecordings,
+      @Nullable Boolean manageTerminals) {}
 
   private record RawUser(
       @Nullable String certIdentity, @Nullable String displayName, @Nullable List<String> roles, @Nullable Boolean enabled) {}
@@ -136,8 +145,10 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
                 matching(id, ID, "role id");
                 roles.add(
                     role == null
-                        ? new Role(id, null, false, false)
-                        : new Role(id, role.description(), or(role.viewRecordings(), false), or(role.manageTerminals(), false)));
+                        ? new Role(id, null, false, false, false)
+                        : new Role(
+                            id, role.description(), or(role.viewRecordings(), false),
+                            or(role.downloadRecordings(), false), or(role.manageTerminals(), false)));
               });
       Set<String> roleIds = roles.stream().map(Role::id).collect(Collectors.toSet());
 

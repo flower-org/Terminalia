@@ -1,4 +1,5 @@
-import { call, element, formatDuration, formatTime, get, recordingProblem } from '/api.js';
+import { call, element, formatTime, get } from '/api.js';
+import { formatDuration, recordingProblem } from '/format.js';
 
 const byId = (id) => document.getElementById(id);
 let me;

@@ -46,6 +46,7 @@ import java.util.concurrent.CompletableFuture;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -97,7 +98,8 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
                 user.user().id(),
                 user.user().displayName(),
                 new ArrayList<>(user.user().roles()),
-                user.certExpiresAt().atOffset(ZoneOffset.UTC))));
+                user.certExpiresAt().atOffset(ZoneOffset.UTC),
+                user.user().downloadRecordings())));
   }
 
   @Override
@@ -275,30 +277,54 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     return result;
   }
 
-  /** The recording, if the user may view it. Otherwise it's as if it didn't exist. */
-  private CompletableFuture<RecordingRow> visibleRecording(AppUser user, UUID id) {
-    return store
-        .recording(id.toString())
-        .thenApply(
-            found ->
-                found
-                    .filter(r -> user.user().viewRecordings() || r.userId().equals(user.user().id()))
-                    .orElseThrow(ApiException::notFound));
+  private static boolean mayView(AppUser user, RecordingRow recording) {
+    return user.user().viewRecordings() || recording.userId().equals(user.user().id());
   }
 
   @Override
   public CompletableFuture<ResponseEntity<Recording>> getRecording(UUID recordingId) {
-    return visibleRecording(user(), recordingId).thenApply(row -> ResponseEntity.ok(recording(row)));
+    AppUser user = user();
+    return store
+        .recording(recordingId.toString())
+        .thenApply(
+            found ->
+                ResponseEntity.ok(
+                    recording(found.filter(row -> mayView(user, row)).orElseThrow(ApiException::notFound))));
   }
 
   @Override
   public CompletableFuture<ResponseEntity<Resource>> getRecordingContent(UUID recordingId) {
+    return content(recordingId, Audit.Type.VIEW_RECORDING);
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<Resource>> downloadRecording(UUID recordingId) {
+    return content(recordingId, Audit.Type.DOWNLOAD_RECORDING);
+  }
+
+  private CompletableFuture<ResponseEntity<Resource>> content(UUID recordingId, Audit.Type purpose) {
     AppUser user = user();
     Audit.Actor actor = user.actor(request.getRemoteAddr());
     String id = recordingId.toString();
-    return visibleRecording(user, recordingId)
+    return store
+        .recording(id)
         .thenApply(
-            row -> {
+            found -> {
+              RecordingRow row = found.orElse(null);
+              if (row == null || !mayView(user, row)) {
+                // The user is told the same in both cases, but the audit log has what it was about
+                audit.record(
+                    new Audit.Event(
+                        purpose, Audit.Outcome.DENIED, actor, row == null ? null : row.terminalId(),
+                        row == null ? null : row.toolId(), id));
+                throw ApiException.notFound();
+              }
+              boolean download = purpose == Audit.Type.DOWNLOAD_RECORDING;
+              if (download && !user.user().downloadRecordings()) {
+                audit.record(
+                    new Audit.Event(purpose, Audit.Outcome.DENIED, actor, row.terminalId(), row.toolId(), id));
+                throw ApiException.denied("You have no permission to download recordings");
+              }
               if (row.state() == RecordingState.UNREADABLE) {
                 throw new ApiException(HttpStatus.CONFLICT, "unreadable", "The recording can't be read at the moment");
               }
@@ -310,10 +336,13 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
                 throw new ApiException(HttpStatus.CONFLICT, "nothing_recorded", "Nothing was recorded");
               }
               audit.record(
-                  new Audit.Event(
-                      Audit.Type.VIEW_RECORDING, Audit.Outcome.ALLOWED, actor, row.terminalId(), row.toolId(), id));
+                  new Audit.Event(purpose, Audit.Outcome.ALLOWED, actor, row.terminalId(), row.toolId(), id));
               try {
-                return ResponseEntity.ok()
+                ResponseEntity.BodyBuilder response = ResponseEntity.ok();
+                if (download) {
+                  response.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"recording-" + id + ".cast\"");
+                }
+                return response
                     .contentType(MediaType.parseMediaType("application/x-asciicast"))
                     .body(new InputStreamResource(recordings.read(id, size)));
               } catch (IOException e) {

@@ -41,7 +41,10 @@ class Socket {
 
 /** Requests wait until the check answers them. */
 const requests = [];
-function fetchStub(url, { method }) {
+const realFetch = window.fetch.bind(window);
+const windowsFile = async (url) => new Response((await (await realFetch(url)).text()).replaceAll('\n', '\r\n'));
+function fetchStub(url, { method } = {}) {
+  if (!url.startsWith('/api/')) return page.windows ? windowsFile(url) : realFetch(url);
   return new Promise((done) => {
     const answer = (status, body) =>
       done(new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
@@ -61,6 +64,8 @@ const until = async (what, condition) => {
 const page = {
   /** All text written to the terminal since it was last reset. */
   screen: '',
+  /** Whether the gateway's files have the line ends of Windows. */
+  windows: false,
   sleep,
   until,
   text: (id) => document.getElementById(id).textContent,
@@ -80,7 +85,7 @@ const page = {
 
 async function useRealTerminal() {
   await new Promise((done, failed) => {
-    document.head.append(Object.assign(document.createElement('script'), { src: '/test/xterm.js', onload: done, onerror: failed }));
+    document.head.append(Object.assign(document.createElement('script'), { src: '/webjars/xterm__xterm/lib/xterm.js', onload: done, onerror: failed }));
   });
   page.written = 0;
   window.Terminal = class extends window.Terminal {
