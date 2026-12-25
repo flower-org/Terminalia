@@ -48,6 +48,34 @@ const line = (page, expected) =>
     return active.getLine(active.baseY).translateToString(true) === expected;
   });
 
+/** Plays the recording by the given milliseconds, in frames of 50, as if they had passed. */
+function clock() {
+  let now = 0;
+  let frame;
+  performance.now = () => now;
+  window.requestAnimationFrame = (next) => {
+    frame = next;
+    return 0;
+  };
+  return (millis) => {
+    for (const end = now + millis; now < end; ) {
+      now += 50;
+      frame(now);
+    }
+  };
+}
+
+/** The default recording, with a clock of its own. */
+async function timed(page, events) {
+  const pass = clock();
+  await replay(page, events);
+  const at = (screen, status) => {
+    page.equal(page.screen, screen);
+    page.equal(page.text('status'), `${status} / 00:40`);
+  };
+  return { pass, at };
+}
+
 const click = (id) => document.getElementById(id).click();
 
 export const checks = {
@@ -334,6 +362,207 @@ export const checks = {
     click('play');
     click('back');
     page.equal(page.screen, 'a');
+  },
+
+  async 'replay: fast forward shortens pauses, at any speed'(page) {
+    const { pass, at } = await timed(page);
+    click('fast-forward');
+    pass(450);
+    at('', '00:00');
+    pass(50);
+    at('a', '00:01');
+    // The second part of the change follows in its own time
+    pass(500);
+    at('ab', '00:10');
+    pass(100);
+    at('abc', '00:10');
+    document.getElementById('speed').value = '4';
+    pass(400);
+    at('abc', '00:11');
+    pass(100);
+    at('abcd', '00:30');
+    // Nothing happens until the end either
+    pass(500);
+    at('abcd', '00:40');
+    page.equal(document.getElementById('play').title, 'Play again');
+  },
+
+  async 'replay: the user sets the longest pause'(page) {
+    const { pass, at } = await timed(page);
+    const pause = document.getElementById('pause');
+    pause.value = '2';
+    click('forward');
+    click('fast-forward');
+    pass(1950);
+    at('a', '00:02');
+    // A step starts a new pause
+    click('forward');
+    pass(1900);
+    at('abc', '00:11');
+    pass(100);
+    at('abcd', '00:30');
+    click('back');
+    pause.value = '';
+    pass(500);
+    at('abcd', '00:30');
+  },
+
+  async 'replay: plays backward from the end'(page) {
+    const { pass, at } = await timed(page);
+    click('backward');
+    at('abcd', '00:40');
+    pass(9900);
+    at('abcd', '00:30');
+    pass(200);
+    at('abc', '00:29');
+    pass(19800);
+    at('abc', '00:10');
+    pass(200);
+    at('a', '00:09');
+    pass(10000);
+    at('', '00:00');
+    page.equal(document.getElementById('play').title, 'Play');
+  },
+
+  async 'replay: fast backward shortens pauses'(page) {
+    const { pass, at } = await timed(page);
+    click('fast-backward');
+    pass(450);
+    at('abcd', '00:39');
+    pass(100);
+    at('abc', '00:29');
+    pass(650);
+    at('a', '00:09');
+    pass(550);
+    at('', '00:00');
+    pass(500);
+    at('', '00:00');
+    page.equal(document.getElementById('play').title, 'Play');
+  },
+
+  async 'replay: steps while playing backward'(page) {
+    const { pass, at } = await timed(page);
+    click('backward');
+    click('back');
+    at('abc', '00:29');
+    pass(1000);
+    at('abc', '00:28');
+    click('forward');
+    at('abcd', '00:40');
+    click('back');
+    click('back');
+    at('a', '00:09');
+    pass(100);
+    at('a', '00:09');
+    click('forward');
+    at('abc', '00:29');
+    click('back');
+    click('back');
+    at('', '00:00');
+  },
+
+  async 'replay: backward shows each change at 16x'(page) {
+    const { pass } = await timed(page, [[1, 'o', 'a'], [1.15, 'o', 'b'], [1.3, 'o', 'c']]);
+    document.getElementById('speed').value = '16';
+    const seen = new Set();
+    click('backward');
+    for (let i = 0; i < 100; i++) {
+      pass(50);
+      seen.add(page.screen);
+    }
+    page.equal([...seen].join(), 'abc,ab,a,');
+    page.equal(document.querySelector('.active'), null);
+  },
+
+  async 'replay: back before the first change goes to the start'(page) {
+    const { pass, at } = await timed(page, [[10, 'o', 'a']]);
+    click('backward');
+    click('back');
+    at('', '00:09');
+    pass(5000);
+    at('', '00:04');
+    click('back');
+    at('', '00:00');
+  },
+
+  async 'replay: back without any output goes to the start'(page) {
+    const { pass, at } = await timed(page, []);
+    click('backward');
+    pass(5000);
+    click('back');
+    at('', '00:00');
+  },
+
+  async 'replay: switches between ways of playing where it is'(page) {
+    const { pass, at } = await timed(page);
+    const active = () => [...document.querySelectorAll('.active')].map((b) => `${b.id} ${b.title}`).join();
+    click('fast-forward');
+    page.equal(active(), 'fast-forward Pause');
+    pass(1200);
+    at('abc', '00:10');
+    // At normal speed, the pause isn't shortened any more
+    click('play');
+    page.equal(active(), 'play Pause');
+    page.equal(document.getElementById('fast-forward').title, 'Fast forward: shortens pauses');
+    pass(3000);
+    at('abc', '00:13');
+    click('fast-forward');
+    pass(550);
+    at('abcd', '00:30');
+    click('backward');
+    page.equal(active(), 'backward Pause');
+    pass(2000);
+    at('abc', '00:28');
+    click('fast-backward');
+    pass(700);
+    at('a', '00:09');
+    click('play');
+    pass(1000);
+    at('abc', '00:10');
+    click('play');
+    page.equal(active(), '');
+    pass(5000);
+    at('abc', '00:10');
+  },
+
+  async 'replay: steps keep the way of playing'(page) {
+    const { pass, at } = await timed(page);
+    const plays = (id) => page.equal(document.querySelector('.active')?.id, id);
+    click('fast-forward');
+    click('forward');
+    click('forward');
+    at('abc', '00:10');
+    plays('fast-forward');
+    click('back');
+    at('a', '00:01');
+    plays('fast-forward');
+    pass(700);
+    at('abc', '00:10');
+    click('fast-backward');
+    click('forward');
+    at('abcd', '00:40');
+    plays('fast-backward');
+    click('back');
+    at('abc', '00:29');
+    plays('fast-backward');
+    pass(700);
+    at('a', '00:09');
+  },
+
+  async 'xterm: draws each change that is played backward'(page) {
+    const part = 'x'.repeat(1000) + '\r\n';
+    const large = Array.from({ length: 2000 }, (_, i) => [i / 100000, 'o', part]);
+    const changes = Array.from({ length: 5 }, (_, i) => [1 + i, 'o', `\x1b[2J\x1b[H${i}`]);
+    await replay(page, [...large, ...changes]);
+    document.getElementById('pause').value = '0.02';
+    const seen = new Set();
+    page.terminal.onWriteParsed(() => {
+      const { active } = page.terminal.buffer;
+      seen.add(active.getLine(active.baseY).translateToString(true));
+    });
+    click('fast-backward');
+    await page.until('the start', () => !document.querySelector('.active'));
+    for (const i of [0, 1, 2, 3]) page.equal(seen.has(String(i)), true);
   },
 
   async 'xterm: back out of an incomplete control sequence'(page) {

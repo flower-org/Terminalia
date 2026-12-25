@@ -29,6 +29,7 @@ button.main { background: var(--accent); border-color: var(--accent); color: var
 button.main:hover:enabled { background: #b8e097; }
 button:disabled { opacity: .5; cursor: default; }
 button.icon { display: flex; padding: .45rem .7rem; }
+button.active { border-color: var(--accent); color: var(--accent); }
 button.icon svg { width: 1rem; height: 1rem; fill: currentColor; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 form { display: grid; gap: .75rem; max-width: 26rem; margin-top: .75rem; }
@@ -42,6 +43,11 @@ option { background: var(--raised); color: var(--text); }
 body.terminal { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
 .bar { display: flex; gap: 1rem; align-items: center; padding: .4rem .75rem; border-bottom: 1px solid var(--line); }
 .bar .grow { flex: 1; min-width: 0; }
+.bar .buttons, .bar .seconds { display: flex; gap: .4rem; align-items: center; }
+/* In a narrow window, what doesn't fit goes below the buttons */
+.bar.controls, .bar .buttons { flex-wrap: wrap; }
+.bar.controls .grow { flex-basis: 8rem; }
+.bar input[type=number] { width: 5rem; }
 .bar h1 { font-size: 1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #terminal { flex: 1; min-height: 0; padding: .4rem; overflow: auto; }
 /* The live terminal always fits, and scrolls by itself. A recording may be larger than the window */
