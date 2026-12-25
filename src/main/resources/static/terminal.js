@@ -4,6 +4,7 @@ import { InputSender } from '/input.js';
 const id = window.location.pathname.split('/').pop();
 const status = document.getElementById('status');
 const end = document.getElementById('end');
+const over = document.getElementById('over');
 const encoder = new TextEncoder();
 const ACKNOWLEDGE_EVERY = 64 * 1024;
 
@@ -20,8 +21,12 @@ let inputLost = false;
 let ending = false;
 let waitingTimer = null;
 
-function finish(message) {
+/** What's on the screen stays, but must not look live. */
+function finish(message, headline = 'Session ended') {
   finished = true;
+  over.textContent = headline;
+  over.hidden = false;
+  document.body.classList.add('over');
   dropInput();
   status.textContent = message;
   end.hidden = true;
@@ -39,6 +44,8 @@ const REASONS = {
   RECORDING_FAILED: "Ended because it couldn't be recorded completely",
   GATEWAY_RESTART: 'Ended because the gateway was stopped or restarted',
 };
+
+const ENDED = ['EXITED', 'TERMINATED', 'FAILED'];
 
 function describeEnd({ state, exitCode, terminationReason }) {
   if (state === 'EXITED') return `Finished with exit code ${exitCode}`;
@@ -139,20 +146,27 @@ function connect() {
     if (!input.isDone) inputLost = true;
     dropInput();
     if (code === 4409) {
-      return finish(`Opened in another tab${discarded ? '. Some of your input was discarded' : ''}`);
+      return finish(`Opened in another tab${discarded ? '. Some of your input was discarded' : ''}`, 'Disconnected');
     }
-    if (code === 4404) return finish((await whyGone()) + describeLoss());
-    if (attempts >= 8) return finish('Connection lost. Reload to try again.');
+    if (code === 4404) return finishGone();
+    if (attempts >= 8) return finish('Connection lost. Reload to try again.', 'Disconnected');
     status.textContent = 'Reconnecting';
     setTimeout(connect, Math.min(10000, 500 * 2 ** attempts++));
   };
 }
 
-async function whyGone() {
+/** The gateway refused to connect: it has ended, or it's not this user's, although administrators can look it up. */
+async function finishGone() {
   try {
-    return describeEnd(await get(`/terminals/${id}`));
+    const found = await get(`/terminals/${id}`);
+    if (ENDED.includes(found.state)) return finish(describeEnd(found) + describeLoss());
+    finish(
+      (found.state === 'STARTING' ? 'Still starting. Reload to try again' : "Still running, but it can't be opened here") +
+        describeLoss(),
+      'Disconnected',
+    );
   } catch (error) {
-    return error.status === 404 ? 'There is no such terminal' : error.message;
+    finish((error.status === 404 ? 'There is no such terminal' : error.message) + describeLoss(), 'Disconnected');
   }
 }
 

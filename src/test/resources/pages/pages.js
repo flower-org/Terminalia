@@ -178,5 +178,39 @@ export const checks = {
     page.type('p'.repeat(5000));
     socket.drop(4409);
     page.equal(page.text('status'), 'Opened in another tab. Some of your input was discarded');
+    // The session itself goes on there
+    page.equal(page.text('over'), 'Disconnected');
+  },
+
+  async 'terminal: shows clearly that it has ended'(page) {
+    const socket = await page.connection();
+    socket.open(WINDOW);
+    page.equal(document.getElementById('over').hidden, true);
+    page.equal(document.body.classList.contains('over'), false);
+    socket.message({ type: 'exit', state: 'EXITED', exitCode: 0 });
+    page.equal(document.getElementById('over').hidden, false);
+    page.equal(document.body.classList.contains('over'), true);
+    page.equal(page.text('over'), 'Session ended');
+    page.equal(page.text('status'), 'Finished with exit code 0');
+  },
+
+  async 'terminal: shows why it ended while it was not connected'(page) {
+    const socket = await page.connection();
+    socket.drop(4404);
+    // The page asks for its name first
+    await page.request('GET', '/terminals/1');
+    (await page.request('GET', '/terminals/1')).answer(200, { state: 'TERMINATED', terminationReason: 'IDLE_TIMEOUT' });
+    await page.until('the end', () => page.text('over') === 'Session ended');
+    page.equal(page.text('status'), 'Ended because nothing happened for too long');
+  },
+
+  async "terminal: does not say that another user's has ended while it runs"(page) {
+    const socket = await page.connection();
+    socket.drop(4404);
+    await page.request('GET', '/terminals/1');
+    // Administrators can look it up, but not open it
+    (await page.request('GET', '/terminals/1')).answer(200, running());
+    await page.until('the end', () => page.text('over') === 'Disconnected');
+    page.equal(page.text('status'), "Still running, but it can't be opened here");
   },
 };

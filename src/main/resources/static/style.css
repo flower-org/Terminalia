@@ -1,6 +1,6 @@
 /* Dark everywhere, whatever the system prefers: like the terminals, which have the same colours (api.js) and font */
 :root { color-scheme: dark; --page: #101216; --raised: #191d23; --line: #343b45; --soft: #9aa4b5; --text: #e6e9ef;
-  --accent: #a3d17f; --on-accent: #10160b; --bad: #ff9a92; --mono: ui-monospace, Menlo, Consolas, monospace;
+  --accent: #a3d17f; --on-accent: #10160b; --bad: #ff9a92; --over: #c62828; --mono: ui-monospace, Menlo, Consolas, monospace;
   scrollbar-color: #596273 var(--page); }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -44,3 +44,9 @@ body.terminal { height: 100vh; height: 100dvh; display: flex; flex-direction: co
 #terminal { flex: 1; min-height: 0; padding: .4rem; overflow: auto; }
 /* The live terminal always fits, and scrolls by itself. A recording may be larger than the window */
 #terminal.fits { overflow: hidden; }
+/* No longer live: a full-screen tool's last screen looks as if it was still running */
+body.over .bar { background: var(--over); border-color: var(--over); color: #fff; }
+body.over .bar .soft { color: inherit; }
+body.over #terminal { box-shadow: inset 0 0 0 3px var(--over); }
+body.over #terminal > * { opacity: .65; }
+#over { text-transform: uppercase; margin-right: .5rem; }
