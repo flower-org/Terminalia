@@ -17,7 +17,15 @@
     <span id="status" class="soft" role="status">Loading</span>
   </header>
   <div class="bar">
-    <button id="play" type="button" disabled>Play</button>
+    <button id="play" class="icon" type="button" title="Play" aria-label="Play" disabled>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2l10 6-10 6z"/></svg>
+    </button>
+    <button id="back" class="icon" type="button" title="Previous change" aria-label="Previous change" disabled>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h2v12H2zM14 2v12L5 8z"/></svg>
+    </button>
+    <button id="forward" class="icon" type="button" title="Next change" aria-label="Next change" disabled>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12 2h2v12h-2zM2 2l9 6-9 6z"/></svg>
+    </button>
     <input id="position" class="grow" type="range" min="0" value="0" step="any" aria-label="Position" disabled>
     <select id="speed" aria-label="Speed" style="width: auto">
       <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option>

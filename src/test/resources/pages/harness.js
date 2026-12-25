@@ -44,7 +44,7 @@ const requests = [];
 function fetchStub(url, { method }) {
   return new Promise((done) => {
     const answer = (status, body) =>
-      done(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
+      done(new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
     requests.push({ method, path: url.slice('/api/v1'.length), answer });
   });
 }
@@ -59,6 +59,8 @@ const until = async (what, condition) => {
 };
 
 const page = {
+  /** All text written to the terminal since it was last reset. */
+  screen: '',
   sleep,
   until,
   text: (id) => document.getElementById(id).textContent,
@@ -76,6 +78,23 @@ const page = {
   connection: (previous) => until('a connection', () => Socket.all[Socket.all.indexOf(previous) + 1]),
 };
 
+async function useRealTerminal() {
+  await new Promise((done, failed) => {
+    document.head.append(Object.assign(document.createElement('script'), { src: '/test/xterm.js', onload: done, onerror: failed }));
+  });
+  page.written = 0;
+  window.Terminal = class extends window.Terminal {
+    constructor(options) {
+      super(options);
+      page.terminal = this;
+    }
+    write(data, done) {
+      page.written += data.length;
+      super.write(data, done);
+    }
+  };
+}
+
 async function runOne() {
   window.WebSocket = Socket;
   window.fetch = fetchStub;
@@ -85,10 +104,14 @@ async function runOne() {
     rows = 24;
     loadAddon() {}
     open() {}
-    reset() {}
+    reset() {
+      page.screen = '';
+    }
+    resize() {}
     focus() {}
     write(data, done) {
-      done();
+      if (typeof data === 'string') page.screen += data;
+      done?.();
     }
     onData(typed) {
       page.type = typed;
@@ -96,11 +119,16 @@ async function runOne() {
     onBinary() {}
     onResize() {}
   };
+  if (name.startsWith('xterm')) await useRealTerminal();
   window.FitAddon = { FitAddon: class { fit() {} } };
   // Its own await may need the check's answers
-  import(window.location.pathname.startsWith('/terminals/') ? '/terminal.js' : '/index.js');
+  const path = window.location.pathname;
+  import(path === '/' ? '/index.js' : path.startsWith('/terminals/') ? '/terminal.js' : '/replay.js');
   await checks[name](page);
 }
+
+/** The page for each check, by the start of its name. */
+const PATHS = { list: '/', terminal: '/terminals/1', replay: '/recordings/1', xterm: '/recordings/1' };
 
 async function runAll() {
   const failed = await Promise.all(
@@ -110,7 +138,7 @@ async function runAll() {
           const frame = document.createElement('iframe');
           window.addEventListener('message', ({ source, data }) => source === frame.contentWindow && done(data));
           setTimeout(() => done(`${check}: no result`), 20000);
-          frame.src = `${check.startsWith('terminal') ? '/terminals/1' : '/'}?check=${encodeURIComponent(check)}`;
+          frame.src = `${PATHS[check.split(':')[0]]}?check=${encodeURIComponent(check)}`;
           document.body.append(frame);
         }),
     ),

@@ -18,14 +18,17 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 
 /** The real pages and scripts in Firefox, with a simulated gateway: the checks are in test/resources/pages/pages.js. */
 class PagesTest {
   private static final Path PAGES = Path.of("src/main/resources/static");
   private static final Path CHECKS = Path.of("src/test/resources/pages");
 
-  /** All that's served, besides the two pages. */
-  private static final Set<String> FILES = Set.of("/index.js", "/terminal.js", "/input.js", "/api.js", "/style.css");
+  /** All that's served, besides the pages. */
+  private static final Set<String> FILES =
+      Set.of("/index.js", "/terminal.js", "/replay.js", "/input.js", "/api.js", "/style.css");
   private static final Set<String> CHECK_FILES = Set.of("/test/harness.js", "/test/pages.js");
 
   @Test
@@ -87,12 +90,20 @@ class PagesTest {
     if (path.equals("/test/all.html")) {
       return "<!DOCTYPE html><body><script type=module src=/test/harness.js></script>".getBytes(StandardCharsets.UTF_8);
     }
-    if (path.equals("/") || path.startsWith("/terminals/")) {
+    if (path.equals("/") || path.startsWith("/terminals/") || path.startsWith("/recordings/")) {
       // The harness loads the page's own script, once it has replaced what that needs
-      String page = Files.readString(PAGES.resolve(path.equals("/") ? "index.html" : "terminal.html"));
+      String file =
+          path.equals("/") ? "index.html" : path.startsWith("/terminals/") ? "terminal.html" : "replay.html";
+      String page = Files.readString(PAGES.resolve(file));
       return page.replaceAll("<script (?!type=\"module\").*?</script>", "")
-          .replaceAll("src=\"/(index|terminal)\\.js\"", "src=\"/test/harness.js\"")
+          .replaceAll("src=\"/(index|terminal|replay)\\.js\"", "src=\"/test/harness.js\"")
           .getBytes(StandardCharsets.UTF_8);
+    }
+    if (path.equals("/test/xterm.js")) {
+      Resource[] found =
+          new PathMatchingResourcePatternResolver()
+              .getResources("classpath*:META-INF/resources/webjars/xterm__xterm/*/lib/xterm.js");
+      return found[0].getContentAsByteArray();
     }
     if (CHECK_FILES.contains(path)) {
       return Files.readAllBytes(CHECKS.resolve(path.substring("/test/".length())));

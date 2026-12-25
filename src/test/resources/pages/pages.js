@@ -31,6 +31,25 @@ const shows = (page, ending) => {
   page.equal(page.text('running').includes('ending'), ending);
 };
 
+/** By default, changes at 1, 10 and 30 seconds, the second in two parts, and the end at 40. */
+const RECORDED = [[1, 'o', 'a'], [10, 'o', 'b'], [10.05, 'o', 'c'], [30, 'o', 'd'], [40, 'o', '']];
+
+async function replay(page, events = RECORDED) {
+  (await page.request('GET', '/recordings/1')).answer(200, { state: 'COMPLETE', durationMillis: 40000 });
+  const lines = [{ version: 2, width: 80, height: 24 }, ...events].map((line) => JSON.stringify(line));
+  (await page.request('GET', '/recordings/1/content')).answer(200, lines.join('\n'));
+  await page.until('the recording', () => !document.getElementById('forward').disabled);
+}
+
+/** Waits until xterm.js shows that as the first line. */
+const line = (page, expected) =>
+  page.until(`"${expected}" on the screen`, () => {
+    const { active } = page.terminal.buffer;
+    return active.getLine(active.baseY).translateToString(true) === expected;
+  });
+
+const click = (id) => document.getElementById(id).click();
+
 export const checks = {
   async 'list: an answer from before End does not undo it'(page) {
     await start(page);
@@ -212,5 +231,159 @@ export const checks = {
     (await page.request('GET', '/terminals/1')).answer(200, running());
     await page.until('the end', () => page.text('over') === 'Disconnected');
     page.equal(page.text('status'), "Still running, but it can't be opened here");
+  },
+
+  async 'replay: steps from change to change'(page) {
+    await replay(page);
+    const steps = [
+      ['forward', 'a', '00:01 / 00:40'],
+      ['forward', 'abc', '00:10 / 00:40'],
+      ['forward', 'abcd', '00:30 / 00:40'],
+      ['forward', 'abcd', '00:40 / 00:40'],
+      ['back', 'abc', '00:10 / 00:40'],
+      ['back', 'a', '00:01 / 00:40'],
+      ['back', '', '00:00 / 00:40'],
+      ['back', '', '00:00 / 00:40'],
+    ];
+    for (const [button, screen, status] of steps) {
+      click(button);
+      page.equal(page.screen, screen);
+      page.equal(page.text('status'), status);
+    }
+  },
+
+  async 'replay: goes on playing after a step'(page) {
+    await replay(page);
+    const play = document.getElementById('play');
+    click('play');
+    click('forward');
+    click('forward');
+    page.equal(page.screen, 'abc');
+    page.equal(play.title, 'Pause');
+    // Not to the change it has only just reached
+    click('back');
+    page.equal(page.screen, 'a');
+    page.equal(play.title, 'Pause');
+    click('play');
+    page.equal(play.title, 'Play');
+  },
+
+  async 'replay: 100 ms is one change, however it is rounded'(page) {
+    await replay(page, [[0, 'o', 'a'], [1, 'o', 'b'], [1.1, 'o', 'c'], [10, 'o', 'd'], [10.1, 'o', 'e'], [10.201, 'o', 'f']]);
+    page.equal(page.screen, 'a');
+    for (const screen of ['abc', 'abcde', 'abcdef']) {
+      click('forward');
+      page.equal(page.screen, screen);
+    }
+    for (const screen of ['abcde', 'abc', 'a', 'a']) {
+      click('back');
+      page.equal(page.screen, screen);
+    }
+  },
+
+  async 'replay: steps past times that go backwards'(page) {
+    await replay(page, [[10, 'o', 'a'], [9, 'o', 'b'], [20, 'o', 'c']]);
+    click('forward');
+    page.equal(page.screen, 'ab');
+    click('forward');
+    page.equal(page.screen, 'abc');
+  },
+
+  async 'replay: steps from inside a change'(page) {
+    await replay(page);
+    const position = document.getElementById('position');
+    const drag = () => {
+      position.value = 10.02;
+      position.dispatchEvent(new Event('input'));
+      page.equal(page.screen, 'ab');
+    };
+    drag();
+    click('forward');
+    page.equal(page.screen, 'abc');
+    drag();
+    click('back');
+    page.equal(page.screen, 'a');
+  },
+
+  async 'replay: steps without any output'(page) {
+    await replay(page, []);
+    click('forward');
+    page.equal(page.text('status'), '00:40 / 00:40');
+    click('back');
+    page.equal(page.text('status'), '00:00 / 00:40');
+  },
+
+  async 'replay: back at 16x skips the last 16 seconds'(page) {
+    await replay(page);
+    document.getElementById('speed').value = '16';
+    click('forward');
+    click('forward');
+    click('forward');
+    click('play');
+    click('back');
+    page.equal(page.screen, 'abc');
+    click('back');
+    page.equal(page.screen, '');
+  },
+
+  async 'replay: back reaches a change from exactly a second ago'(page) {
+    await replay(page, [[1.2, 'o', 'a'], [17.2, 'o', 'b'], [30, 'o', 'c']]);
+    document.getElementById('speed').value = '16';
+    click('forward');
+    click('forward');
+    click('play');
+    click('back');
+    page.equal(page.screen, 'a');
+  },
+
+  async 'xterm: back out of an incomplete control sequence'(page) {
+    await replay(page, [[1, 'o', 'ABC'], [2, 'o', '\x1b[31'], [3, 'o', 'mD']]);
+    click('forward');
+    click('forward');
+    await page.sleep(100);
+    click('back');
+    // The same text was there before
+    await page.sleep(100);
+    await line(page, 'ABC');
+  },
+
+  async 'xterm: back out of an incomplete title'(page) {
+    await replay(page, [[1, 'o', 'ABC'], [2, 'o', '\x1b]0;foo'], [3, 'o', '\x07D']]);
+    click('forward');
+    click('forward');
+    await page.sleep(100);
+    click('back');
+    // The same text was there before
+    await page.sleep(100);
+    await line(page, 'ABC');
+    click('forward');
+    click('forward');
+    await line(page, 'ABCD');
+  },
+
+  async 'xterm: resizes between the output before and after'(page) {
+    await replay(page, [[1, 'o', 'ABC'], [2, 'r', '100x30'], [2.01, 'o', 'D']]);
+    click('forward');
+    click('forward');
+    await line(page, 'ABCD');
+    page.equal(page.terminal.cols, 100);
+    click('back');
+    await line(page, 'ABC');
+    page.equal(page.terminal.cols, 80);
+  },
+
+  async 'xterm: many quick steps do not pile up'(page) {
+    const part = 'x'.repeat(1000) + '\r';
+    const large = Array.from({ length: 1000 }, (_, i) => [1 + i / 100000, 'o', part]);
+    await replay(page, [...large, [2, 'o', '\x1b[2J\x1b[HB'], [3, 'o', 'C']]);
+    for (let i = 0; i < 30; i++) {
+      click('forward');
+      click('forward');
+      click('forward');
+      click('back');
+    }
+    await line(page, 'B');
+    // Once in full, and the batch that was being drawn
+    if (page.written > 2.5e6) throw new Error(`Wrote ${page.written}`);
   },
 };

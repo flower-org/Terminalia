@@ -347,7 +347,7 @@ stateDiagram-v2
 
 ## Recording and replay
 
-Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/): a JSON header followed by one timestamped event per line. It is easy to stream to disk, and existing asciinema tools can play it. The web UI replays recordings through xterm.js with pause, seek and speed controls.
+Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/): a JSON header followed by one timestamped event per line. It is easy to stream to disk, and existing asciinema tools can play it. The web UI replays recordings through xterm.js with pause, seek and speed controls, and steps to the next or previous change, which skip the time when nothing happens.
 
 - Output and resize events are recorded. **Input is not recorded**, because it would capture passwords that are never shown on screen.
 - Output can also contain secrets. Recordings are encrypted with AES-256-GCM and expire after 30 days by default. Users can replay their own; a role with `viewRecordings` can replay everyone's. Each view is audited.
