@@ -1,4 +1,4 @@
-/* Dark everywhere, whatever the system prefers: like the terminals, which have the same colours (api.js) and font */
+/* Dark everywhere, whatever the system prefers: like the terminals, which have the same colours (format.js) and font */
 :root { color-scheme: dark; --page: #101216; --raised: #191d23; --line: #343b45; --soft: #9aa4b5; --text: #e6e9ef;
   --accent: #a3d17f; --on-accent: #10160b; --bad: #ff9a92; --over: #c62828; --mono: ui-monospace, Menlo, Consolas, monospace;
   scrollbar-color: #596273 var(--page); }
@@ -7,12 +7,15 @@
 body { margin: 0; background: var(--page); color: var(--text); font: 14px/1.55 var(--mono); }
 html { background: var(--page); }
 main { max-width: 56rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
-header.page { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
+header.page { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
 h1 { font-size: 1.4rem; margin: 0; }
 /* A cursor, as in a terminal */
 header.page h1::after { content: ""; display: inline-block; width: .55em; height: 1em; margin-left: .3em;
   background: var(--accent); vertical-align: -.12em; }
+#user { margin-left: auto; }
 h2 { font-size: 1rem; margin: 2.25rem 0 .5rem; color: var(--accent); }
+.title { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; margin: 2.25rem 0 .5rem; }
+.title h2 { margin: 0; }
 a { color: var(--accent); }
 .soft { color: var(--soft); }
 .error { color: var(--bad); }

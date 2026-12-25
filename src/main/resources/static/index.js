@@ -190,12 +190,36 @@ function showRunning() {
   byId('running-section').hidden = runningTerminals.length === 0;
 }
 
+/** The files the user has opened here and their tabs, by the tab's hash. It takes its file from here, also when reloaded. */
+window.openedFiles = new Map();
+
+function forgetClosedFiles() {
+  for (const [hash, { tab }] of window.openedFiles) if (tab.closed) window.openedFiles.delete(hash);
+}
+
+byId('open').addEventListener('click', () => byId('file').click());
+byId('file').addEventListener('change', ({ target }) => {
+  const [file] = target.files;
+  if (!file) return;
+  forgetClosedFiles();
+  const hash = `#${crypto.randomUUID()}`;
+  const tab = window.open(`/replay.html${hash}`, '_blank');
+  if (tab) window.openedFiles.set(hash, { file, tab });
+  showError(tab ? null : new Error('The browser blocked the new tab. Allow pop-ups for this page'));
+  // So that the same file can be chosen again
+  target.value = '';
+});
+// Such as when the user comes back from a tab they have closed
+document.addEventListener('visibilitychange', forgetClosedFiles);
+
 function showRecordings(page) {
   // It would close the user's menu
   waiting = byId('recordings').querySelector('details[open]') ? page : null;
   if (waiting) return;
   byId('recordings').replaceChildren(...page.items.map(recordingItem));
-  byId('recordings-section').hidden = page.items.length === 0;
+  if (page.items.length === 0) {
+    byId('recordings').append(element('li', { className: 'soft', textContent: 'No recordings yet.' }));
+  }
   showMore(page.nextCursor);
 }
 

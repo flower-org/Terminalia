@@ -53,7 +53,7 @@ class PagesTest {
               exchange.sendResponseHeaders(204, -1);
               return;
             }
-            byte[] content = content(path);
+            byte[] content = content(path, String.valueOf(exchange.getRequestURI().getQuery()).startsWith("check="));
             exchange.getResponseHeaders().set("Content-Type", path.endsWith(".js") ? "text/javascript" : "text/html");
             exchange.sendResponseHeaders(content.length == 0 ? 404 : 200, content.length == 0 ? -1 : content.length);
             exchange.getResponseBody().write(content);
@@ -87,12 +87,12 @@ class PagesTest {
     }
   }
 
-  /** Empty if there's no such file. */
-  private static byte[] content(String path) throws java.io.IOException {
+  /** Empty if there's no such file. {@code checked} if it's a page that a check runs in. */
+  private static byte[] content(String path, boolean checked) throws java.io.IOException {
     if (path.equals("/test/all.html")) {
       return "<!DOCTYPE html><body><script type=module src=/test/harness.js></script>".getBytes(StandardCharsets.UTF_8);
     }
-    if (path.equals("/") || path.startsWith("/terminals/") || path.startsWith("/recordings/")) {
+    if (path.equals("/") || path.startsWith("/terminals/") || path.startsWith("/recordings/") || checked) {
       // The harness loads the page's own script, once it has replaced what that needs
       String file =
           path.equals("/") ? "index.html" : path.startsWith("/terminals/") ? "terminal.html" : "replay.html";

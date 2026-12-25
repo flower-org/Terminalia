@@ -25,7 +25,7 @@ const base64 = (blob) =>
     reader.readAsDataURL(blob);
   });
 
-/** This page as one file that needs nothing else. Returns what adds a recording to it. */
+/** This page as one file that needs nothing else. Returns what finishes it, with a recording in Base64 or null. */
 async function standalone() {
   const page = new DOMParser().parseFromString(await text('/replay.html'), 'text/html');
   const nonce = crypto.randomUUID();
@@ -56,9 +56,11 @@ async function standalone() {
 
   return (recorded, { problem, duration, title }) => {
     page.title = title;
-    add(page.body, 'script', recorded, {
-      type: 'text/plain', id: 'recording', 'data-duration': duration, ...(problem && { 'data-problem': problem }),
-    });
+    if (recorded !== null) {
+      add(page.body, 'script', recorded, {
+        type: 'text/plain', id: 'recording', 'data-duration': duration, ...(problem && { 'data-problem': problem }),
+      });
+    }
     add(page.body, 'script', player, { type: 'module', nonce });
     return new Blob([`<!DOCTYPE html>\n${page.documentElement.outerHTML}\n`], { type: 'text/html' });
   };
@@ -70,6 +72,29 @@ function save(blob, name) {
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+/** Saves the player without a recording. It has nothing of the gateway's in it, so everyone may. */
+export function savePlayerButton() {
+  const button = element('button', {
+    type: 'button',
+    textContent: 'Save player',
+    title: 'As a web page that plays .cast files in any browser, without the gateway',
+  });
+  button.addEventListener('click', async () => {
+    const pageError = document.getElementById('error');
+    pageError.hidden = true;
+    button.disabled = true;
+    try {
+      save((await standalone())(null, { title: 'Terminalia player' }), 'terminalia-player.html');
+    } catch (error) {
+      pageError.textContent = `Can't save the player: ${error.message}`;
+      pageError.hidden = false;
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
 }
 
 const small = (className, textContent) => element('small', { className, textContent });
@@ -129,7 +154,7 @@ export function downloadMenu(recording) {
       item('html', 'Web page', html),
       small('soft', 'Has the player in it, so it plays in any browser, without the gateway'),
       item('cast', 'Recording only', content),
-      small('soft', 'For asciinema, or Open file in the player'),
+      small('soft', 'For asciinema, or Open cast on the start page'),
       small('warning', "Files aren't encrypted and don't expire. Whoever has one can play it, with anything secret that was on the screen."),
       problem,
     ),

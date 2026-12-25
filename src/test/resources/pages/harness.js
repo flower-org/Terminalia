@@ -1,6 +1,6 @@
 // Stands in for the gateway and xterm.js, and runs one check of pages.js in the page it's loaded in, or all of them,
 // each in a frame of its own, and reports what failed.
-import { checks } from '/test/pages.js';
+import { checks, prepare } from '/test/pages.js';
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const name = new URLSearchParams(window.location.search).get('check');
@@ -126,6 +126,7 @@ async function runOne() {
   };
   if (name.startsWith('xterm')) await useRealTerminal();
   window.FitAddon = { FitAddon: class { fit() {} } };
+  prepare[name]?.();
   // Its own await may need the check's answers
   const path = window.location.pathname;
   import(path === '/' ? '/index.js' : path.startsWith('/terminals/') ? '/terminal.js' : '/replay.js');
@@ -133,7 +134,7 @@ async function runOne() {
 }
 
 /** The page for each check, by the start of its name. */
-const PATHS = { list: '/', terminal: '/terminals/1', replay: '/recordings/1', xterm: '/recordings/1' };
+const PATHS = { list: '/', terminal: '/terminals/1', replay: '/recordings/1', xterm: '/recordings/1', player: '/replay.html' };
 
 async function runAll() {
   const failed = await Promise.all(

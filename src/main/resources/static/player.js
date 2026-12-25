@@ -270,6 +270,7 @@ export function load(text, { name = 'Recording', problem = null, durationMillis 
   // More than any recording has, so it starts over
   drawn = Infinity;
   next = 0;
+  byId('open').classList.remove('main');
   if (!terminal.element) terminal.open(byId('terminal'));
   position.max = duration;
   back.disabled = forward.disabled = position.disabled = false;
@@ -278,10 +279,15 @@ export function load(text, { name = 'Recording', problem = null, durationMillis 
   return recording;
 }
 
+/** Without a recording: the user chooses one. */
+export function waitForFile() {
+  document.title = byId('title').textContent = 'Terminalia player';
+  byId('status').textContent = 'Open a .cast file to play it';
+  byId('open').classList.add('main');
+}
+
 byId('open').addEventListener('click', () => byId('file').click());
-byId('file').addEventListener('change', async ({ target }) => {
-  const [file] = target.files;
-  if (!file) return;
+export async function openFile(file) {
   showError(null);
   try {
     const { ended } = load(await file.text(), { name: file.name });
@@ -291,6 +297,10 @@ byId('file').addEventListener('change', async ({ target }) => {
   } catch (error) {
     showError(`Can't open ${file.name}: ${error.message}`);
   }
+}
+
+byId('file').addEventListener('change', async ({ target }) => {
+  if (target.files[0]) await openFile(target.files[0]);
   // So that the same file can be chosen again
   target.value = '';
 });

@@ -50,6 +50,10 @@ Users, roles, tools and permissions are defined in one YAML file; [examples/tool
 
 Passwords and tokens that tools need go in files in `TERMINALIA_SECRETS_DIRECTORY`, and tools refer to them as `{secret:name}`. Terminalia shows `****` where a tool prints one, but can't catch every case, so give secrets only to tools you trust not to reveal them: see [Secrets](docs/DESIGN.md#secrets).
 
+## Playing downloaded recordings
+
+A recording downloaded as a web page plays in any browser. For one downloaded as a `.cast` file, choose *Open cast* on the start page. *Save player* in the tab that opens saves the player as a web page, `terminalia-player.html`, which plays such files without the gateway. So does [asciinema](https://docs.asciinema.org).
+
 ## Settings
 
 Linux is the supported platform for production, with cgroups v2 and a kernel from 5.14 on. On other systems, ending everything a tool has started is best effort.

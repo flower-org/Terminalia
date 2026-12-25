@@ -86,8 +86,8 @@ const downloadButton = (type) => [...document.querySelectorAll('.menu button')].
 const clickDownload = (type) => downloadButton(type).click();
 
 /** Chooses a file, as the user would, and waits until it was read. */
-async function open(page, content, name = 'mine.cast') {
-  const input = document.getElementById('file');
+async function open(page, content, name = 'mine.cast', on = document) {
+  const input = on.getElementById('file');
   const chosen = new DataTransfer();
   chosen.items.add(new File([content], name));
   input.files = chosen.files;
@@ -115,6 +115,13 @@ async function mayDownload(page) {
   (await page.request('GET', '/me')).answer(200, { downloadRecordings: true });
   await page.until('the menu', () => !hidden('download'));
 }
+
+/** What has to be there before the page starts, by check. */
+export const prepare = {
+  'player: plays the file chosen on the start page'() {
+    window.opener = { openedFiles: new Map([['', { file: new File([asciicast(RECORDED)], 'chosen.cast') }]]) };
+  },
+};
 
 export const checks = {
   async 'list: an answer from before End does not undo it'(page) {
@@ -678,7 +685,7 @@ export const checks = {
     clickDownload('cast');
     (await page.request('GET', '/recordings/r1/download')).answer(200, 'content');
     page.equal((await page.until('the file', () => files[0])).name, 'echo_2026-01-02T03-04-05.cast');
-    await page.until('the new list', () => hidden('recordings-section'));
+    await page.until('the new list', () => page.text('recordings') === 'No recordings yet.');
 
     refresh();
     await show([{ ...recordings, state: 'COMPLETE' }]);
@@ -877,5 +884,72 @@ export const checks = {
     await open(page, asciicast([[0, 'o', 'X'], [5, 'o', '']], { width: 60, height: 10 }));
     await line(page, 'X');
     page.equal(page.terminal.cols, 60);
+  },
+
+  async 'list: opens a file in a new tab'(page) {
+    await start(page);
+    const opened = [];
+    const tabs = [];
+    window.open = (url) => {
+      opened.push(url);
+      tabs.push({ closed: false });
+      return tabs.at(-1);
+    };
+    await open(page, 'content');
+    await open(page, 'other');
+    page.equal(opened.length, 2);
+    page.equal(opened[0].startsWith('/replay.html#') && opened[0] !== opened[1], true);
+    page.equal(await window.openedFiles.get(opened[0].slice('/replay.html'.length)).file.text(), 'content');
+    // Kept only as long as its tab is open
+    tabs[0].closed = true;
+    refresh();
+    page.equal([...window.openedFiles.keys()].join(), opened[1].slice('/replay.html'.length));
+    page.equal(hidden('error'), true);
+    window.open = () => null;
+    await open(page, 'content');
+    page.equal(page.text('error').startsWith('The browser blocked the new tab'), true);
+    page.equal(window.openedFiles.size, 1);
+  },
+
+  async 'player: plays the file chosen on the start page'(page) {
+    await page.until('the file', () => page.text('status') === '00:00 / 00:40');
+    page.equal(page.text('title'), 'chosen.cast');
+    click('forward');
+    page.equal(page.screen, 'a');
+    page.equal(page.waiting('GET', '/'), false);
+  },
+
+  async 'player: plays a file without a recording first'(page) {
+    await page.until('the player', () => page.text('status') === 'Open a .cast file to play it');
+    page.equal(document.getElementById('forward').disabled, true);
+    await open(page, 'hello');
+    page.equal(page.text('error').startsWith("Can't open mine.cast"), true);
+    page.equal(document.getElementById('forward').disabled, true);
+    await open(page, asciicast(RECORDED));
+    page.equal(hidden('error'), true);
+    page.equal(page.text('status'), '00:00 / 00:40');
+    click('forward');
+    page.equal(page.screen, 'a');
+    // It has asked the gateway for nothing
+    page.equal(page.waiting('GET', '/'), false);
+  },
+
+  async 'player: can be saved, and then plays files by itself'(page) {
+    const files = saved();
+    const button = await page.until('the button', () =>
+      [...document.querySelectorAll('button')].find((b) => b.textContent === 'Save player'));
+    button.click();
+    const file = await page.until('the file', () => files[0]);
+    page.equal(file.name, 'terminalia-player.html');
+    const frame = document.createElement('iframe');
+    frame.src = file.url;
+    document.body.append(frame);
+    const shown = (id) => frame.contentDocument.getElementById(id);
+    await page.until('the player', () => shown('status')?.textContent === 'Open a .cast file to play it');
+    page.equal(shown('error').hidden, true);
+    await open(page, asciicast(RECORDED), 'mine.cast', frame.contentDocument);
+    page.equal(shown('title').textContent, 'mine.cast');
+    shown('forward').click();
+    page.equal(shown('status').textContent, '00:01 / 00:40');
   },
 };

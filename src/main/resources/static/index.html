@@ -10,7 +10,11 @@
 </head>
 <body>
 <main>
-  <header class="page"><h1>Terminalia</h1><span id="user" class="soft"></span></header>
+  <header class="page">
+    <h1>Terminalia</h1>
+    <span id="user" class="soft"></span>
+  </header>
+  <input id="file" type="file" accept=".cast" hidden>
   <p id="error" class="error" role="alert" hidden></p>
   <section>
     <h2>Tools</h2>
@@ -20,8 +24,11 @@
     <h2>Running terminals</h2>
     <ul id="running" class="list"></ul>
   </section>
-  <section id="recordings-section" hidden>
-    <h2>Recordings</h2>
+  <section>
+    <div class="title">
+      <h2>Recordings</h2>
+      <button id="open" class="main" type="button" title="Play a .cast file from your disk. It isn't uploaded">Open cast</button>
+    </div>
     <ul id="recordings" class="list"></ul>
     <p><button id="more" type="button" hidden>Show more</button></p>
   </section>
