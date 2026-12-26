@@ -226,6 +226,7 @@ class GatewayIT {
         new ArrayList<>(
             List.of(
                 "server.port=0",
+                "terminalia.identity.admin=alice@example.com",
                 "terminalia.database.hosts=" + env("HOST", ""),
                 "terminalia.database.name=" + env("DATABASE", "terminalia"),
                 "terminalia.database.user=" + env("USER", "terminalia"),
@@ -1354,6 +1355,95 @@ class GatewayIT {
     }
   }
 
+  /** Each request looks it up. It gives no other rights, and nor does the setting. */
+  @Test
+  void rolesMakeAdmins() throws Exception {
+    try {
+      String without = withReviewers(REVIEWERS);
+      String with = without.replace("  support:\n", "  support:\n    admin: true\n");
+      assertNotEquals(without, with);
+      importTools(without);
+      assertFalse(get(bob, "/me").get("admin").asBoolean());
+      String hers = record(alice, "c-tool", "{}");
+      String running = launch(alice, "b-direct", "{}");
+      String tools = get(bob, "/tools").toString();
+      assertActions("none", hers);
+
+      String summary = importTools(with);
+      assertTrue(summary.endsWith(". Roles whose users are now admins: support"), summary);
+      assertTrue(get(bob, "/me").get("admin").asBoolean());
+      assertActions("none", hers);
+      assertEquals(tools, get(bob, "/tools").toString());
+      assertEquals(404, send(bob, "GET", "/api/v1/terminals/" + running, null, false).statusCode());
+      assertEquals(404, send(bob, "DELETE", "/api/v1/terminals/" + running, null, true).statusCode());
+      assertFalse(importTools(with).contains("admins"));
+
+      // The role is still there, but he isn't in it any more
+      importTools(with.replace("displayName: Bob, roles: [", "displayName: Bob, roles: [] } #"));
+      assertFalse(get(bob, "/me").get("admin").asBoolean());
+      importTools(with);
+      assertTrue(get(bob, "/me").get("admin").asBoolean());
+      summary = importTools(without);
+      assertTrue(summary.endsWith(". Roles whose users are no longer admins: support"), summary);
+      assertFalse(get(bob, "/me").get("admin").asBoolean());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** Alice, in the settings of these tests. An import that forgets or disables her can't lock everyone out. */
+  @Test
+  void theAdminOfTheSettingsCanAlwaysSignIn() throws Exception {
+    Database database = context.getBean(Database.class);
+    String id = get(alice, "/me").get("id").asString();
+    try {
+      assertTrue(get(alice, "/me").get("admin").asBoolean());
+      for (String file :
+          List.of(
+              tools.replace("displayName: Alice,", "displayName: Alice, enabled: false,"),
+              tools.replaceAll("(?m)^ *- \\{ certIdentity: alice@example.com.*\n", ""))) {
+        assertNotEquals(tools, file);
+        // Directly, as if the import didn't have the setting
+        importTools(file);
+        assertEquals(List.of("0"), strings("SELECT CAST(enabled AS CHAR) FROM users WHERE id = ?", id));
+        JsonNode me = get(alice, "/me");
+        assertEquals(id, me.get("id").asString());
+        assertTrue(me.get("admin").asBoolean());
+        assertEquals(Set.of(), context.getBean(UserStore.class).disabled(Set.of(id)).join());
+        assertEquals(Set.of(id), new UserStore(database, null).disabled(Set.of(id)).join());
+        assertFalse(new UserStore(database, null).byIdentity("alice@example.com").join().orElseThrow().enabled());
+      }
+      // Without any role, so she can't launch or see anything more
+      assertEquals(0, get(alice, "/me").get("roles").size());
+      assertEquals(0, get(alice, "/tools").get("items").size());
+
+      // The command has the setting
+      String missing = tools.replaceAll("(?m)^ *- \\{ certIdentity: alice@example.com.*\n", "");
+      assertEquals("0", load(database, missing, "alice@example.com").get(0));
+      assertEquals(List.of("1"), strings("SELECT CAST(enabled AS CHAR) FROM users WHERE id = ?", id));
+      String disabled = tools.replace("displayName: Alice,", "displayName: Alice, enabled: false,");
+      List<String> refused = load(database, disabled, "alice@example.com");
+      assertEquals("1", refused.get(0));
+      assertTrue(refused.get(1).contains("Nothing was imported: user alice@example.com can't be disabled"), refused.get(1));
+      assertEquals(List.of("1"), strings("SELECT CAST(enabled AS CHAR) FROM users WHERE id = ?", id));
+
+      // Even the longest ones fit, whose names don't
+      for (int length : List.of(256, 512)) {
+        String identity = "spiffe://" + "😀".repeat(length - 9);
+        List<String> added = load(database, tools, identity);
+        assertEquals("0", added.get(0), added.get(1));
+        assertTrue(new UserStore(database, identity).byIdentity(identity).join().orElseThrow().admin());
+      }
+
+      // Exactly as in the certificate, though the database finds these equal
+      assertTrue(new UserStore(database, null).byIdentity("alice@example.com ").join().isEmpty());
+      assertFalse(new UserStore(database, "alice@example.com ").byIdentity("alice@example.com").join().orElseThrow().admin());
+      importTools(tools);
+    } finally {
+      importTools(tools);
+    }
+  }
+
   @Test
   void aFilterNeverDecidesAboutRights() throws Exception {
     try {
@@ -2309,7 +2399,7 @@ class GatewayIT {
       var recordings = new Recordings(expiring);
       try (var manager =
           new TerminalManager(
-              config, new ToolStore(database), new UserStore(database), store, new Audit(database), recordings, worker,
+              config, new ToolStore(database), new UserStore(database, null), store, new Audit(database), recordings, worker,
               worker)) {
         manager.start();
         var launches = List.of(manager.launch(user, "leaky", Map.of(), 80, 24), manager.launch(user, "leaky", Map.of(), 80, 24));
@@ -2389,7 +2479,7 @@ class GatewayIT {
       var recordings = new Recordings(files, wrapper);
       try (var manager =
           new TerminalManager(
-              config, new ToolStore(database), new UserStore(database), store, new Audit(database), recordings, workers,
+              config, new ToolStore(database), new UserStore(database, null), store, new Audit(database), recordings, workers,
               launchers)) {
         manager.start();
         test.run(manager, new TerminalManager.User(userId, false, new Audit.Actor(userId, null, null)), store);
@@ -2728,9 +2818,13 @@ class GatewayIT {
   }
 
   private static List<String> load(Database database, String yaml) {
+    return load(database, yaml, null);
+  }
+
+  private static List<String> load(Database database, String yaml, @Nullable String admin) {
     var out = new java.io.ByteArrayOutputStream();
     var print = new java.io.PrintStream(out, true, StandardCharsets.UTF_8);
-    int code = ImportCommand.load(database, ImportFile.parse(yaml), print, print);
+    int code = ImportCommand.load(database, ImportFile.parse(yaml), admin, print, print);
     return List.of(String.valueOf(code), out.toString(StandardCharsets.UTF_8));
   }
 
@@ -2836,7 +2930,7 @@ class GatewayIT {
       var held =
           other.transaction(
               c ->
-                  c.query("INSERT INTO roles VALUES ('held', NULL, 0)").execute()
+                  c.query("INSERT INTO roles (id, manage_terminals, admin) VALUES ('held', 0, 0)").execute()
                       .compose(
                           x -> {
                             holding.countDown();
@@ -2938,12 +3032,12 @@ class GatewayIT {
     strings("UPDATE schema_version SET version = version + 1000");
     try {
       for (boolean create : new boolean[] {false, true}) {
-        assertTrue(refused(database, create).contains("has version 1004 of the tables"));
+        assertTrue(refused(database, create).contains("has version 1005 of the tables"));
       }
       Path output = directory.resolve("refused.log");
       assertEquals(1, runGateway(output));
       String said = Files.readString(output);
-      assertTrue(said.contains("has version 1004 of the tables"), said);
+      assertTrue(said.contains("has version 1005 of the tables"), said);
       assertEquals(claim, strings(claimed));
     } finally {
       strings("UPDATE schema_version SET version = version - 1000");

@@ -69,6 +69,7 @@ Linux is the supported platform for production, with cgroups v2 and a kernel fro
 All settings, with their defaults, are in [TerminaliaProperties](src/main/java/com/terminalia/TerminaliaProperties.java). In production:
 
 - Give the import its own database account. The gateway's needs no write access to `schema_version`, `users`, `roles`, `user_roles`, `scopes`, `tools` or `role_permissions`, and only `SELECT` and `INSERT` on `audit_events`.
+- Name yourself in `TERMINALIA_IDENTITY_ADMIN`, as in your certificate, for the gateway and for the import. You can then always sign in as an admin, whatever has been imported. See [Admins](docs/DESIGN.md#admins).
 - With systemd, set `Delegate=yes` in the gateway's unit, and `TERMINALIA_LOCAL_REQUIRECGROUPS=true`. Otherwise some of what a tool starts can keep running after its terminal has ended: see [Terminals](docs/DESIGN.md#terminal-lifecycle).
 - Leave `TERMINALIA_LOCAL_ALLOWGATEWAYACCOUNT` off, and allow the tools' accounts in `sudoers`.
 - On a Galera cluster, list its members in `TERMINALIA_DATABASE_HOSTS` and set `TERMINALIA_DATABASE_GALERA=true`.

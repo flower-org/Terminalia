@@ -349,13 +349,18 @@ components:
   schemas:
     CurrentUser:
       type: object
-      required: [id, displayName, roles, certificateExpiresAt]
+      required: [id, displayName, roles, admin, certificateExpiresAt]
       properties:
         id: { type: string }
         displayName: { type: string }
         roles:
           type: array
           items: { type: string }
+        admin:
+          type: boolean
+          description: >
+            Whether the user administers Terminalia. That alone gives no rights to
+            tools, terminals or recordings.
         certificateExpiresAt: { type: string, format: date-time }
 
     ToolId:

@@ -9,6 +9,7 @@ import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletionException;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -43,15 +44,19 @@ final class ImportCommand {
         System.err.println("Nothing was imported: " + e.getCause());
         return 1;
       }
-      return load(database, file, System.out, System.err);
+      return load(
+          database, file, context.getBean(TerminaliaProperties.class).identity().admin(), System.out, System.err);
     }
   }
 
   /** Returns the exit code: 1 if nothing was changed, 3 if that isn't known. */
-  static int load(Database database, ImportFile file, PrintStream out, PrintStream err) {
+  static int load(Database database, ImportFile file, @Nullable String admin, PrintStream out, PrintStream err) {
     try {
-      out.println("Imported " + new ToolStore(database).replaceAll(file).join());
+      out.println("Imported " + new ToolStore(database).replaceAll(file.withAdmin(admin)).join());
       return 0;
+    } catch (ImportFile.InvalidFileException e) {
+      err.println("Nothing was imported: " + e.getMessage());
+      return 1;
     } catch (CompletionException e) {
       if (e.getCause() instanceof CommitOutcomeUnknownException) {
         err.println(

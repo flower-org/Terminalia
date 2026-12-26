@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -56,7 +57,8 @@ public record ImportFile(
   public record Role(
       String id,
       @Nullable String description,
-      boolean manageTerminals) {}
+      boolean manageTerminals,
+      boolean admin) {}
 
   public record User(String certIdentity, String displayName, List<String> roles, boolean enabled) {}
 
@@ -93,6 +95,7 @@ public record ImportFile(
   private record RawRole(
       @Nullable String description,
       @Nullable Boolean manageTerminals,
+      @Nullable Boolean admin,
       @Nullable List<RawAccess> access) {}
 
   private record RawAccess(
@@ -252,6 +255,57 @@ public record ImportFile(
   private static final Pattern MEMORY = Pattern.compile("[0-9]{1,12}[bkmg]?");
   private static final Pattern MOUNT = Pattern.compile("/[^:,\\p{Cntrl}]*");
 
+  /** As many characters as the database's columns have. */
+  private static final int MAX_IDENTITY = 512;
+
+  private static final int MAX_NAME = 255;
+
+  /** As the database counts, which isn't how Java does. */
+  private static int length(String text) {
+    return text.codePointCount(0, text.length());
+  }
+
+  /**
+   * What's wrong with the identity of a user, or null. The database finds two equal that differ only in the spaces at the
+   * end, so one could keep the other out.
+   */
+  public static @Nullable String identityProblem(String identity) {
+    if (identity.isBlank()) {
+      return "is missing";
+    }
+    if (!identity.equals(identity.strip())) {
+      return "begins or ends with a space";
+    }
+    return length(identity) > MAX_IDENTITY ? "has more than " + MAX_IDENTITY + " characters" : null;
+  }
+
+  /** What a user is called who has no name. */
+  private static String nameOf(String identity) {
+    return length(identity) <= MAX_NAME
+        ? identity
+        : identity.substring(0, identity.offsetByCodePoints(0, MAX_NAME - 1)) + "…";
+  }
+
+  /**
+   * With the user that the settings name as an admin, if there's one, who may be missing in the file. They can sign in
+   * whatever it says, so it mustn't look as if it disabled them.
+   */
+  public ImportFile withAdmin(@Nullable String identity) {
+    Optional<User> listed = users.stream().filter(user -> user.certIdentity().equals(identity)).findFirst();
+    if (listed.isPresent() && !listed.get().enabled()) {
+      throw new InvalidFileException(
+          List.of(
+              "user " + identity + " can't be disabled, as the settings name them as an admin"
+                  + " (terminalia.identity.admin). Change that first"));
+    }
+    if (identity == null || listed.isPresent()) {
+      return this;
+    }
+    List<User> all = new ArrayList<>(users);
+    all.add(new User(identity, nameOf(identity), List.of(), true));
+    return new ImportFile(roles, all, zones, tools, paths, permissions);
+  }
+
   public static ImportFile parse(String yaml) {
     refuseReferences(yaml);
     // A key without a value could be a mistake. As if it weren't there, it could allow more: "enabled:", "pattern:"
@@ -340,20 +394,25 @@ public record ImportFile(
                 matching(id, ID, "role id");
                 roles.add(
                     role == null
-                        ? new Role(id, null, false)
-                        : new Role(id, role.description(), or(role.manageTerminals(), false)));
+                        ? new Role(id, null, false, false)
+                        : new Role(
+                            id, role.description(), or(role.manageTerminals(), false), or(role.admin(), false)));
               });
       Set<String> roleIds = roles.stream().map(Role::id).collect(Collectors.toSet());
 
       List<User> users = new ArrayList<>();
       for (RawUser user : or(raw.users(), List.<RawUser>of())) {
         String identity = or(user.certIdentity(), "");
-        require(!identity.isBlank() && identity.length() <= 512, "a user's certIdentity is missing or too long");
+        String problem = identityProblem(identity);
+        require(problem == null, "user " + identity + ": certIdentity " + problem);
         require(
             user.displayName() == null || !user.displayName().isBlank(), "user " + identity + ": displayName is empty");
+        require(
+            length(or(user.displayName(), "")) <= MAX_NAME,
+            "user " + identity + ": displayName has more than " + MAX_NAME + " characters");
         List<String> userRoles = or(user.roles(), List.<String>of()).stream().distinct().toList();
         userRoles.forEach(r -> require(roleIds.contains(r), "user " + identity + ": no role " + r));
-        users.add(new User(identity, or(user.displayName(), identity), userRoles, or(user.enabled(), true)));
+        users.add(new User(identity, or(user.displayName(), nameOf(identity)), userRoles, or(user.enabled(), true)));
       }
       unique(users, User::certIdentity, "user");
 

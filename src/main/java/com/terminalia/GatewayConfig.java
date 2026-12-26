@@ -15,6 +15,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -22,6 +24,8 @@ import org.springframework.context.annotation.DependsOn;
 
 @Configuration
 public class GatewayConfig {
+  private static final Logger LOGGER = LogManager.getLogger(GatewayConfig.class);
+
   /** Less than there is between a claim's deadline and its expiry, with its renewal interval taken off. */
   private static final long STOP_MILLIS = 20_000;
 
@@ -72,8 +76,13 @@ public class GatewayConfig {
   }
 
   @Bean
-  UserStore userStore(Database database) {
-    return new UserStore(database);
+  UserStore userStore(TerminaliaProperties config, Database database) {
+    String admin = config.identity().admin();
+    UserStore users = new UserStore(database, admin);
+    if (admin != null && users.byIdentity(admin).join().isEmpty()) {
+      LOGGER.warn("The admin in the settings, {}, can't sign in yet. Import the tools file with the same setting", admin);
+    }
+    return users;
   }
 
   @Bean

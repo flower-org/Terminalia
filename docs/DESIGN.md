@@ -194,6 +194,16 @@ What a role allows is decided for each role on its own:
 
 The start page, the preview and the launch all use the same code for this, `Access`. So does everything that has to do with recordings.
 
+### Admins
+
+**Admins** will administer Terminalia in the browser: first delete recordings, later manage tools and users. Being an admin gives no right to launch tools, to see or end others' terminals, or to replay or download recordings. Those need a role, as for everyone else.
+
+- **A role with `admin: true` makes its users admins.** It is looked up with every request, like all rights, so a change counts at once. The import names the roles that begin or stop to do this, and so does the audit log.
+- **The settings can name one more admin**, `terminalia.identity.admin`, as in their certificate. They can always sign in and are always an admin, even if an import has left them out, disabled them or deleted their role. So there is a way back after a mistake.
+- **The import needs the same setting.** It adds that user if the file does not have them, without any roles, and refuses a file that disables them. The gateway never writes users: if the user is not in the database yet, it says so in its log at the start.
+- **An identity cannot begin or end with a space**, neither in the settings nor in the file, and has at most 512 characters. The database ignores spaces at the end, so another user could otherwise take the place of this admin.
+- **To remove this admin, change the setting and restart the gateway.** Disabling the user in the file is not enough.
+
 Tools and roles are stored in the database. In the first version an administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction. Admin screens can come later. The format:
 
 ```yaml
@@ -518,6 +528,7 @@ erDiagram
         varchar id PK "such as support or dba"
         varchar description
         boolean manage_terminals "may end everyone's"
+        boolean admin "its users are admins"
     }
     scopes {
         varchar id PK "such as zone:clickhouse, system:clickhouse/recovery or tool:verify-backup"

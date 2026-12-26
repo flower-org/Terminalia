@@ -3,9 +3,13 @@ package com.terminalia.tool;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.terminalia.TerminaliaProperties;
+import com.terminalia.TerminaliaProperties.SanType;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +35,7 @@ class ImportFileTest {
         support:
           description: Support
           manageTerminals: false
+          admin: false
           access:
             - { zone: a, system: s, launch: allow, ownRecordings: replay, othersRecordings: download }
             - { tool: t, launch: allow, limits: { count: { min: 2, max: 5 }, service: [billing] } }
@@ -302,5 +307,68 @@ class ImportFileTest {
     assertEquals(Map.of("LEVEL", "8080"), tool.env());
     assertEquals(List.of("billing", "15", "true"), tool.params().get(2).values());
     assertEquals("512", Objects.requireNonNull(file.tools().get(1).container()).memory());
+  }
+
+  @Test
+  void hasTheAdminOfTheSettings() {
+    ImportFile file = ImportFile.parse(FILE);
+    assertEquals(file, file.withAdmin(null));
+    ImportFile with = file.withAdmin("sam@example.com");
+    assertEquals(new ImportFile.User("sam@example.com", "sam@example.com", List.of(), true), with.users().get(1));
+    assertEquals(2, with.users().size());
+    assertEquals(with, with.withAdmin("sam@example.com"));
+    // The file disables Bob
+    var refused = assertThrows(ImportFile.InvalidFileException.class, () -> file.withAdmin("CN=bob"));
+    assertTrue(String.valueOf(refused.getMessage()).contains("CN=bob can't be disabled"), refused.getMessage());
+    assertTrue(ImportFile.parse(FILE.replace("manageTerminals: false\n    admin: false", "admin: true")).roles().get(0).admin());
+  }
+
+  /** The database ignores spaces at the end, so such a user would keep the one without them out. */
+  @ParameterizedTest
+  @ValueSource(strings = {"sam@example.com ", " sam@example.com", "sam@example.com\t", "sam@example.com\n", " "})
+  void refusesIdentitiesWithSpacesAround(String identity) {
+    String yaml = FILE.replace("certIdentity: CN=bob", "certIdentity: " + quoted(identity));
+    var refused = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(yaml));
+    assertTrue(String.valueOf(refused.getMessage()).contains("certIdentity"), refused.getMessage());
+    var setting = assertThrows(IllegalArgumentException.class, () -> new TerminaliaProperties.Identity(SanType.EMAIL, identity));
+    assertTrue(String.valueOf(setting.getMessage()).startsWith("terminalia.identity.admin"), setting.getMessage());
+  }
+
+  /** Counted as the database does: an emoji is one character there, and two in Java. */
+  @ParameterizedTest
+  @ValueSource(strings = {"x", "😀"})
+  void identitiesCanBeLongerThanNames(String character) {
+    for (int length : List.of(255, 256, 512)) {
+      String identity = character.repeat(length);
+      String name = length == 255 ? identity : character.repeat(254) + "…";
+      assertEquals(identity, new TerminaliaProperties.Identity(SanType.EMAIL, identity).admin());
+      assertEquals(
+          new ImportFile.User(identity, name, List.of(), true),
+          ImportFile.parse(FILE).withAdmin(identity).users().get(1));
+      // The parser can fail on an emoji at the end of its buffer
+      if (character.equals("x")) {
+        ImportFile.User listed =
+            ImportFile.parse(FILE.replace("CN=bob, displayName: Bob", identity)).users().get(0);
+        assertEquals(new ImportFile.User(identity, name, List.of("support"), false), listed);
+      }
+    }
+    String tooLong = character.repeat(513);
+    assertThrows(IllegalArgumentException.class, () -> new TerminaliaProperties.Identity(SanType.EMAIL, tooLong));
+  }
+
+  @Test
+  void refusesWhatIsTooLongForTheDatabase() {
+    for (String yaml :
+        List.of(
+            FILE.replace("CN=bob", "x".repeat(513)), FILE.replace("displayName: Bob", "displayName: " + "x".repeat(256)))) {
+      var refused = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(yaml));
+      assertTrue(String.valueOf(refused.getMessage()).contains("has more than"), refused.getMessage());
+    }
+    // Set, but to nothing
+    assertNull(new TerminaliaProperties.Identity(SanType.EMAIL, "").admin());
+  }
+
+  private static String quoted(String text) {
+    return '"' + text.replace("\t", "\\t").replace("\n", "\\n") + '"';
   }
 }

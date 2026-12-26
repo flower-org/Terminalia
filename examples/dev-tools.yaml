@@ -21,8 +21,9 @@ roles:
       - { zone: clickhouse, ownRecordings: download, othersRecordings: download }
       - { zone: mysql, ownRecordings: download, othersRecordings: download }
   admin:
-    description: Ends everyone's terminals
+    description: Administers Terminalia, and ends everyone's terminals
     manageTerminals: true
+    admin: true
     access:
       - { zone: this-machine, launch: allow }
       - { zone: examples, launch: allow }

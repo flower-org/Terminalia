@@ -21,7 +21,9 @@ CREATE TABLE roles (
   id                VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
   description       VARCHAR(255) CHARACTER SET utf8mb4 NULL,
   -- May terminate everyone's terminals, not only their own
-  manage_terminals  BOOLEAN      NOT NULL
+  manage_terminals  BOOLEAN      NOT NULL,
+  -- Whether its users are admins. That gives no rights to tools, terminals or recordings
+  admin             BOOLEAN      NOT NULL
 ) ENGINE = InnoDB;
 
 CREATE TABLE user_roles (
@@ -181,4 +183,4 @@ CREATE TABLE audit_events (
 ) ENGINE = InnoDB;
 
 -- As in com.terminalia.db.Database
-INSERT INTO schema_version (version) VALUES (4);
+INSERT INTO schema_version (version) VALUES (5);

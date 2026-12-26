@@ -117,6 +117,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
                 user.user().id(),
                 user.user().displayName(),
                 new ArrayList<>(user.user().roles()),
+                user.user().admin(),
                 user.certExpiresAt().atOffset(ZoneOffset.UTC))));
   }
 

@@ -1,5 +1,6 @@
 package com.terminalia;
 
+import com.terminalia.tool.ImportFile;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -21,8 +22,23 @@ public record TerminaliaProperties(
 
   public enum SanType { EMAIL, URI }
 
-  /** Which Subject Alternative Name entry names the user. */
-  public record Identity(@DefaultValue("EMAIL") SanType sanType) {}
+  /**
+   * Who users are.
+   *
+   * @param sanType which Subject Alternative Name entry of a certificate names the user
+   * @param admin the identity of a user who is always an admin and can always sign in, whatever an import says. It's as
+   *     in the user's certificate. The import adds the user if the file doesn't have them
+   */
+  public record Identity(@DefaultValue("EMAIL") SanType sanType, @Nullable String admin) {
+    public Identity {
+      // An environment variable can be set, but to nothing
+      admin = admin == null || admin.isEmpty() ? null : admin;
+      String problem = admin == null ? null : ImportFile.identityProblem(admin);
+      if (problem != null) {
+        throw new IllegalArgumentException("terminalia.identity.admin " + problem + ": \"" + admin + "\"");
+      }
+    }
+  }
 
   /**
    * The database.

@@ -25,6 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
@@ -356,6 +357,7 @@ public final class ToolStore {
     private final SqlClient db;
     private final ImportFile file;
     private int changedTools;
+    private final Set<String> adminsBefore = new TreeSet<>();
 
     Import(SqlConnection db, ImportFile file) {
       this.db = db;
@@ -377,6 +379,8 @@ public final class ToolStore {
     Future<String> run() {
       // One import at a time. A lock on the scopes isn't enough: the first import finds none to lock
       return run("SELECT version FROM schema_version FOR UPDATE")
+          .compose(x -> run("SELECT id FROM roles WHERE admin = 1"))
+          .onSuccess(rows -> rows.forEach(row -> adminsBefore.add(row.getString(0))))
           .compose(x -> run("SELECT id, parent_id, retired, own_replay FROM scopes FOR UPDATE"))
           .compose(this::replace);
     }
@@ -415,8 +419,8 @@ public final class ToolStore {
           .compose(x -> run("DELETE FROM user_roles"))
           .compose(x -> run("DELETE FROM roles"))
           .compose(x -> each(file.roles(), r -> run(
-              "INSERT INTO roles (id, description, manage_terminals) VALUES (?, ?, ?)",
-              r.id(), r.description(), r.manageTerminals())))
+              "INSERT INTO roles (id, description, manage_terminals, admin) VALUES (?, ?, ?, ?)",
+              r.id(), r.description(), r.manageTerminals(), r.admin())))
           .compose(x -> users())
           .compose(x -> run("UPDATE scopes SET retired = 1"))
           .compose(x -> each(scopes, s -> run(
@@ -489,6 +493,8 @@ public final class ToolStore {
 
     private String summary(
         Map<String, StoredScope> stored, Set<String> active, List<String> dropped, List<Permission> kept) {
+      Set<String> admins =
+          file.roles().stream().filter(ImportFile.Role::admin).map(ImportFile.Role::id).collect(Collectors.toSet());
       List<String> retired = new ArrayList<>();
       List<String> back = new ArrayList<>();
       stored.forEach(
@@ -516,11 +522,17 @@ public final class ToolStore {
               "%d roles, %d users, %d zones, %d tools (%d new or changed), %d permissions",
               file.roles().size(), file.users().size(), file.zones().size(), file.tools().size(), changedTools,
               file.permissions().size())
+          + named("Roles whose users are now admins", without(admins, adminsBefore))
+          + named("Roles whose users are no longer admins", without(adminsBefore, admins))
           + named("Dropped permissions of what's back, as the file doesn't have them", dropped)
           + named("All users may now replay their own recordings, also earlier ones, in", ownReplay)
           + named("Retired", retired)
           + named("Back again", back)
           + named("Kept permissions of what's retired", keptNow);
+    }
+
+    private static List<String> without(Set<String> ids, Set<String> others) {
+      return ids.stream().filter(id -> !others.contains(id)).sorted().toList();
     }
 
     private static String named(String what, List<String> ids) {
