@@ -5,11 +5,10 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -76,24 +75,30 @@ final class EncryptedFile {
   }
 
   static final class Writer implements RecordingFile {
-    private final RandomAccessFile out;
+    private final FileChannel out;
     private final SecretKeySpec key;
     private long chunk;
     private long size;
 
-    Writer(Path path, byte[] masterKey) throws IOException {
-      Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+    /** Closes the file if this fails. A thread that writes must never be interrupted: that closes it as well. */
+    Writer(FileChannel out, byte[] masterKey) throws IOException {
+      this.out = out;
       byte[] salt = new byte[SALT_BYTES];
       new SecureRandom().nextBytes(salt);
-      key = fileKey(masterKey, salt);
-      out = new RandomAccessFile(path.toFile(), "rw");
       try {
-        out.write(salt);
+        key = fileKey(masterKey, salt);
+        write(ByteBuffer.wrap(salt));
       } catch (IOException e) {
         out.close();
         throw e;
       }
       size = SALT_BYTES;
+    }
+
+    private void write(ByteBuffer bytes) throws IOException {
+      while (bytes.hasRemaining()) {
+        out.write(bytes);
+      }
     }
 
     @Override
@@ -106,14 +111,14 @@ final class EncryptedFile {
         } catch (GeneralSecurityException e) {
           throw new IOException(e);
         }
-        out.write(ByteBuffer.allocate(4 + encrypted.length).putInt(encrypted.length).put(encrypted).array());
+        write(ByteBuffer.allocate(4 + encrypted.length).putInt(encrypted.length).put(encrypted).flip());
         size += 4 + encrypted.length;
       }
     }
 
     @Override
     public void sync() throws IOException {
-      out.getFD().sync();
+      out.force(true);
     }
 
     @Override

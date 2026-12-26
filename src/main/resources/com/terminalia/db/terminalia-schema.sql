@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS terminals (
   state               VARCHAR(16)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   termination_reason  VARCHAR(32)  CHARACTER SET ascii COLLATE ascii_bin NULL,
   exit_code           INT          NULL,
+  -- Whether recording started, which stays known when the recording is gone. NULL until the tool has started
+  recorded            BOOLEAN      NULL,
   created_at          DATETIME(3)  NOT NULL,
   ended_at            DATETIME(3)  NULL,
   KEY idx_user_created (user_id, created_at, id),

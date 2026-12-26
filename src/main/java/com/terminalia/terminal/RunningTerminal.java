@@ -572,7 +572,7 @@ final class RunningTerminal {
     }
   }
 
-  /** Called every second or so: enforces the limits, and writes what's recorded to disk. */
+  /** Called every second or so: enforces the limits. It never waits for the disk with the recordings. */
   void tick(com.terminalia.TerminaliaProperties.Terminals limits) {
     TerminationReason due = null;
     boolean kill = false;
@@ -599,6 +599,10 @@ final class RunningTerminal {
     if (due != null) {
       terminate(due);
     }
+  }
+
+  /** Called every second or so: writes what's recorded to disk, which may block. */
+  void flushRecording() {
     record(Recorder::flush);
   }
 

@@ -46,6 +46,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -61,7 +62,8 @@ import org.springframework.http.HttpStatus;
  *
  * <p>Tasks on the executors never wait for the database: its results are completed on one of them, so with all of its
  * threads waiting, nothing would ever continue. Starting a tool may block for long, e.g. for an SSH host that doesn't
- * answer, so that has an executor of its own.
+ * answer, so that has an executor of its own. So has the recordings' disk, which may stall: the timer and the shared
+ * executor go on enforcing limits then, so they never touch it.
  */
 public final class TerminalManager implements AutoCloseable {
   private static final Logger LOGGER = LogManager.getLogger(TerminalManager.class);
@@ -85,7 +87,10 @@ public final class TerminalManager implements AutoCloseable {
   final Map<Tool.Backend, TerminalBackend> backends = new EnumMap<>(Tool.Backend.class);
   private final PodmanBackend podman;
   private final SshBackend ssh;
-  private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "terminal-timer"));
+  final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "terminal-timer"));
+  /** One thread writes what's recorded, while the other may be deleting what has expired. */
+  private final ScheduledThreadPoolExecutor disk =
+      new ScheduledThreadPoolExecutor(2, r -> daemon(r, "recordings-disk"));
 
   /** By id: the running ones, and those that ended a moment ago, for a client that's about to attach. */
   final Map<String, RunningTerminal> terminals = new ConcurrentHashMap<>();
@@ -98,6 +103,9 @@ public final class TerminalManager implements AutoCloseable {
 
   // Guarded by itself
   private final Map<String, Integer> slots = new HashMap<>();
+  /** The id of the directory that the recordings are in. Null if that could not be decided at the start. */
+  private volatile @Nullable String recordingStorage;
+
   private volatile boolean started;
   private volatile boolean closing;
   /** Shutting down has waited long enough: whatever still runs, or starts only now, is killed. */
@@ -164,6 +172,7 @@ public final class TerminalManager implements AutoCloseable {
     unused = timer.scheduleWithFixedDelay(guarded(this::endThoseOfDisabledUsers), 5, 5, TimeUnit.SECONDS);
     unused = timer.scheduleWithFixedDelay(guarded(this::startDeletingExpiredRecordings), 1, 60, TimeUnit.MINUTES);
     unused = timer.scheduleWithFixedDelay(guarded(this::startEndingUnknown), 5, 5, TimeUnit.MINUTES);
+    unused = disk.scheduleWithFixedDelay(guarded(this::flushRecordings), 1, 1, TimeUnit.SECONDS);
   }
 
   private CompletableFuture<Void> recoverRecordings(List<String> ids) {
@@ -311,7 +320,7 @@ public final class TerminalManager implements AutoCloseable {
         .thenCompose(
             running ->
                 // Written before the threads start, so the row's end can't be written first
-                saves.save("the start of terminal " + id, () -> store.started(id))
+                saves.save("the start of terminal " + id, () -> store.started(id, running.recorder() != null))
                     .thenApply(
                         ignored -> {
                           running.start();
@@ -341,8 +350,13 @@ public final class TerminalManager implements AutoCloseable {
             () -> {
               // It holds the command and its secrets, and the limits don't count it any more
               launchExecutor.remove(task);
+              releaseSlot(info.userId());
+              if (info.recordingId() != null) {
+                // It has no file yet, so the disk isn't needed
+                forgetRecording(info.recordingId());
+              }
               var unused =
-                  endCancelled(startup, info, null)
+                  endCancelled(startup, info)
                       .whenComplete((ignored, error) -> result.completeExceptionally(cancelled()));
             });
     if (queued) {
@@ -355,13 +369,9 @@ public final class TerminalManager implements AutoCloseable {
     return result;
   }
 
-  /** Cleans up after a start that was cancelled before there was a tool. */
-  private CompletableFuture<Void> endCancelled(Startup startup, NewTerminal info, @Nullable Recorder recorder) {
+  /** Saves the end of a start that was cancelled before there was a tool. */
+  private CompletableFuture<Void> endCancelled(Startup startup, NewTerminal info) {
     TerminationReason reason = java.util.Objects.requireNonNull(startup.reason());
-    releaseSlot(info.userId());
-    if (info.recordingId() != null) {
-      discardRecording(info, recorder);
-    }
     Audit.Event event =
         new Audit.Event(
             Audit.Type.END, Outcome.ALLOWED, Actor.GATEWAY, info.id(), info.toolId(),
@@ -383,20 +393,27 @@ public final class TerminalManager implements AutoCloseable {
   private RunningTerminal start(
       Startup startup, NewTerminal info, Tool tool, CommandResolver.Resolved command, int cols, int rows) {
     Recorder recorder = null;
+    boolean unrecordable = false;
     String recordingId = info.recordingId();
     try {
       if (recordingId != null) {
         try {
-          recorder = recordings.start(recordingId, tool.name(), cols, rows);
+          recorder = recordings.start(recordingId, recordingStorage, tool.name(), cols, rows);
         } catch (IOException e) {
           if (tool.recording() == Tool.Recording.REQUIRED) {
+            unrecordable = true;
             throw e;
           }
-          LOGGER.error("Recording {} failed to start", info.id(), e);
+          LOGGER.error("Terminal {} isn't recorded", info.id(), e);
           deleteFile(recordingId);
-          RecordingEnd nothing = new RecordingEnd(RecordingState.FAILED, RecordingProblem.NOT_STARTED, 0, 0);
+          Audit.Event event =
+              new Audit.Event(
+                  Audit.Type.RECORD, Outcome.FAILED, Actor.GATEWAY, info.id(), tool.id(), "Not recorded: " + e);
+          Instant now = Instant.now();
           var unused =
-              saves.save("the state of recording " + recordingId, () -> store.recordingEnded(recordingId, nothing));
+              saves.save(
+                  "that terminal " + info.id() + " isn't recorded",
+                  () -> store.recordingNotStarted(recordingId, event, now));
         }
       }
       TerminalBackend backend = java.util.Objects.requireNonNull(backends.get(tool.backend()));
@@ -419,25 +436,25 @@ public final class TerminalManager implements AutoCloseable {
       return running;
     } catch (IOException | RuntimeException e) {
       startup.finish();
+      releaseSlot(info.userId());
+      if (recordingId != null) {
+        discardRecording(recordingId, recorder);
+      }
       if (startup.reason() != null) {
         LOGGER.debug("Start of terminal {} was cancelled", info.id());
-        var unused = endCancelled(startup, info, recorder);
+        var unused = endCancelled(startup, info);
         throw cancelled();
       }
       // The message may quote the command. Its cause isn't logged, as it can't be masked
       String message = command.masker().mask(String.valueOf(e));
       LOGGER.error("Tool {} failed to start: {}", tool.id(), message);
-      releaseSlot(info.userId());
-      if (info.recordingId() != null) {
-        discardRecording(info, recorder);
-      }
       Audit.Event event =
           new Audit.Event(Audit.Type.END, Outcome.FAILED, Actor.GATEWAY, info.id(), tool.id(), message);
       var unused =
           saves.saveEnd(new TerminalEnd(info.id(), TerminalState.FAILED, null, null, Instant.now(), null, null, event));
       // Only now, so endUnknown() always finds it in one of them
       starting.remove(info.id());
-      throw startFailed();
+      throw unrecordable ? cannotBeRecorded() : startFailed();
     }
   }
 
@@ -445,8 +462,14 @@ public final class TerminalManager implements AutoCloseable {
     return new ApiException(HttpStatus.BAD_GATEWAY, "start_failed", "The tool could not be started");
   }
 
-  private void discardRecording(NewTerminal info, @Nullable Recorder recorder) {
-    String id = java.util.Objects.requireNonNull(info.recordingId());
+  private static ApiException cannotBeRecorded() {
+    return new ApiException(
+        HttpStatus.SERVICE_UNAVAILABLE, "recording_unavailable",
+        "This tool has to be recorded, but recordings can't be saved at the moment. Please tell an administrator");
+  }
+
+  /** The row goes only if the file certainly has. Otherwise both expire like those of any other recording. */
+  private void discardRecording(String id, @Nullable Recorder recorder) {
     if (recorder != null) {
       try {
         recorder.close();
@@ -454,15 +477,25 @@ public final class TerminalManager implements AutoCloseable {
         LOGGER.warn("Couldn't close recording {}", id, e);
       }
     }
-    deleteFile(id);
+    if (deleteFile(id)) {
+      forgetRecording(id);
+    } else {
+      RecordingEnd nothing = new RecordingEnd(RecordingState.FAILED, RecordingProblem.NOT_STARTED, 0, 0);
+      var unused = saves.save("the state of recording " + id, () -> store.recordingEnded(id, nothing));
+    }
+  }
+
+  private void forgetRecording(String id) {
     var unused = saves.save("that recording " + id + " is gone", () -> store.deleteRecording(id));
   }
 
-  private void deleteFile(String recordingId) {
+  private boolean deleteFile(String recordingId) {
     try {
-      recordings.discard(recordingId);
+      recordings.delete(recordingId, recordingStorage);
+      return true;
     } catch (IOException e) {
       LOGGER.warn("Couldn't delete recording {}", recordingId, e);
+      return false;
     }
   }
 
@@ -529,6 +562,10 @@ public final class TerminalManager implements AutoCloseable {
     terminals.values().forEach(t -> executor.execute(() -> t.tick(config.terminals())));
   }
 
+  private void flushRecordings() {
+    terminals.values().forEach(RunningTerminal::flushRecording);
+  }
+
   private List<RunningTerminal> running() {
     return terminals.values().stream().filter(t -> t.endedAt() == null).toList();
   }
@@ -562,21 +599,24 @@ public final class TerminalManager implements AutoCloseable {
     startups.forEach(s -> s.cancel(why));
   }
 
-  private void startDeletingExpiredRecordings() {
+  void startDeletingExpiredRecordings() {
     var unused = deleteExpiredRecordings();
   }
 
   /** The first start decides which directory the recordings are in. */
   private void findRecordingStorage() {
-    Optional<String> storageId = store.recordingStorage().join();
-    if (storageId.isPresent()) {
-      isRecordingStorage(storageId.get());
+    String storageId = store.recordingStorage().join().orElse(null);
+    if (storageId != null) {
+      recordingStorage = storageId;
+      isRecordingStorage(storageId);
       return;
     }
     try {
-      store.setRecordingStorage(recordings.markStorage()).join();
+      String marked = recordings.markStorage();
+      store.setRecordingStorage(marked).join();
+      recordingStorage = marked;
     } catch (IOException e) {
-      LOGGER.error("The recordings directory can't be marked. Recordings won't expire until a start can do it", e);
+      LOGGER.error("The recordings directory can't be marked. Nothing can be recorded until a start can do it", e);
     }
   }
 
@@ -588,22 +628,23 @@ public final class TerminalManager implements AutoCloseable {
       }
       LOGGER.error(
           "The recordings directory isn't the one with this database's recordings. Is its disk mounted?"
-              + " Recordings don't expire until it's back");
+              + " Until it's back, nothing can be recorded, and recordings don't expire");
     } catch (IOException e) {
-      LOGGER.error("The recordings directory can't be read. Recordings don't expire until it can", e);
+      LOGGER.error(
+          "The recordings directory can't be read. Until it can, nothing can be recorded, and recordings don't expire",
+          e);
     }
     return false;
   }
 
   /** Deletes recordings that have expired, one after the other. Runs every hour. */
   public CompletableFuture<Void> deleteExpiredRecordings() {
-    return store
-        .recordingStorage()
-        .thenCompose(
-            storageId ->
-                storageId.isPresent() && isRecordingStorage(storageId.get())
-                    ? deleteExpiredRecordings(storageId.get())
-                    : CompletableFuture.completedFuture(null))
+    String storageId = recordingStorage;
+    if (storageId == null) {
+      return CompletableFuture.completedFuture(null);
+    }
+    return CompletableFuture.supplyAsync(() -> isRecordingStorage(storageId), disk)
+        .thenCompose(there -> there ? deleteExpiredRecordings(storageId) : CompletableFuture.completedFuture(null))
         .exceptionally(
             error -> {
               LOGGER.warn("Couldn't look for expired recordings", error);
@@ -618,7 +659,7 @@ public final class TerminalManager implements AutoCloseable {
             ids -> {
               CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
               for (String id : ids) {
-                done = done.thenCompose(ignored -> deleteExpiredRecording(id, storageId));
+                done = done.thenComposeAsync(ignored -> deleteExpiredRecording(id, storageId), disk);
               }
               return done;
             });
@@ -685,7 +726,7 @@ public final class TerminalManager implements AutoCloseable {
     if (cancelled != null && stored.endedAt() == null) {
       return new TerminalRow(
           stored.id(), stored.userId(), stored.toolId(), stored.toolName(), stored.state(), cancelled, null,
-          stored.createdAt(), null, stored.recordingId());
+          stored.createdAt(), null, stored.recordingId(), stored.recorded());
     }
     TerminalEnd end = saves.end(stored.id());
     if (end == null) {
@@ -694,7 +735,7 @@ public final class TerminalManager implements AutoCloseable {
     boolean replayable = end.recording() != null && end.recording().state() != RecordingState.FAILED;
     return new TerminalRow(
         stored.id(), stored.userId(), stored.toolId(), stored.toolName(), end.state(), end.reason(), end.exitCode(),
-        stored.createdAt(), Database.utc(end.endedAt()), replayable ? stored.recordingId() : null);
+        stored.createdAt(), Database.utc(end.endedAt()), replayable ? stored.recordingId() : null, stored.recorded());
   }
 
   private static TerminalRow row(RunningTerminal t) {
@@ -703,7 +744,7 @@ public final class TerminalManager implements AutoCloseable {
     return new TerminalRow(
         info.id(), info.userId(), info.toolId(), info.toolName(), t.state(), t.reason(),
         t.exitCode(), Database.utc(info.createdAt()), endedAt == null ? null : Database.utc(endedAt),
-        t.recorder() == null ? null : info.recordingId());
+        t.recorder() == null ? null : info.recordingId(), t.recorder() != null);
   }
 
   /** Asks the terminal to end, also if it's still starting, and returns without waiting for that. */
@@ -753,6 +794,9 @@ public final class TerminalManager implements AutoCloseable {
       closing = true;
     }
     timer.shutdownNow();
+    // Without interrupting it: that would close the file it's writing to
+    disk.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    disk.shutdown();
     cancelStarts(s -> true, TerminationReason.GATEWAY_RESTART);
     running().forEach(t -> t.terminate(TerminationReason.GATEWAY_RESTART));
     long deadline = System.nanoTime() + config.terminals().killDelay().toNanos();

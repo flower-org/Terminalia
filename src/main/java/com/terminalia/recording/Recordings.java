@@ -9,15 +9,19 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.SecureDirectoryStream;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.UUID;
@@ -33,6 +37,9 @@ public final class Recordings {
 
   /** Tells this directory from an empty one that is there while its disk is not mounted. */
   private static final String MARKER = "storage-id";
+
+  private static final FileAttribute<?> ONLY_OWN =
+      PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
 
   private final Path directory;
   private final byte[] key;
@@ -58,12 +65,39 @@ public final class Recordings {
     return directory.resolve(UUID.fromString(id) + ".cast.enc");
   }
 
-  public Recorder start(String id, String title, int cols, int rows) throws IOException {
-    RecordingFile file = wrapper.apply(new EncryptedFile.Writer(path(id), key));
+  /**
+   * Creates the recording's file.
+   *
+   * @param storageId the id of the directory it belongs in, or null if that isn't known
+   * @throws IOException also if this isn't that directory. Nothing is written to another one
+   */
+  public Recorder start(String id, @Nullable String storageId, String title, int cols, int rows) throws IOException {
+    RecordingFile file = wrapper.apply(new EncryptedFile.Writer(create(id, storageId), key));
     try {
       return new Recorder(file, title, cols, rows);
     } catch (IOException | RuntimeException e) {
       file.close();
+      throw e;
+    }
+  }
+
+  private FileChannel create(String id, @Nullable String storageId) throws IOException {
+    Set<OpenOption> options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    try (DirectoryStream<Path> opened = Files.newDirectoryStream(directory)) {
+      if (opened instanceof SecureDirectoryStream<Path> same) {
+        check(storageId, storageId(same));
+        return (FileChannel) same.newByteChannel(path(id).getFileName(), options, ONLY_OWN);
+      }
+    }
+    // Not on Linux
+    check(storageId, storageId());
+    FileChannel file = FileChannel.open(path(id), options, ONLY_OWN);
+    try {
+      check(storageId, storageId());
+      return file;
+    } catch (IOException e) {
+      file.close();
+      Files.deleteIfExists(path(id));
       throw e;
     }
   }
@@ -125,6 +159,11 @@ public final class Recordings {
     return storageId(() -> Files.newByteChannel(directory.resolve(MARKER)));
   }
 
+  /** Of the directory that's open, whatever is mounted or unmounted meanwhile. */
+  private @Nullable String storageId(SecureDirectoryStream<Path> opened) throws IOException {
+    return storageId(() -> opened.newByteChannel(Path.of(MARKER), Set.of(StandardOpenOption.READ)));
+  }
+
   private interface Opening {
     ReadableByteChannel open() throws IOException;
   }
@@ -152,17 +191,16 @@ public final class Recordings {
   }
 
   /**
-   * Deletes a recording that may be old.
+   * Deletes the recording's file.
    *
-   * @param storageId the id of the directory it's in. If this isn't that one, a missing file doesn't mean that it's
-   *     deleted: it may be back once the disk is mounted
+   * @param storageId the id of the directory it's in, or null if that isn't known. If this isn't that one, a missing
+   *     file doesn't mean that it's deleted: it may be back once the disk is mounted
    * @throws IOException if it may still exist
    */
-  public void delete(String id, String storageId) throws IOException {
+  public void delete(String id, @Nullable String storageId) throws IOException {
     try (DirectoryStream<Path> opened = Files.newDirectoryStream(directory)) {
       if (opened instanceof SecureDirectoryStream<Path> same) {
-        // Both in the directory that's open, whatever is mounted or unmounted meanwhile
-        check(storageId, storageId(() -> same.newByteChannel(Path.of(MARKER), Set.of(StandardOpenOption.READ))));
+        check(storageId, storageId(same));
         try {
           same.deleteFile(path(id).getFileName());
         } catch (NoSuchFileException e) {
@@ -178,14 +216,10 @@ public final class Recordings {
     }
   }
 
-  private void check(String expected, @Nullable String storageId) throws IOException {
-    if (!expected.equals(storageId)) {
-      throw new IOException(directory + " isn't the directory with this recording. Its disk may not be mounted");
+  private void check(@Nullable String expected, @Nullable String storageId) throws IOException {
+    if (expected == null || !expected.equals(storageId)) {
+      throw new IOException(
+          directory + " isn't the directory for this database's recordings. Its disk may not be mounted");
     }
-  }
-
-  /** Deletes the recording of a launch that has just failed. */
-  public void discard(String id) throws IOException {
-    Files.deleteIfExists(path(id));
   }
 }

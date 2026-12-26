@@ -296,6 +296,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     result.setTerminationReason(row.reason());
     String recordingId = row.recordingId();
     result.setRecordingId(recordingId == null ? null : UUID.fromString(recordingId));
+    result.setRecorded(row.recorded());
     return result;
   }
 

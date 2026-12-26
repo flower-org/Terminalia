@@ -411,7 +411,8 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 - A recording is downloaded as an asciicast file (`.cast`), or as a web page (`.html`) that has the recording, the player and xterm.js in it. The browser puts that page together. It works without the gateway and connects to nothing: its content security policy forbids it.
 - The player, also the downloaded one, opens `.cast` files from the user's disk. They are not uploaded. *Open cast* on the start page does so in a new tab, for every user, and the gateway is not involved. The player can be saved there as a web page without a recording. **Recordings are untrusted input**, as a tool can print anything: the page has its recording in Base64, so nothing in it can become HTML or a script. That makes it a third larger.
 - Opened files that do not have the end marker described below are shown with a note that their end may be missing.
-- Each tool sets `recording`: `required` (the default) ends the terminal if recording fails, `best_effort` continues, and `off` does not record.
+- Each tool sets `recording`: `required` (the default), `best_effort` or `off`. If recording cannot start, a `required` tool is not started, and a `best_effort` one runs without. If it fails later, a `required` one is ended, and a `best_effort` one goes on.
+- **The terminal page says *Not recorded* if a session is not**, also to users who may not replay recordings. The API has that as `recorded`, which stays known after the recording has expired. Starting a `best_effort` tool without a recording is audited.
 
 **A recording is shown as complete only if it was finished without an error.** It has one of these states:
 
@@ -432,7 +433,7 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 
 ## Audit
 
-The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recording views and downloads, also refused ones, and tool and permission changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
+The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recordings that could not start, recording views and downloads, also refused ones, and tool and permission changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
 
 ## Data model
 
@@ -494,6 +495,7 @@ erDiagram
         varchar state
         varchar termination_reason "null unless terminated"
         int exit_code "null unless exited"
+        boolean recorded "whether recording started, null until the tool has"
         datetime created_at
         datetime ended_at "null while running"
     }
@@ -538,7 +540,11 @@ Rules for the tables:
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
 - **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.
 - **Expired recordings** lose both the file and the row. The terminal and its audit entries remain.
-- **Recordings expire only if their directory is the right one.** The first start puts a `storage-id` file there, and its id into the database. If the file is missing or has another id, the disk may not be mounted. Then nothing is deleted, as a missing recording could come back, and the log says so. If the directory is lost for good, delete the row in `recording_storage` and restart the gateway: it accepts the directory it has then.
+- **Recordings are created and deleted only in the right directory.** The first start puts a `storage-id` file there, and its id into the database. If the file is missing or has another id, the disk may not be mounted. Then nothing can be recorded, as that would go to the wrong place, and nothing expires, as a missing recording could come back. The log says so. Once the directory is back, both work again without a restart.
+- The id is checked in the same open directory that the file is then created in or deleted from, so it does not matter if the disk goes in between.
+- If a launch fails and its recording cannot be deleted, the row stays, as `FAILED`, and both expire later.
+- **A disk that stalls does not stop supervision.** Recordings are flushed and deleted on threads of their own, so limits are still enforced, disabled users' terminals are still ended, and database writes are still repeated. A tool that is being recorded is ended too, but its terminal stays unfinished until the disk answers. Launches of recorded tools wait for the disk.
+- If the directory is lost for good, delete the row in `recording_storage` and restart the gateway: it accepts the directory it has then.
 - **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
 
 ### Transactions on Galera

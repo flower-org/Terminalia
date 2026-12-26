@@ -191,9 +191,11 @@ end.addEventListener('click', async () => {
 });
 
 get(`/terminals/${id}`)
-  .then(({ toolName, terminationReason }) => {
+  .then(({ toolName, terminationReason, recorded }) => {
     document.title = toolName;
     document.getElementById('title').textContent = toolName;
+    // Not known isn't the same: the tool may still be starting
+    document.getElementById('unrecorded').hidden = recorded !== false;
     if (!terminationReason || finished) return;
     setEnding(true);
     status.textContent = 'Ending';

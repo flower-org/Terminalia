@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
@@ -35,6 +36,7 @@ import tools.jackson.databind.JsonNode;
 class RecordingsTest {
   @TempDir Path directory;
   private Recordings recordings;
+  private String storage;
   private final String id = UUID.randomUUID().toString();
 
   private Recordings with(int keyByte) throws IOException {
@@ -50,6 +52,7 @@ class RecordingsTest {
   @BeforeEach
   void open() throws IOException {
     recordings = with(1);
+    storage = recordings.markStorage();
   }
 
   private String read() throws IOException {
@@ -64,9 +67,7 @@ class RecordingsTest {
 
   @Test
   void deletesNothingInAnotherDirectory() throws IOException {
-    recordings.start(id, "tool", 80, 24).finish();
-    assertNull(recordings.storageId());
-    String storage = recordings.markStorage();
+    recordings.start(id, storage, "tool", 80, 24).finish();
     assertEquals(storage, recordings.markStorage());
     assertEquals(storage, with(1).storageId());
 
@@ -87,24 +88,52 @@ class RecordingsTest {
     recordings.delete(id, storage);
   }
 
-  /** The marker is a pipe here, so that the disk can go just after it has been opened, and before it's read. */
   @Test
-  void noticesThatTheDiskGoesWhileDeleting() throws Exception {
-    recordings.start(id, "tool", 80, 24).finish();
+  void recordsNothingInAnotherDirectory() throws IOException {
+    Path marker = directory.resolve("storage-id");
+    for (String other : List.of("", "damaged", UUID.randomUUID().toString())) {
+      Files.writeString(marker, other);
+      assertThrows(IOException.class, () -> recordings.start(id, storage, "tool", 80, 24), other);
+    }
+    Files.delete(marker);
+    assertNull(recordings.storageId());
+    assertThrows(IOException.class, () -> recordings.start(id, storage, "tool", 80, 24));
+    // Nor if it isn't known which one is right
+    assertThrows(IOException.class, () -> recordings.start(id, null, "tool", 80, 24));
+    try (var files = Files.list(directory)) {
+      assertEquals(List.of(), files.toList());
+    }
+
+    Files.writeString(marker, storage);
+    assertEquals(RecordingState.COMPLETE, recordings.start(id, storage, "tool", 80, 24).finish().state());
+    assertEquals(
+        PosixFilePermissions.fromString("rw-------"),
+        Files.getPosixFilePermissions(directory.resolve(id + ".cast.enc")));
+  }
+
+  private interface Use {
+    void of(Recordings recordings) throws IOException;
+  }
+
+  /**
+   * Has the disk go while {@code use} runs: the marker is a pipe, so that's just after it has been opened, and before
+   * it's read. The disk's content is in "disk" then, and "mounted" is empty. Returns whether {@code use} succeeded.
+   */
+  private boolean whileTheDiskGoes(Use use) throws Exception {
     Path disk = Files.createDirectory(directory.resolve("disk"));
-    Path mounted = directory.resolve("mounted");
-    Files.createDirectory(mounted);
-    Files.move(directory.resolve(id + ".cast.enc"), mounted.resolve(id + ".cast.enc"));
+    Path mounted = Files.createDirectory(directory.resolve("mounted"));
+    Path file = directory.resolve(id + ".cast.enc");
+    if (Files.exists(file)) {
+      Files.move(file, mounted.resolve(file.getFileName()));
+    }
     Path marker = mounted.resolve("storage-id");
     assertEquals(0, new ProcessBuilder("mkfifo", marker.toString()).start().waitFor());
     var there = new Recordings(new TerminaliaProperties.Recordings(mounted, config(1).key(), Duration.ofDays(1)));
-
-    String storage = UUID.randomUUID().toString();
-    var deleted =
+    var succeeded =
         CompletableFuture.supplyAsync(
             () -> {
               try {
-                there.delete(id, storage);
+                use.of(there);
                 return true;
               } catch (IOException e) {
                 return false;
@@ -116,13 +145,29 @@ class RecordingsTest {
       Files.createDirectory(mounted);
       pipe.write(storage.getBytes(StandardCharsets.UTF_8));
     }
+    return succeeded.get(10, TimeUnit.SECONDS);
+  }
+
+  @Test
+  void noticesThatTheDiskGoesWhileDeleting() throws Exception {
+    recordings.start(id, storage, "tool", 80, 24).finish();
+    boolean deleted = whileTheDiskGoes(there -> there.delete(id, storage));
     // Either is fine, but not to say that it's deleted while it's still on the disk
-    assertEquals(deleted.get(10, TimeUnit.SECONDS), !Files.exists(disk.resolve(id + ".cast.enc")));
+    assertEquals(deleted, !Files.exists(directory.resolve("disk").resolve(id + ".cast.enc")));
+  }
+
+  @Test
+  void neverRecordsBesideTheDiskThatGoes() throws Exception {
+    boolean recorded = whileTheDiskGoes(there -> there.start(id, storage, "tool", 80, 24).finish());
+    assertEquals(recorded, Files.exists(directory.resolve("disk").resolve(id + ".cast.enc")));
+    try (var files = Files.list(directory.resolve("mounted"))) {
+      assertEquals(List.of(), files.toList());
+    }
   }
 
   @Test
   void keepsCharactersSplitAcrossReadsWhole() throws IOException {
-    Recorder recorder = recordings.start(id, "tool", 80, 24);
+    Recorder recorder = recordings.start(id, storage, "tool", 80, 24);
     byte[] text = "a€😀z".getBytes(StandardCharsets.UTF_8);
     for (byte b : text) {
       recorder.output(new byte[] {b}, 1);
@@ -145,7 +190,7 @@ class RecordingsTest {
 
   @Test
   void encryptsAndDetectsChanges() throws IOException {
-    Recorder recorder = recordings.start(id, "tool", 80, 24);
+    Recorder recorder = recordings.start(id, storage, "tool", 80, 24);
     byte[] secret = "secret ".repeat(30_000).getBytes(StandardCharsets.UTF_8);
     recorder.output(secret, secret.length);
     RecordingEnd end = recorder.finish();
@@ -192,7 +237,7 @@ class RecordingsTest {
 
   @Test
   void recoversWhatACrashLeft() throws IOException {
-    Recorder recorder = recordings.start(id, "tool", 80, 24);
+    Recorder recorder = recordings.start(id, storage, "tool", 80, 24);
     assertRecovered(RecordingState.INCOMPLETE, "");
     output(recorder, "first");
     recorder.flush();
@@ -236,7 +281,7 @@ class RecordingsTest {
   })
   void isNeverCompleteAfterAnError(String failing, String kept, RecordingState recovered) throws IOException {
     recordings = new Recordings(config(1), file -> new FailingFile(file, failing));
-    Recorder recorder = recordings.start(id, "tool", 80, 24);
+    Recorder recorder = recordings.start(id, storage, "tool", 80, 24);
     int errors = 0;
     for (String text : List.of("first", "second")) {
       output(recorder, text);

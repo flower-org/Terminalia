@@ -15,6 +15,7 @@ import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
 import com.terminalia.recording.FailingFile;
+import com.terminalia.recording.RecordingFile;
 import com.terminalia.recording.Recordings;
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.terminal.TestBackends;
@@ -23,6 +24,7 @@ import com.terminalia.tool.Tool;
 import io.vertx.sqlclient.Tuple;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -35,11 +37,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -52,6 +57,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 import java.util.function.BooleanSupplier;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -1024,6 +1031,217 @@ class GatewayIT {
     assertEquals(200, send(bob, "GET", "/api/v1/me", null, false).statusCode());
   }
 
+  /** What the marker has while the disk is away: nothing if it's not there. */
+  @ParameterizedTest
+  @ValueSource(strings = {"", "damaged", "00000000-0000-4000-8000-000000000000"})
+  void recordsNothingWhileTheDiskIsAway(String other) throws Exception {
+    Path recordings = context.getBean(TerminaliaProperties.class).recordings().directory();
+    Path storageId = recordings.resolve("storage-id");
+    String right = Files.readString(storageId);
+    Set<Path> before = filesIn(recordings);
+    Files.deleteIfExists(marker);
+    try {
+      if (other.isEmpty()) {
+        Files.delete(storageId);
+      } else {
+        Files.writeString(storageId, other);
+      }
+
+      // Has to be recorded, so it doesn't run. More often than the limit of 3, so each gives its place back
+      for (int i = 0; i < 4; i++) {
+        HttpResponse<String> refused = post(bob, "marker", "{}");
+        assertEquals(503, refused.statusCode(), refused.body());
+        assertTrue(refused.body().contains("recordings can't be saved"), refused.body());
+      }
+      assertFalse(Files.exists(marker));
+      String id = latest("marker");
+      awaitRecording(id, "FAILED");
+      await("its end is saved", () -> state(id).equals("FAILED"));
+      assertFalse(get(bob, "/terminals/" + id).has("recorded"));
+      List<String> why = audited(id, "END");
+      assertEquals(1, why.size());
+      assertTrue(why.get(0).contains(other.equals("damaged") ? "is damaged" : "isn't the directory"), why.get(0));
+
+      // Goes on without
+      HttpResponse<String> unrecorded = post(bob, "casual", "{}");
+      assertEquals(201, unrecorded.statusCode(), unrecorded.body());
+      JsonNode casual = Json.MAPPER.readTree(unrecorded.body());
+      assertFalse(casual.get("recorded").asBoolean());
+      assertFalse(casual.has("recordingId"));
+      String casualId = casual.get("id").asString();
+      awaitRecording(casualId, "FAILED");
+      assertEquals(1, audited(casualId, "RECORD").size());
+      await("it ended", () -> state(casualId).equals("EXITED"));
+      assertFalse(get(bob, "/terminals/" + casualId).get("recorded").asBoolean());
+
+      // Never recorded
+      String off = launch(bob, "script", "{\"word\":\"one\"}");
+      assertFalse(get(bob, "/terminals/" + off).get("recorded").asBoolean());
+      assertEquals(List.of(), audited(off, "RECORD"));
+      terminate(bob, off);
+      Set<Path> after = filesIn(recordings);
+      after.remove(storageId);
+      before.remove(storageId);
+      assertEquals(before, after);
+    } finally {
+      Files.writeString(storageId, right);
+    }
+
+    // It's back, and the gateway hasn't been restarted
+    String id = launch(bob, "marker", "{}");
+    awaitRecording(id, "COMPLETE");
+    assertTrue(Files.exists(fileOf(id)));
+    assertTrue(get(bob, "/terminals/" + id).get("recorded").asBoolean());
+    // That stays known once the recording is gone
+    strings("DELETE FROM recordings WHERE terminal_id = ?", id);
+    assertTrue(get(bob, "/terminals/" + id).get("recorded").asBoolean());
+  }
+
+  /** The details of what failed. */
+  private static List<String> audited(String terminal, String type) {
+    return strings(
+        "SELECT details FROM audit_events WHERE terminal_id = ? AND event_type = ? AND outcome = 'FAILED'", terminal, type);
+  }
+
+  private static Set<Path> filesIn(Path directory) throws IOException {
+    try (var files = Files.list(directory)) {
+      return files.collect(Collectors.toCollection(HashSet::new));
+    }
+  }
+
+  /** Its writes after the header wait until {@code goesOn}, as on a disk that doesn't answer. */
+  private static final class StallingFile implements RecordingFile {
+    private final RecordingFile file;
+    private final CountDownLatch stalled;
+    private final CountDownLatch goesOn;
+    private boolean hasHeader;
+
+    StallingFile(RecordingFile file, CountDownLatch stalled, CountDownLatch goesOn) {
+      this.file = file;
+      this.stalled = stalled;
+      this.goesOn = goesOn;
+    }
+
+    @Override
+    public void write(byte[] data) throws IOException {
+      if (hasHeader) {
+        stalled.countDown();
+        try {
+          goesOn.await();
+        } catch (InterruptedException e) {
+          throw new IOException(e);
+        }
+      }
+      hasHeader = true;
+      file.write(data);
+    }
+
+    @Override
+    public void sync() throws IOException {
+      file.sync();
+    }
+
+    @Override
+    public long size() {
+      return file.size();
+    }
+
+    @Override
+    public void close() throws IOException {
+      file.close();
+    }
+  }
+
+  /** Both reading the marker and writing a recording wait for the disk here, and the others must not wait for them. */
+  @Test
+  void supervisesTerminalsWhileTheDiskStalls() throws Exception {
+    TerminaliaProperties.Recordings config = context.getBean(TerminaliaProperties.class).recordings();
+    Path storageId = config.directory().resolve("storage-id");
+    Path kept = storageId.resolveSibling("storage-id.kept");
+    CountDownLatch stalled = new CountDownLatch(1);
+    CountDownLatch goesOn = new CountDownLatch(1);
+    AtomicInteger files = new AtomicInteger();
+    withManager(
+        config.key(), file -> files.getAndIncrement() == 0 ? new StallingFile(file, stalled, goesOn) : file, 1,
+        (manager, user, store) -> {
+          String waiting = manager.launch(user, "stubborn", Map.of(), 80, 24).get(10, TimeUnit.SECONDS).id();
+          String other = manager.launch(user, "stubborn", Map.of(), 80, 24).get(10, TimeUnit.SECONDS).id();
+          Files.move(storageId, kept);
+          try {
+            // Reading it blocks for as long as nobody writes to it
+            assertEquals(0, new ProcessBuilder("mkfifo", storageId.toString()).start().waitFor());
+            TestBackends.deleteExpiredRecordingsSoon(manager);
+            assertTrue(stalled.await(10, TimeUnit.SECONDS));
+            // Longer than it would take to use up the shared threads, with one more waiting every second
+            Thread.sleep(6000);
+
+            // It ignores that it should end, so the check that runs every second has to kill it
+            manager.terminate(user, other).get(10, TimeUnit.SECONDS);
+            await("the other one is killed", () -> state(other).equals("TERMINATED"));
+
+            // Launches do wait for the disk: the first has the only thread. The next one can still be cancelled
+            var blocked = manager.launch(user, "marker", Map.of(), 80, 24);
+            await("it waits for the disk", () -> launchers.getActiveCount() == 1);
+            var queued = manager.launch(user, "leaky", Map.of(), 80, 24);
+            await("the next one is queued", () -> launchers.getQueue().size() == 1);
+            manager.terminate(user, latest("leaky")).get(5, TimeUnit.SECONDS);
+            assertThrows(ExecutionException.class, () -> queued.get(5, TimeUnit.SECONDS));
+            assertFalse(blocked.isDone());
+          } finally {
+            goesOn.countDown();
+            // Opened for both, so this doesn't wait for a reader
+            try (var pipe = Files.newByteChannel(storageId, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+              pipe.write(ByteBuffer.wrap(Files.readAllBytes(kept)));
+            }
+            Files.move(kept, storageId, StandardCopyOption.REPLACE_EXISTING);
+          }
+          // Nothing of it is lost
+          manager.terminate(user, waiting).get(10, TimeUnit.SECONDS);
+          awaitRecording(waiting, "COMPLETE");
+        });
+  }
+
+  /** Between creating the recording and cleaning up: once writing to it fails, and once starting the tool does. */
+  @ParameterizedTest
+  @CsvSource({"leaky, 1, recordings can't be saved", "missing, never, could not be started"})
+  void keepsTheRowOfARecordingItCantDelete(String tool, String failing, String message) throws Exception {
+    TerminaliaProperties.Recordings config = context.getBean(TerminaliaProperties.class).recordings();
+    Path recordings = config.directory();
+    Path away = recordings.resolveSibling("recordings-away");
+    UnaryOperator<RecordingFile> goes =
+        file -> {
+          try {
+            Files.move(recordings, away);
+            Files.createDirectory(recordings);
+          } catch (IOException e) {
+            throw new UncheckedIOException(e);
+          }
+          return failing(failing).apply(file);
+        };
+    withManager(
+        config.key(), goes, 4,
+        (manager, user, store) -> {
+          String id;
+          try {
+            var launch = manager.launch(user, tool, Map.of(), 80, 24);
+            var error = assertThrows(ExecutionException.class, () -> launch.get(10, TimeUnit.SECONDS));
+            assertTrue(String.valueOf(error.getMessage()).contains(message), error.getMessage());
+            String terminal = latest(tool);
+            awaitRecording(terminal, "FAILED");
+            id = recordingOf(terminal);
+            assertTrue(Files.exists(away.resolve(id + ".cast.enc")));
+            assertEquals(Set.of(), filesIn(recordings));
+          } finally {
+            Files.delete(recordings);
+            Files.move(away, recordings);
+          }
+          strings("UPDATE recordings SET expires_at = '2000-01-01' WHERE id = ?", id);
+          manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+          assertFalse(Files.exists(recordings.resolve(id + ".cast.enc")));
+          assertTrue(store.recording(id).get(10, TimeUnit.SECONDS).isEmpty());
+        });
+  }
+
   @Test
   void recordingsDontExpireWhileTheirDiskIsAway() throws Exception {
     Path directory = context.getBean(TerminaliaProperties.class).recordings().directory();
@@ -1110,16 +1328,21 @@ class GatewayIT {
   }
 
   private static void withRecordings(@Nullable String key, String failing, ManagerTest test) throws Exception {
-    withManager(key, failing, 4, test);
+    withManager(key, failing(failing), 4, test);
   }
 
   private static void withLaunchThreads(int threads, ManagerTest test) throws Exception {
-    withManager(context.getBean(TerminaliaProperties.class).recordings().key(), "never", threads, test);
+    withManager(context.getBean(TerminaliaProperties.class).recordings().key(), failing("never"), threads, test);
   }
 
-  private static void withManager(@Nullable String key, String failing, int launchThreads, ManagerTest test)
+  private static UnaryOperator<RecordingFile> failing(String failing) {
+    return file -> failing.equals("never") ? file : new FailingFile(file, failing);
+  }
+
+  private static void withManager(
+      @Nullable String key, UnaryOperator<RecordingFile> wrapper, int launchThreads, ManagerTest test)
       throws Exception {
-    withManager(context.getBean(TerminaliaProperties.class).database(), key, failing, launchThreads, test);
+    withManager(context.getBean(TerminaliaProperties.class).database(), key, wrapper, launchThreads, test);
   }
 
   private static TerminaliaProperties.Database through(DatabaseProxy proxy, int poolSize) {
@@ -1135,11 +1358,12 @@ class GatewayIT {
     var db = config.database();
     withManager(
         through(proxy, db.poolSize()),
-        config.recordings().key(), "never", 4, test);
+        config.recordings().key(), failing("never"), 4, test);
   }
 
   private static void withManager(
-      TerminaliaProperties.Database db, @Nullable String key, String failing, int launchThreads, ManagerTest test)
+      TerminaliaProperties.Database db, @Nullable String key, UnaryOperator<RecordingFile> wrapper, int launchThreads,
+      ManagerTest test)
       throws Exception {
     TerminaliaProperties config = context.getBean(TerminaliaProperties.class);
     var files = new TerminaliaProperties.Recordings(config.recordings().directory(), key, config.recordings().retention());
@@ -1148,8 +1372,7 @@ class GatewayIT {
     launchers = (ThreadPoolExecutor) Executors.newFixedThreadPool(launchThreads);
     try (Database database = new Database(db, workers)) {
       var store = new TerminalStore(database);
-      var recordings =
-          new Recordings(files, file -> failing.equals("never") ? file : new FailingFile(file, failing));
+      var recordings = new Recordings(files, wrapper);
       try (var manager =
           new TerminalManager(
               config, new ToolStore(database), new UserStore(database), store, new Audit(database), recordings, workers,
@@ -1231,7 +1454,7 @@ class GatewayIT {
         (manager, user, store) -> {
           var launch = manager.launch(user, "leaky", Map.of(), 80, 24);
           var error = assertThrows(ExecutionException.class, () -> launch.get(10, TimeUnit.SECONDS));
-          assertTrue(String.valueOf(error.getMessage()).contains("could not be started"), error.getMessage());
+          assertTrue(String.valueOf(error.getMessage()).contains("recordings can't be saved"), error.getMessage());
         });
   }
 
@@ -1547,9 +1770,14 @@ class GatewayIT {
                   java.time.LocalDateTime.parse(strings(time, id).get(0)).isBefore(Database.utc(back)), time);
             }
             await("nothing is left to save", () -> TestBackends.failedSaves(manager) == 0);
+            assertTrue(get(bob, "/terminals/" + id).get("recorded").asBoolean());
             // Its start may be saved after its end
-            store.started(id).get(5, TimeUnit.SECONDS);
-            assertEquals(List.of("EXITED 0", "exit code 0"), savedEnd(id));
+            for (boolean recorded : new boolean[] {false, true}) {
+              strings("UPDATE terminals SET recorded = NULL WHERE id = ?", id);
+              store.started(id, recorded).get(5, TimeUnit.SECONDS);
+              assertEquals(List.of("EXITED 0", "exit code 0"), savedEnd(id));
+              assertEquals(recorded, get(bob, "/terminals/" + id).get("recorded").asBoolean());
+            }
           });
     }
   }

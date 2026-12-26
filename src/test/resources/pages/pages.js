@@ -242,6 +242,33 @@ export const checks = {
     page.equal(document.getElementById('end').disabled, true);
   },
 
+  async 'terminal: shows that it is not recorded'(page) {
+    const socket = await page.connection();
+    page.equal(document.getElementById('unrecorded').hidden, true);
+    (await page.request('GET', '/terminals/1')).answer(200, running({ recorded: false }));
+    await page.until('Not recorded', () => !document.getElementById('unrecorded').hidden);
+    page.equal(page.text('unrecorded'), 'Not recorded');
+    // Also once it's over
+    socket.open(WINDOW);
+    socket.message({ type: 'exit', state: 'EXITED', exitCode: 0 });
+    page.equal(document.getElementById('unrecorded').hidden, false);
+  },
+
+  async 'terminal: a recording that the user may not replay is one'(page) {
+    await page.connection();
+    // No recordingId
+    (await page.request('GET', '/terminals/1')).answer(200, running({ recorded: true }));
+    await page.until('the title', () => page.text('title') === 'Echo');
+    page.equal(document.getElementById('unrecorded').hidden, true);
+  },
+
+  async 'terminal: does not call it unrecorded while that is not known'(page) {
+    await page.connection();
+    (await page.request('GET', '/terminals/1')).answer(200, running({ state: 'STARTING' }));
+    await page.until('the title', () => page.text('title') === 'Echo');
+    page.equal(document.getElementById('unrecorded').hidden, true);
+  },
+
   async 'terminal: sends only what there is room for'(page) {
     const socket = await page.connection();
     socket.open();

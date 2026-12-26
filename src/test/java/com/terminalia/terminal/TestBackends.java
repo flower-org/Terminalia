@@ -23,6 +23,11 @@ public final class TestBackends {
     return manager.saves.failed();
   }
 
+  /** As the manager does by itself every hour, on the same thread. */
+  public static void deleteExpiredRecordingsSoon(TerminalManager manager) {
+    manager.timer.execute(manager::startDeletingExpiredRecordings);
+  }
+
   /** Whether the terminal is no longer in the manager's memory. */
   public static boolean isForgotten(TerminalManager manager, String id) {
     return !manager.terminals.containsKey(id);

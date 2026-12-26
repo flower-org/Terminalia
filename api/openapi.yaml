@@ -573,6 +573,11 @@ components:
           type: string
           format: uuid
           description: Present when the terminal is recorded and the caller may view the recording
+        recorded:
+          type: boolean
+          description: >
+            Whether recording started, also if the caller may not view the recording. Not present until the tool
+            has started, or if it never did
 
     TerminalPage:
       type: object

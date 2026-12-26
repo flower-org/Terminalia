@@ -208,8 +208,8 @@ class RunningTerminalTest {
 
   private static Recorder recorder(Path directory) throws IOException {
     String key = Base64.getEncoder().encodeToString(new byte[32]);
-    return new Recordings(new TerminaliaProperties.Recordings(directory, key, LONG))
-        .start(UUID.randomUUID().toString(), "tool", 80, 24);
+    Recordings recordings = new Recordings(new TerminaliaProperties.Recordings(directory, key, LONG));
+    return recordings.start(UUID.randomUUID().toString(), recordings.markStorage(), "tool", 80, 24);
   }
 
   @Test

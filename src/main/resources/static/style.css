@@ -109,7 +109,8 @@ header.bar { position: relative; }
 .menu { position: absolute; z-index: 20; top: 100%; right: .75rem; width: 22rem; max-width: calc(100% - 1.5rem); display: grid;
   gap: .4rem; padding: .75rem; border: 1px solid var(--line); border-radius: 3px; background: var(--raised); }
 .menu small + button { margin-top: .5rem; }
-.menu .warning { color: var(--bad); }
+.menu .warning, .bar .warning { color: var(--bad); }
+.bar .warning { white-space: nowrap; }
 /* On the start page, it belongs to one recording */
 .list .download { position: relative; }
 .list .menu { right: 0; max-width: calc(100vw - 2rem); }
@@ -120,7 +121,7 @@ header.bar { position: relative; }
 #terminal.fits { overflow: hidden; }
 /* No longer live: a full-screen tool's last screen looks as if it was still running */
 body.over .bar { background: var(--over); border-color: var(--over); color: #fff; }
-body.over .bar .soft { color: inherit; }
+body.over .bar .soft, body.over .bar .warning { color: inherit; }
 body.over #terminal { box-shadow: inset 0 0 0 3px var(--over); }
 body.over #terminal > * { opacity: .65; }
 #over { text-transform: uppercase; margin-right: .5rem; }

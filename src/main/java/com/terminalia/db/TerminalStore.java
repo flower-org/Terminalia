@@ -22,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 
 /** Terminals and their recordings' metadata. */
 public final class TerminalStore {
+  /** Whether it was recorded, at least at first, is null until it has started. */
   public record TerminalRow(
       String id,
       String userId,
@@ -32,7 +33,8 @@ public final class TerminalStore {
       @Nullable Integer exitCode,
       LocalDateTime createdAt,
       @Nullable LocalDateTime endedAt,
-      @Nullable String recordingId) {}
+      @Nullable String recordingId,
+      @Nullable Boolean recorded) {}
 
   public record NewTerminal(
       String id,
@@ -83,8 +85,8 @@ public final class TerminalStore {
 
   private static final String TERMINALS =
       "SELECT t.id, t.user_id, t.tool_id, t.tool_name, t.state, t.termination_reason, t.exit_code, t.created_at,"
-          + " t.ended_at, r.id AS recording_id FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id"
-          + " AND r.state <> 'FAILED' WHERE ";
+          + " t.ended_at, r.id AS recording_id, t.recorded FROM terminals t LEFT JOIN recordings r"
+          + " ON r.terminal_id = t.id AND r.state <> 'FAILED' WHERE ";
 
   /** The zone and system are where the tool is now, so that it's found in the same place as on the start page. */
   private static final String RECORDINGS =
@@ -145,11 +147,12 @@ public final class TerminalStore {
         .mapEmpty();
   }
 
-  public CompletableFuture<Void> started(String id) {
+  /** Changes no final state: if this had to be repeated, the end may have been saved before. */
+  public CompletableFuture<Void> started(String id, boolean recorded) {
     return database.read(
         c ->
-            c.preparedQuery("UPDATE terminals SET state = ? WHERE id = ? AND ended_at IS NULL")
-                .execute(Tuple.of(TerminalState.DETACHED.getValue(), id))
+            c.preparedQuery("UPDATE terminals SET state = IF(ended_at IS NULL, ?, state), recorded = ? WHERE id = ?")
+                .execute(Tuple.of(TerminalState.DETACHED.getValue(), recorded, id))
                 .mapEmpty());
   }
 
@@ -196,6 +199,17 @@ public final class TerminalStore {
 
   public CompletableFuture<Void> recordingEnded(String id, RecordingEnd end) {
     return database.read(c -> endRecording(c, id, end, ""));
+  }
+
+  /** For a tool that goes on without. Its audit entry is written with it, and only once if this is repeated. */
+  public CompletableFuture<Void> recordingNotStarted(String id, Audit.Event event, Instant at) {
+    return database.transaction(
+        c ->
+            c.preparedQuery(
+                    "UPDATE recordings SET state = 'FAILED', problem = 'NOT_STARTED', size_bytes = 0,"
+                        + " duration_millis = 0 WHERE id = ? AND state = 'RECORDING'")
+                .execute(Tuple.of(id))
+                .compose(updated -> updated.rowCount() == 0 ? Future.succeededFuture() : Audit.insert(c, event, at)));
   }
 
   /** Like {@link #recordingEnded}, for one an earlier run left unfinished. */
@@ -296,7 +310,7 @@ public final class TerminalStore {
     return new TerminalRow(
         row.getString(0), row.getString(1), row.getString(2), row.getString(3), TerminalState.fromValue(row.getString(4)),
         reason == null ? null : TerminationReason.fromValue(reason), row.getInteger(6), row.getLocalDateTime(7),
-        row.getLocalDateTime(8), row.getString(9));
+        row.getLocalDateTime(8), row.getString(9), row.getBoolean(10));
   }
 
   public CompletableFuture<Void> deleteRecording(String id) {
