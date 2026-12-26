@@ -1,13 +1,15 @@
 package com.terminalia.tool;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.stream.Stream;
+import java.util.TreeSet;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -43,6 +45,8 @@ public final class Access {
 
   private final Map<String, Map<String, Levels>> recordings = new TreeMap<>();
 
+  private final Set<String> places = new TreeSet<>();
+
   /** Zones where all users may replay their own recordings, whatever their roles say. */
   private final Set<String> ownReplay = new HashSet<>();
 
@@ -52,6 +56,13 @@ public final class Access {
 
   public void setRecordings(String role, String scope, @Nullable Level own, @Nullable Level others) {
     recordings.computeIfAbsent(role, id -> new TreeMap<>()).put(scope, new Levels(own, others));
+  }
+
+  /** The id of a zone or system. Only recordings from these are in {@link #visible}, but {@link #recordings} needs none. */
+  public void addPlace(String parentId) {
+    if (ToolPath.isParentId(parentId)) {
+      places.add(parentId);
+    }
   }
 
   public void setOwnReplay(String zoneId) {
@@ -71,17 +82,70 @@ public final class Access {
     String zoneId = ToolPath.zoneIdOf(parentId);
     Level highest = own && ownReplay.contains(zoneId) ? Level.REPLAY : Level.NONE;
     for (Map<String, Levels> settings : recordings.values()) {
-      Level nearest =
-          Stream.of(ToolPath.toolId(toolId), parentId, zoneId)
-              .map(settings::get)
-              .filter(Objects::nonNull)
-              .map(levels -> own ? levels.own() : levels.others())
-              .filter(Objects::nonNull)
-              .findFirst()
-              .orElse(Level.NONE);
-      highest = nearest.compareTo(highest) > 0 ? nearest : highest;
+      Level level = nearest(settings, own, ToolPath.toolId(toolId), parentId, zoneId);
+      highest = level.compareTo(highest) > 0 ? level : highest;
     }
     return highest;
+  }
+
+  private static Level nearest(Map<String, Levels> settings, boolean own, String... scopes) {
+    return Arrays.stream(scopes)
+        .map(settings::get)
+        .filter(Objects::nonNull)
+        .map(levels -> own ? levels.own() : levels.others())
+        .filter(Objects::nonNull)
+        .findFirst()
+        .orElse(Level.NONE);
+  }
+
+  /**
+   * Which recordings may be replayed at least: what {@link #recordings} says of each, as conditions for a query. There
+   * are as many as the roles have settings, however many recordings there are.
+   *
+   * @param tools those of these tools, wherever they were launched
+   * @param places and those from these zones and systems, by the tools that are hidden there
+   */
+  public record Visible(Set<String> tools, Map<Set<String>, Set<String>> places) {}
+
+  public Visible visible(boolean own) {
+    Set<String> shown = new TreeSet<>();
+    // Of each role, the tools that it takes away from what it gives for their zone or system
+    Map<String, Set<String>> hidden = new HashMap<>();
+    recordings.forEach(
+        (role, settings) ->
+            settings.keySet().stream()
+                .filter(ToolPath::isToolId)
+                .forEach(
+                    scope -> {
+                      Levels levels = Objects.requireNonNull(settings.get(scope));
+                      Level level = own ? levels.own() : levels.others();
+                      if (level == Level.NONE) {
+                        hidden.computeIfAbsent(role, id -> new TreeSet<>()).add(ToolPath.toolOf(scope));
+                      } else if (level != null) {
+                        shown.add(ToolPath.toolOf(scope));
+                      }
+                    }));
+    Map<Set<String>, Set<String>> visible = new HashMap<>();
+    for (String place : places) {
+      String zoneId = ToolPath.zoneIdOf(place);
+      // Hidden there is only what each role that gives something for the place hides
+      Set<String> hiddenHere = own && ownReplay.contains(zoneId) ? new TreeSet<>() : null;
+      for (Map.Entry<String, Map<String, Levels>> role : recordings.entrySet()) {
+        if (nearest(role.getValue(), own, place, zoneId) != Level.NONE) {
+          Set<String> hides = hidden.getOrDefault(role.getKey(), Set.of());
+          if (hiddenHere == null) {
+            hiddenHere = new TreeSet<>(hides);
+          } else {
+            hiddenHere.removeIf(tool -> !hides.contains(tool));
+          }
+        }
+      }
+      if (hiddenHere != null) {
+        hiddenHere.removeAll(shown);
+        visible.computeIfAbsent(hiddenHere, tools -> new TreeSet<>()).add(place);
+      }
+    }
+    return new Visible(shown, visible);
   }
 
   /** Only for a tool that has no {@link ToolAccess#problems}. */

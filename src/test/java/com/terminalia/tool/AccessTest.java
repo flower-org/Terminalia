@@ -9,10 +9,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.terminalia.tool.Access.Launch;
 import com.terminalia.tool.Access.Level;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -222,6 +224,62 @@ class AccessTest {
       assertEquals(expected, access.recordings(own, "verify", "system:a/a3"));
       assertEquals(Level.NONE, access.recordings(own, "other", "zone:b"));
     }
+  }
+
+  /** The list's conditions must show exactly the recordings that can be opened one by one. */
+  @Test
+  void theConditionsForListsAgreeWithEachRecording() {
+    List<String> tools = List.of("t1", "t2", "t3", "t4");
+    // One zone's id starts with the other's, and both have a system of the same name
+    List<String> places = List.of("zone:a", "system:a/s", "system:a/s2", "zone:ab", "system:ab/s", "zone:c");
+    List<String> scopes = new ArrayList<>(places);
+    tools.forEach(tool -> scopes.add(ToolPath.toolId(tool)));
+    int shown = 0;
+    int hidden = 0;
+    for (int seed = 0; seed < 20_000; seed++) {
+      int current = seed;
+      Random random = new Random(seed);
+      Access access = new Access();
+      places.forEach(access::addPlace);
+      for (String zone : List.of("zone:a", "zone:ab", "zone:c")) {
+        if (random.nextInt(3) == 0) {
+          access.setOwnReplay(zone);
+        }
+      }
+      int roles = random.nextInt(4);
+      int rare = 1 + random.nextInt(4);
+      for (int role = 0; role < roles; role++) {
+        for (String scope : scopes) {
+          if (random.nextInt(rare) == 0) {
+            access.setRecordings("role" + role, scope, level(random), level(random));
+          }
+        }
+      }
+      for (boolean own : List.of(true, false)) {
+        Access.Visible visible = access.visible(own);
+        for (String tool : tools) {
+          for (String place : places) {
+            boolean listed =
+                visible.tools().contains(tool)
+                    || visible.places().entrySet().stream()
+                        .anyMatch(e -> e.getValue().contains(place) && !e.getKey().contains(tool));
+            assertEquals(
+                access.recordings(own, tool, place) != Level.NONE, listed,
+                () -> "seed " + current + ", own " + own + ", " + tool + " in " + place + ": " + visible);
+            if (listed) {
+              shown++;
+            } else {
+              hidden++;
+            }
+          }
+        }
+      }
+    }
+    assertTrue(shown > 100_000 && hidden > 100_000, shown + " shown, " + hidden + " hidden");
+  }
+
+  private static @Nullable Level level(Random random) {
+    return Arrays.asList(null, Level.NONE, Level.REPLAY, Level.DOWNLOAD).get(random.nextInt(4));
   }
 
   @Test

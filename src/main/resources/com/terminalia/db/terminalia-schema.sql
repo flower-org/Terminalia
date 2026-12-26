@@ -153,6 +153,8 @@ CREATE TABLE recordings (
   KEY idx_started (started_at, id),
   KEY idx_expires (expires_at),
   KEY idx_tool_parent_started (tool_id, parent_id, started_at),
+  -- For what a role allows of a zone or system, without the tools it takes away
+  KEY idx_parent_tool_started (parent_id, tool_id, started_at),
   FOREIGN KEY (user_id) REFERENCES users (id),
   FOREIGN KEY (tool_id) REFERENCES tools (id),
   FOREIGN KEY (parent_id) REFERENCES scopes (id),
@@ -179,4 +181,4 @@ CREATE TABLE audit_events (
 ) ENGINE = InnoDB;
 
 -- As in com.terminalia.db.Database
-INSERT INTO schema_version (version) VALUES (3);
+INSERT INTO schema_version (version) VALUES (4);

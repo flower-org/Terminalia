@@ -71,12 +71,14 @@ public final class ToolStore {
           + " JOIN user_roles ur ON ur.user_id = ? JOIN role_permissions p ON p.role_id = ur.role_id"
           + " AND p.scope_id IN (s.id, parent.id, zone.id) WHERE s.retired = 0";
 
-  /** What a user's roles say of recordings, and the zones where all may replay their own. Retired ones too. */
+  /** What a user's roles say of recordings, and all zones and systems, with whether all may replay their own there. */
   private static final String RECORDING_RIGHTS =
       "SELECT p.role_id, p.scope_id, p.own_recordings, p.others_recordings FROM user_roles ur"
           + " JOIN role_permissions p ON p.role_id = ur.role_id WHERE ur.user_id = ?"
           + " AND (p.own_recordings IS NOT NULL OR p.others_recordings IS NOT NULL)"
-          + " UNION ALL SELECT NULL, id, NULL, NULL FROM scopes WHERE kind = 'ZONE' AND own_replay = 1";
+          // MySQL only combines text of the same character set
+          + " UNION ALL SELECT NULL, id, IF(own_replay = 1, _ascii 'REPLAY' COLLATE ascii_bin, NULL), NULL FROM scopes"
+          + " WHERE kind IN ('ZONE', 'SYSTEM')";
 
   private final Database database;
 
@@ -108,7 +110,10 @@ public final class ToolStore {
                 String role = row.getString(0);
                 String scope = row.getString(1);
                 if (role == null) {
-                  access.setOwnReplay(scope);
+                  access.addPlace(scope);
+                  if (row.getString(2) != null) {
+                    access.setOwnReplay(scope);
+                  }
                 } else {
                   access.setRecordings(
                       role, scope, level(role, scope, row.getString(2)), level(role, scope, row.getString(3)));

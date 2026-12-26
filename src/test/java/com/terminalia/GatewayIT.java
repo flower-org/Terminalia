@@ -3,6 +3,7 @@ package com.terminalia;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -1353,6 +1354,33 @@ class GatewayIT {
     }
   }
 
+  @Test
+  void aFilterNeverDecidesAboutRights() throws Exception {
+    try {
+      String reviewers =
+          REVIEWERS.replace("  operators:\n", "      - { zone: c, launch: allow, othersRecordings: replay }\n  operators:\n");
+      importTools(withReviewers(reviewers).replace("c: { name: Zone C,", "c: { name: Zone C, ownReplay: false,"));
+      String his = record(bob, "c-tool", "{}");
+      String hers = record(alice, "c-tool", "{}");
+      assertActions("none", his);
+      assertActions("REPLAY", hers);
+      String bobId = get(bob, "/me").get("id").asString();
+      String aliceId = get(alice, "/me").get("id").asString();
+      for (String space : List.of("", "%20", "%20%20", "%09", "%00")) {
+        for (String tool : List.of("&toolId=c-tool", "&toolId=c-tool%20")) {
+          HttpResponse<String> response =
+              send(bob, "GET", "/api/v1/recordings?limit=1&userId=" + bobId + space + tool, null, false);
+          assertFalse(response.body().contains(his), response.body());
+          assertFalse(response.body().contains("nextCursor\":\""), response.body());
+        }
+        assertFalse(get(bob, "/recordings?limit=100&userId=" + bobId + space.replace("%00", "")).toString().contains(his));
+      }
+      assertTrue(get(bob, "/recordings?limit=100&userId=" + aliceId).toString().contains(hers));
+    } finally {
+      importTools(tools);
+    }
+  }
+
   private static void assertActions(String expected, String recording) {
     try {
       assertEquals(expected, actions(bob, recording), recording);
@@ -1563,13 +1591,71 @@ class GatewayIT {
       assertEquals(expected.stream().filter(own::contains).toList(), pages("&userId=" + his, 4));
       assertEquals(expected.stream().filter(id -> !own.contains(id)).toList(), pages("&userId=" + her, 5));
       assertEquals(List.of(), pages("&userId=nobody", 5));
+
+      // More hidden ones in front of them than a list looks through at first
+      String numbers = "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 50)";
+      strings(
+          "INSERT INTO terminals " + numbers + " SELECT CONCAT('bulk-', a.i, '-', b.i), user_id, tool_id, parent_id,"
+              + " zone_name, system_name, tool_name, tool_version, backend, host, command, state, termination_reason,"
+              + " exit_code, recording_required, recorded, '2020-06-01', ended_at FROM terminals t, n a, n b"
+              + " WHERE t.id = (SELECT terminal_id FROM recordings WHERE id = ?)",
+          sources.get(1));
+      strings(
+          "INSERT INTO recordings (id, user_id, tool_id, parent_id, terminal_id, input_recorded, state, size_bytes,"
+              + " duration_millis, started_at, expires_at) SELECT t.id, t.user_id, t.tool_id, t.parent_id, t.id, 0, r.state,"
+              + " r.size_bytes, r.duration_millis, t.created_at, r.expires_at FROM terminals t, recordings r"
+              + " WHERE t.id LIKE 'bulk-%' AND r.id = ?",
+          sources.get(1));
+      assertEquals(List.of("2500"), strings("SELECT CAST(COUNT(*) AS CHAR) FROM recordings WHERE id LIKE 'bulk-%'"));
+      // Only others' recordings may be seen: writing the own id differently doesn't make them someone else's
+      var access = new com.terminalia.tool.Access();
+      access.setRecordings(
+          "role", "tool:b-report", com.terminalia.tool.Access.Level.NONE, com.terminalia.tool.Access.Level.REPLAY);
+      var store = new TerminalStore(context.getBean(Database.class));
+      var end = java.time.LocalDateTime.parse("2021-01-01T00:00:00");
+      for (String filter : List.of(his, his + " ", his + "   ", his.toUpperCase(java.util.Locale.ROOT))) {
+        var page = store.recordings(his, access, filter, null, null, end, null, 1).join();
+        assertEquals(List.of(), page.items(), filter);
+        assertNull(page.next(), filter);
+      }
+      var theirs = store.recordings(his, access, null, null, null, end, null, 100).join().items();
+      assertEquals(expected.stream().filter(id -> !own.contains(id)).toList(), theirs.stream().map(r -> r.id()).toList());
+      assertEquals(expected, pages("", 7));
+      assertEquals(expected, pages("&toolId=b-report", 10));
+      assertEquals(List.of(), pages("&toolId=b-restore", 10));
+      assertEquals(expected.stream().filter(own::contains).toList(), pages("&userId=" + his, 4));
+      assertEquals(expected.stream().filter(id -> !own.contains(id)).toList(), pages("&userId=" + her, 5));
     } finally {
+      strings("DELETE FROM recordings WHERE id LIKE 'bulk-%'");
+      strings("DELETE FROM terminals WHERE id LIKE 'bulk-%'");
       for (String id : copies) {
         strings("DELETE FROM recordings WHERE id = ?", id);
         strings("DELETE FROM terminals WHERE id = ?", id);
       }
       importTools(tools);
     }
+  }
+
+  /** A statement can't have more than 65,535 parameters, and what's in the database can't become SQL. */
+  @Test
+  void listsRecordingsWhateverTheNumberOfSettings() throws Exception {
+    String recording = record(alice, "casual", "{}");
+    var store = new TerminalStore(context.getBean(Database.class));
+    var access = new com.terminalia.tool.Access();
+    var replay = com.terminalia.tool.Access.Level.REPLAY;
+    for (String id : List.of("x') OR 1 = 1 OR r.id IN ('", "x\\", "é", "")) {
+      access.setRecordings("role", "tool:" + id, null, replay);
+      access.addPlace("zone:" + id);
+      access.setRecordings("other", "zone:" + id, null, replay);
+    }
+    assertEquals(List.of(), store.recordings("nobody", access, null, null, null, null, null, 100).join().items());
+    for (int i = 0; i < 70_000; i++) {
+      access.setRecordings("role", "tool:unknown-" + i, null, replay);
+    }
+    access.setRecordings("role", "tool:casual", null, replay);
+    var found = store.recordings("nobody", access, null, null, null, null, null, 100).join().items();
+    assertTrue(found.stream().anyMatch(r -> r.id().equals(recording)));
+    assertTrue(found.stream().allMatch(r -> r.toolId().equals("casual")), found.toString());
   }
 
   /** What Bob sees of 2020, page by page. Each but the last is full, and the last one says so. */
@@ -2814,12 +2900,12 @@ class GatewayIT {
     strings("UPDATE schema_version SET version = version + 1000");
     try {
       for (boolean create : new boolean[] {false, true}) {
-        assertTrue(refused(database, create).contains("has version 1003 of the tables"));
+        assertTrue(refused(database, create).contains("has version 1004 of the tables"));
       }
       Path output = directory.resolve("refused.log");
       assertEquals(1, runGateway(output));
       String said = Files.readString(output);
-      assertTrue(said.contains("has version 1003 of the tables"), said);
+      assertTrue(said.contains("has version 1004 of the tables"), said);
       assertEquals(claim, strings(claimed));
     } finally {
       strings("UPDATE schema_version SET version = version - 1000");

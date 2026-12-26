@@ -280,6 +280,8 @@ roles:
 - **Rights are for past recordings too**, and also for tools that are retired. A change counts from the next request. They are separate from launches: they need no right to run the tool, and give none, nor access to a running terminal.
 - **A recording that the user may not replay does not exist for them.** It is not in the list, also not as a gap in a page, and asking for it by ID gives 404, as for an ID that was never used. The response for a terminal leaves out its ID. The audit log has the attempt.
 - **Each recording comes with its `actions`**, which the pages use to offer *Replay* and *Download*. The gateway checks again with every request.
+- **A list is as fast with a long history as with a short one.** Its query has the role's entries as conditions, such as a zone without the tools that are hidden there, and not each tool and place there is in the history. The gateway first looks through the 2,000 newest recordings, which is enough for users who may see much. If that does not fill the page, it asks again, separately for the user's own recordings and for others', through the indexes for users, places and tools. The queries name these, as with a wrong one the database reads the whole history. What remains slower is a page of recordings that are many but all older than those 2,000, as they are sorted first.
+- **Filters never decide about rights.** Whether a recording is the user's own is decided in the query, by the owner stored with it, and not by the `userId` that the request asks for.
 - A setting in the database that is not valid counts as `none` for that role, and the gateway's log says so.
 - The owner, tool and path are stored with the recording and with its terminal. If they do not agree, nobody can see the recording.
 
@@ -611,7 +613,7 @@ Rules for the tables:
 - **A disk that stalls does not stop supervision.** Recordings are flushed and deleted on threads of their own, so limits are still enforced, disabled users' terminals are still ended, and database writes are still repeated. A tool that is being recorded is ended too, but its terminal stays unfinished until the disk answers. Launches of recorded tools wait for the disk.
 - **Replays and downloads cannot take up all threads either.** At most 32 recordings are read at a time, and their files are opened on separate threads. Further requests are refused with 503 `busy` right away, and audited like any other view or download. A request gives its place back however it ends, but if the disk stalls, only once the disk answers.
 - If the directory is lost for good, delete the row in `recording_storage` and restart the gateway: it accepts the directory it has then.
-- **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (tool_id, parent_id, started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
+- **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (tool_id, parent_id, started_at)`, `recordings (parent_id, tool_id, started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
 
 ### Transactions on Galera
 

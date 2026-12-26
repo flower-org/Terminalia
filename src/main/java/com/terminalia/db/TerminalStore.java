@@ -11,15 +11,17 @@ import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.Tuple;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.jspecify.annotations.Nullable;
 
@@ -102,11 +104,17 @@ public final class TerminalStore {
           + " t.ended_at, r.id AS recording_id, t.recorded, t.parent_id, t.zone_name, t.system_name"
           + " FROM terminals t LEFT JOIN recordings r ON r.state <> 'FAILED' AND " + AVAILABLE + " WHERE ";
 
-  private static final String RECORDINGS =
-      "SELECT r.id, r.user_id, r.terminal_id, r.tool_id, t.tool_name, r.input_recorded, r.size_bytes,"
-          + " r.duration_millis, r.started_at, r.expires_at, r.state, r.problem, r.parent_id, t.zone_name,"
-          + " t.system_name"
-          + " FROM recordings r JOIN terminals t ON " + AVAILABLE + " WHERE ";
+  private static final String RECORDING =
+      "r.id, r.user_id, r.terminal_id, r.tool_id, t.tool_name, r.input_recorded, r.size_bytes, r.duration_millis,"
+          + " r.started_at, r.expires_at, r.state, r.problem, r.parent_id, t.zone_name, t.system_name";
+
+  private static final String ORDER = " ORDER BY r.started_at DESC, r.id DESC LIMIT ?";
+
+  private static final String BY_USER = "idx_user_started";
+  private static final String BY_RIGHTS = "idx_parent_tool_started, idx_tool_parent_started";
+
+  /** How many recordings a list looks through before it uses the indexes for what the user may see. */
+  private static final int NEWEST = 2_000;
 
   private final Database database;
 
@@ -356,7 +364,7 @@ public final class TerminalStore {
   /** Empty also if it has expired, or doesn't agree with its terminal. */
   public CompletableFuture<Optional<RecordingRow>> recording(String id) {
     return database
-        .read(c -> c.preparedQuery(RECORDINGS + "r.id = ?").execute(Tuple.of(now(), id)))
+        .read(c -> c.preparedQuery("SELECT " + RECORDING + " FROM recordings r JOIN terminals t ON " + AVAILABLE + " WHERE r.id = ?").execute(Tuple.of(now(), id)))
         .thenApply(
             rows -> {
               Row row = rows.size() == 0 ? null : rows.iterator().next();
@@ -367,10 +375,44 @@ public final class TerminalStore {
             });
   }
 
-  /** A tool, and where it was when it was launched. */
-  private record LaunchPath(String toolId, String parentId) {}
+  private static final Pattern PLAIN = Pattern.compile("[a-z0-9:/-]+");
 
-  /** Those that {@code access} lets {@code viewer} replay at least, and only {@code userId}'s if it isn't null. */
+  /** In parentheses. The ids are in the text, as a statement can't have more than 65,535 parameters. */
+  private static String condition(Access.Visible visible) {
+    List<String> either = new ArrayList<>();
+    if (!visible.tools().isEmpty()) {
+      // Not from what isn't a place, if the database is damaged
+      either.add(
+          "r.tool_id IN " + list(visible.tools())
+              + " AND (r.parent_id LIKE 'zone:%' OR r.parent_id LIKE 'system:%/%')");
+    }
+    visible
+        .places()
+        .forEach(
+            (hidden, places) ->
+                either.add(
+                    "r.parent_id IN " + list(places) + (hidden.isEmpty() ? "" : " AND r.tool_id NOT IN " + list(hidden))));
+    return either.isEmpty() ? "(1 = 0)" : "(" + String.join(" OR ", either) + ")";
+  }
+
+  /** Ids are ASCII. The import allows only plain ones; anything else is written as a number, so it can't be SQL. */
+  private static String list(Set<String> ids) {
+    return ids.stream()
+        .map(
+            id ->
+                PLAIN.matcher(id).matches()
+                    ? "'" + id + "'"
+                    : "_ascii x'" + HexFormat.of().formatHex(id.getBytes(StandardCharsets.US_ASCII)) + "'")
+        .collect(Collectors.joining(", ", "(", ")"));
+  }
+
+  /**
+   * Those that {@code access} lets {@code viewer} replay at least, and only {@code userId}'s if it isn't null.
+   *
+   * <p>If that's many, the newest have enough for a page. If it's few, an index finds them, but is slow for many. The
+   * database can't tell which it is, and with the wrong one it reads all recordings there are. So this tries the newest
+   * first, and names the indexes.
+   */
   public CompletableFuture<Page<RecordingRow>> recordings(
       String viewer,
       Access access,
@@ -380,47 +422,74 @@ public final class TerminalStore {
       @Nullable LocalDateTime before,
       Page.@Nullable Cursor after,
       int limit) {
+    String own = condition(access.visible(true));
+    String others = condition(access.visible(false));
+    LocalDateTime now = now();
+    Tuple range = Tuple.tuple();
+    String newest = "SELECT r.started_at FROM recordings r WHERE 1 = 1" + between(from, before, after, range);
     return database
-        .read(c -> c.query("SELECT DISTINCT tool_id, parent_id FROM recordings").execute())
+        .read(c -> c.preparedQuery(newest + ORDER + " OFFSET " + NEWEST).execute(range.addInteger(1)))
         .thenCompose(
-            rows -> {
-              // By what's allowed, never by what isn't: there may be new paths by the time the recordings are read
-              Tuple values = Tuple.of(now());
-              List<String> visible = new ArrayList<>();
-              for (boolean own : List.of(true, false)) {
-                List<LaunchPath> paths = new ArrayList<>();
-                rows.forEach(row -> paths.add(new LaunchPath(row.getString(0), row.getString(1))));
-                paths.removeIf(
-                    path ->
-                        (toolId != null && !toolId.equals(path.toolId()))
-                            || access.recordings(own, path.toolId(), path.parentId()) == Access.Level.NONE);
-                if (!paths.isEmpty() && (userId == null || userId.equals(viewer) == own)) {
-                  values.addString(viewer);
-                  paths.forEach(path -> values.addString(path.toolId()).addString(path.parentId()));
-                  visible.add(
-                      "r.user_id " + (own ? "=" : "<>") + " ? AND (r.tool_id, r.parent_id) IN ("
-                          + String.join(", ", Collections.nCopies(paths.size(), "(?, ?)")) + ")");
-                }
+            oldest -> {
+              LocalDateTime since = oldest.size() == 0 ? null : oldest.iterator().next().getLocalDateTime(0);
+              Tuple values = Tuple.of(now, viewer, viewer);
+              // Reads them in this order, and stops when it has enough
+              String query =
+                  from("idx_started") + "(r.user_id = ? AND " + own + " OR r.user_id <> ? AND " + others + ")"
+                      + of(userId, toolId, values) + between(from, before, after, values);
+              if (since != null) {
+                query += " AND r.started_at >= ?";
+                values.addLocalDateTime(since);
               }
-              return visible.isEmpty()
-                  ? CompletableFuture.completedFuture(new Page<RecordingRow>(List.of(), null))
-                  : page("(" + String.join(" OR ", visible) + ")", values, userId, from, before, after, limit);
-            });
+              return recordings(query + ORDER, values.addInteger(limit + 1))
+                  .thenCompose(
+                      rows -> {
+                        if (rows.size() > limit || since == null) {
+                          return CompletableFuture.completedFuture(rows);
+                        }
+                        Tuple all = Tuple.of(now, viewer);
+                        // The user may own much and see little of it, or the other way round. That the database can tell
+                        String mine =
+                            from(BY_USER + ", " + BY_RIGHTS) + "r.user_id = ? AND " + own + of(userId, toolId, all)
+                                + between(from, before, after, all) + ORDER;
+                        all.addInteger(limit + 1).addLocalDateTime(now).addString(viewer);
+                        String theirs =
+                            from(userId == null ? BY_RIGHTS : BY_USER + ", " + BY_RIGHTS) + "r.user_id <> ? AND " + others
+                                + of(userId, toolId, all) + between(from, before, after, all) + ORDER;
+                        return recordings(
+                            "(" + mine + ") UNION ALL (" + theirs + ") ORDER BY started_at DESC, id DESC LIMIT ?",
+                            all.addInteger(limit + 1).addInteger(limit + 1));
+                      });
+            })
+        .thenApply(rows -> Page.of(rows, limit, r -> new Page.Cursor(r.startedAt(), r.id())));
   }
 
-  private CompletableFuture<Page<RecordingRow>> page(
-      String visible,
-      Tuple values,
-      @Nullable String userId,
-      @Nullable LocalDateTime from,
-      @Nullable LocalDateTime before,
-      Page.@Nullable Cursor after,
-      int limit) {
-    StringBuilder sql = new StringBuilder(RECORDINGS).append(visible);
+  /** Reads recordings through one of these indexes only. */
+  private static String from(String indexes) {
+    return "SELECT STRAIGHT_JOIN " + RECORDING + " FROM recordings r FORCE INDEX (" + indexes + ") JOIN terminals t ON "
+        + AVAILABLE + " WHERE ";
+  }
+
+  /**
+   * What the list is narrowed to. It never decides about rights: the database can find ids equal that Java doesn't, such
+   * as those with a space at the end.
+   */
+  private static String of(@Nullable String userId, @Nullable String toolId, Tuple values) {
+    String sql = "";
     if (userId != null) {
-      sql.append(" AND r.user_id = ?");
+      sql += " AND r.user_id = ?";
       values.addString(userId);
     }
+    if (toolId != null) {
+      sql += " AND r.tool_id = ?";
+      values.addString(toolId);
+    }
+    return sql;
+  }
+
+  private static String between(
+      @Nullable LocalDateTime from, @Nullable LocalDateTime before, Page.@Nullable Cursor after, Tuple values) {
+    StringBuilder sql = new StringBuilder();
     if (from != null) {
       sql.append(" AND r.started_at >= ?");
       values.addLocalDateTime(from);
@@ -432,15 +501,17 @@ public final class TerminalStore {
     if (after != null) {
       sql.append(after.condition("r.started_at", "r.id", values));
     }
-    values.addInteger(limit + 1);
-    sql.append(" ORDER BY r.started_at DESC, r.id DESC LIMIT ?");
+    return sql.toString();
+  }
+
+  private CompletableFuture<List<RecordingRow>> recordings(String query, Tuple values) {
     return database
-        .read(c -> c.preparedQuery(sql.toString()).execute(values))
+        .read(c -> c.preparedQuery(query).execute(values))
         .thenApply(
             rows -> {
               List<RecordingRow> found = new ArrayList<>();
               rows.forEach(row -> found.add(recording(row)));
-              return Page.of(found, limit, r -> new Page.Cursor(r.startedAt(), r.id()));
+              return found;
             });
   }
 

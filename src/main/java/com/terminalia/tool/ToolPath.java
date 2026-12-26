@@ -12,6 +12,7 @@ public record ToolPath(String zone, String zoneName, @Nullable String system, @N
 
   private static final String ZONE = "zone:";
   private static final String SYSTEM = "system:";
+  private static final String TOOL = "tool:";
 
   public static String zoneId(String zone) {
     return ZONE + zone;
@@ -22,7 +23,16 @@ public record ToolPath(String zone, String zoneName, @Nullable String system, @N
   }
 
   public static String toolId(String tool) {
-    return "tool:" + tool;
+    return TOOL + tool;
+  }
+
+  public static boolean isToolId(String id) {
+    return id.startsWith(TOOL);
+  }
+
+  /** The other way round: the id in the import file. */
+  public static String toolOf(String id) {
+    return id.substring(TOOL.length());
   }
 
   public static String parentId(String zone, @Nullable String system) {
