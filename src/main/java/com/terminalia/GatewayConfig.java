@@ -2,6 +2,7 @@ package com.terminalia;
 
 import com.terminalia.db.Audit;
 import com.terminalia.db.Database;
+import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
@@ -15,9 +16,13 @@ import java.util.concurrent.TimeUnit;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.DependsOn;
 
 @Configuration
 public class GatewayConfig {
+  /** Less than there is between a claim's deadline and its expiry, with its renewal interval taken off. */
+  private static final long STOP_MILLIS = 20_000;
+
   /**
    * Continues requests after the database has answered, and ends tools. Its tasks must never wait for the database:
    * see {@link TerminalManager}.
@@ -76,15 +81,43 @@ public class GatewayConfig {
   }
 
   /**
-   * Runs once the web server has its port: a second gateway started by mistake fails before that, and doesn't mark
-   * the first one's terminals as terminated.
+   * Only with the claim: a second gateway started by mistake fails here, and doesn't mark the first one's terminals as
+   * terminated.
    */
   @Bean
-  ApplicationRunner startTerminals(TerminalManager manager) {
-    return args -> manager.start();
+  ApplicationRunner startTerminals(GatewayClaim claim, TerminalManager manager) {
+    return args -> {
+      claim.take();
+      manager.start();
+    };
   }
 
   @Bean
+  GatewayClaim gatewayClaim(Database database) {
+    return new GatewayClaim(database, "gateway", GatewayClaim.Times.DEFAULT, () -> stop(STOP_MILLIS));
+  }
+
+  /** Ends the terminals and exits, before the claim expires: at the latest as if it had crashed. */
+  static void stop(long millis) {
+    Thread halt =
+        new Thread(
+            () -> {
+              try {
+                Thread.sleep(millis);
+              } catch (InterruptedException e) {
+                // Nothing interrupts it
+              }
+              Runtime.getRuntime().halt(1);
+            },
+            "claim-lost-halt");
+    halt.setDaemon(true);
+    halt.start();
+    new Thread(() -> System.exit(1), "claim-lost").start();
+  }
+
+  /** Closed before the claim is given back, so that the next gateway finds no terminal running. */
+  @Bean
+  @DependsOn("gatewayClaim")
   TerminalManager terminalManager(
       TerminaliaProperties config,
       ToolStore tools,

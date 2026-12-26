@@ -68,4 +68,4 @@ All settings, with their defaults, are in [TerminaliaProperties](src/main/java/c
 - With systemd, set `Delegate=yes` in the gateway's unit, and `TERMINALIA_LOCAL_REQUIRECGROUPS=true`. Otherwise some of what a tool starts can keep running after its terminal has ended: see [Terminals](docs/DESIGN.md#terminal-lifecycle).
 - Leave `TERMINALIA_LOCAL_ALLOWGATEWAYACCOUNT` off, and allow the tools' accounts in `sudoers`.
 - On a Galera cluster, list its members in `TERMINALIA_DATABASE_HOSTS` and set `TERMINALIA_DATABASE_GALERA=true`.
-- Run one gateway per database: terminals live in its memory.
+- Run one gateway per database, as terminals live in its memory. A second one refuses to start. After a crash, the next start may wait up to 90 seconds to be sure that the old one is gone. A gateway that can't reach the database for about a minute ends its terminals and exits, so have systemd restart it (`Restart=on-failure`).

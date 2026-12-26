@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.db.Audit;
 import com.terminalia.db.Database;
+import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.Json;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
@@ -56,6 +57,11 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import org.jspecify.annotations.Nullable;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Appender;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -150,6 +156,7 @@ class GatewayIT {
   private static Path marker;
   private static String tools;
   private static ConfigurableApplicationContext context;
+  private static String[] settings;
   private static String authority;
   private static HttpClient alice;
   private static HttpClient bob;
@@ -172,7 +179,7 @@ class GatewayIT {
         0,
         new ProcessBuilder("openssl", "genrsa", "-traditional", "-out", keys.resolve("tester@127.0.0.1").toString(), "2048")
             .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor());
-    List<String> settings =
+    List<String> all =
         new ArrayList<>(
             List.of(
                 "server.port=0",
@@ -191,10 +198,9 @@ class GatewayIT {
                 "terminalia.recordings.directory=" + directory.resolve("recordings"),
                 "terminalia.recordings.key=" + Files.readString(certificates.resolve("recordings.key")).strip()));
     Map.of("keystore.certificate", "server.crt", "keystore.private-key", "server.key", "truststore.certificate", "client-ca.crt")
-        .forEach((k, v) -> settings.add("spring.ssl.bundle.pem.gateway." + k + "=file:" + certificates.resolve(v)));
-    context =
-        new SpringApplicationBuilder(TerminaliaApplication.class)
-            .run(settings.stream().map(s -> "--" + s).toArray(String[]::new));
+        .forEach((k, v) -> all.add("spring.ssl.bundle.pem.gateway." + k + "=file:" + certificates.resolve(v)));
+    settings = all.stream().map(s -> "--" + s).toArray(String[]::new);
+    context = new SpringApplicationBuilder(TerminaliaApplication.class).run(settings);
     importTools(tools);
     // Those of earlier runs: their files are gone, so every gateway here would try them again
     strings("DELETE FROM recordings");
@@ -517,6 +523,123 @@ class GatewayIT {
       }
     }
     return "none";
+  }
+
+  /** On a port of its own, so that isn't what stops it. */
+  @Test
+  void aSecondGatewayDoesntStart() throws Exception {
+    String id = launch(alice, "cat", "{}");
+    // Or it would end by itself while the second one starts
+    Browser browser = new Browser(alice, id);
+    await("it's attached", () -> state(id).equals("RUNNING"));
+    var second = new SpringApplicationBuilder(TerminaliaApplication.class);
+    var refused = assertThrows(IllegalStateException.class, () -> second.run(settings));
+    assertTrue(refused.toString().contains("Another gateway is using this database"), refused.toString());
+    assertEquals("RUNNING", state(id));
+    assertEquals(List.of(), strings("SELECT id FROM terminals WHERE id = ? AND ended_at IS NOT NULL", id));
+    browser.type("still here\r");
+    await("it still answers", () -> browser.output().contains("still here"));
+    assertEquals(List.of("1"), strings("SELECT CAST(COUNT(*) AS CHAR) FROM gateway_claims WHERE name = 'gateway'"));
+    terminate(alice, id);
+  }
+
+  @Test
+  void theClaimIsGivenBackOrExpires() throws Exception {
+    Database database = context.getBean(Database.class);
+    CountDownLatch lost = new CountDownLatch(1);
+    try (var first = new GatewayClaim(database, "test", GatewayClaim.Times.DEFAULT, lost::countDown)) {
+      first.take();
+      String expire = "UPDATE gateway_claims SET renewed_at = renewed_at - INTERVAL 2 MINUTE WHERE name = 'test'";
+      strings(expire);
+      try (var second = new GatewayClaim(database, "test", GatewayClaim.Times.DEFAULT, () -> {})) {
+        second.take();
+        assertTrue(lost.await(15, TimeUnit.SECONDS));
+        // It's not the first one's to give back any more
+        first.close();
+        assertEquals(1, strings("SELECT instance FROM gateway_claims WHERE name = 'test'").size());
+      }
+    }
+    assertEquals(List.of(), strings("SELECT instance FROM gateway_claims WHERE name = 'test'"));
+  }
+
+  /** Without the database it can't see that another gateway takes over, so it has to give up before that by itself. */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void aGatewayWithoutItsDatabaseGivesUpBeforeAnotherTakesOver(boolean stalled) throws Exception {
+    var times = new GatewayClaim.Times(Duration.ofMillis(200), Duration.ofSeconds(3), Duration.ofSeconds(6));
+    CountDownLatch lost = new CountDownLatch(1);
+    try (DatabaseProxy proxy = proxy();
+        Database cutOff = new Database(through(proxy, 2), Runnable::run);
+        var first = new GatewayClaim(cutOff, "test", times, lost::countDown);
+        var second = new GatewayClaim(context.getBean(Database.class), "test", times, () -> {})) {
+      first.take();
+      // A short outage is survived
+      interrupt(proxy, stalled);
+      Thread.sleep(1000);
+      proxy.restore();
+      assertFalse(lost.await(4, TimeUnit.SECONDS));
+
+      interrupt(proxy, stalled);
+      CompletableFuture<Boolean> lostBefore =
+          CompletableFuture.supplyAsync(
+              () -> {
+                try {
+                  second.take();
+                } catch (InterruptedException e) {
+                  throw new IllegalStateException(e);
+                }
+                return lost.getCount() == 0;
+              });
+      assertTrue(lost.await(5, TimeUnit.SECONDS));
+      assertFalse(lostBefore.isDone());
+      assertTrue(lostBefore.get(15, TimeUnit.SECONDS));
+    }
+  }
+
+  /** As when the disk or the pipe that the log goes to is stuck. */
+  @Test
+  void aBlockedLogDoesntKeepAGatewayFromGivingUp() throws Exception {
+    var times = new GatewayClaim.Times(Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofSeconds(6));
+    CountDownLatch lost = new CountDownLatch(1);
+    CountDownLatch logging = new CountDownLatch(1);
+    CountDownLatch unblocked = new CountDownLatch(1);
+    Appender stuck =
+        new AbstractAppender("stuck", null, null, false, Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            logging.countDown();
+            try {
+              unblocked.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+        };
+    stuck.start();
+    var logger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(GatewayClaim.class);
+    try (DatabaseProxy proxy = proxy();
+        Database cutOff = new Database(through(proxy, 2), Runnable::run);
+        var claim = new GatewayClaim(cutOff, "test", times, lost::countDown)) {
+      claim.take();
+      logger.addAppender(stuck);
+      try {
+        proxy.cut();
+        assertTrue(lost.await(6, TimeUnit.SECONDS));
+        assertTrue(logging.await(1, TimeUnit.SECONDS));
+      } finally {
+        unblocked.countDown();
+        logger.removeAppender(stuck);
+        proxy.restore();
+      }
+    }
+  }
+
+  private static void interrupt(DatabaseProxy proxy, boolean stalled) {
+    if (stalled) {
+      proxy.stall();
+    } else {
+      proxy.cut();
+    }
   }
 
   @Test

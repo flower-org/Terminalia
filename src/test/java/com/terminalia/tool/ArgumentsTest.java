@@ -19,6 +19,7 @@ import java.util.Map;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -185,6 +186,28 @@ class ArgumentsTest {
     assertTrue(access(FILE).problems().isEmpty());
     var args = CommandResolver.resolve(access, given(), secrets).args();
     assertFalse(args.contains("--comment"), args.toString());
+  }
+
+  /** As if the tool had been changed without its permissions. */
+  @Test
+  void limitsThatDontSuitTheToolAllowNothing() throws IOException {
+    Tool tool = access(FILE).tool();
+    for (Map<String, Limit> limits :
+        List.of(
+            Map.of("renamed", new Limit(List.of("x"), null, null)),
+            Map.of("comment", new Limit(null, null, BigDecimal.TEN)))) {
+      ToolAccess access = new ToolAccess(tool, 1, List.of(limits));
+      assertEquals(1, access.problems().size(), access.problems().toString());
+      Map<String, ?> params = given("comment", "x");
+      for (Executable use :
+          List.<Executable>of(
+              () -> CommandResolver.resolve(access, params, secrets),
+              () -> CommandResolver.preview(access, params))) {
+        assertEquals(403, assertThrows(ApiException.class, use).status().value());
+      }
+      // Another permission still does
+      CommandResolver.preview(new ToolAccess(tool, 1, List.of(limits, Map.of())), params);
+    }
   }
 
   @Test

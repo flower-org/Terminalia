@@ -52,6 +52,16 @@ CREATE TABLE IF NOT EXISTS tool_permissions (
   FOREIGN KEY (tool_id) REFERENCES tools (id)
 ) ENGINE = InnoDB;
 
+-- The gateway that uses this database, as there may be only one: each ends the terminals it doesn't have itself
+CREATE TABLE IF NOT EXISTS gateway_claims (
+  name        VARCHAR(16)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+  -- A new one for each start
+  instance    VARCHAR(36)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  host        VARCHAR(255) CHARACTER SET utf8mb4 NOT NULL,
+  -- Every few seconds, by the database's clock
+  renewed_at  DATETIME(3)  NOT NULL
+) ENGINE = InnoDB;
+
 CREATE TABLE IF NOT EXISTS terminals (
   id                  VARCHAR(36)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
   user_id             VARCHAR(36)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

@@ -231,6 +231,7 @@ Launch rules:
 - The executable is an absolute path, and arguments are passed as an array. No shell is involved locally.
 - Every parameter is typed. Free text must match a full-string pattern, and cannot start with `-` unless the tool allows it; otherwise a value could become an option.
 - A placeholder expands within one argument and never splits into several.
+- A limit that does not suit the tool, on a parameter it no longer has or a range for text, allows nothing. The import refuses it, and a tool with one in the database cannot be used.
 - What a permission limits can't be left out: the program's own default might be more than the permission allows.
 - The environment is built from an allowlist. The gateway's own environment is not inherited.
 - Permissions are checked at launch. The resolved command and tool version are stored with the terminal.
@@ -394,6 +395,9 @@ stateDiagram-v2
 - **A silent database connection is closed.** If nothing is sent or received on it for 20 seconds (`terminalia.database.response-timeout`), the operation waiting for it fails. An operation that keeps exchanging data may take longer. Upgrading the tables at startup is the exception, as it may take long.
 - If the connection is lost during a launch's commit, the gateway may not know whether the launch was saved. It then does not start the tool. Every 5 minutes, and soon after such a launch, it marks terminals `FAILED` that are in the database but that it does not have.
 - Stopping the gateway waits up to 5 seconds for what is not saved yet. If the database is still away, or the gateway crashes, those ends and their audit entries are lost, as they are only in memory. When stopping, the log names them. The next start marks these terminals terminated and audits that.
+- **Only one gateway can use a database**, because each ends the terminals there that it does not have. It claims the database when it starts, renews the claim every 5 seconds, and gives it back when it stops. A second gateway refuses to start. If the first one crashed, its claim expires after 90 seconds.
+- **A gateway that cannot renew its claim for 60 seconds ends its terminals and exits.** It goes by its own clock, as it cannot see whether another has taken over. So terminals survive a database outage of up to about a minute. If ending them takes more than 20 seconds, the gateway stops at once, as in a crash.
+- Two limits remain. A local tool that ignores `SIGHUP` can outlive a gateway that stopped at once. And a gateway that was paused itself, because its machine was suspended or its JVM stood still, notices only afterwards that its claim is lost: until then, two gateways can overlap.
 - Terminals do not survive a gateway restart. Stopping the gateway asks them to end, and after 5 seconds kills those that are left, including a tool that only finishes starting then. After a crash, the next start marks them terminated and audits that; the kernel hangs up their PTYs when the gateway dies.
 
 ## Recording and replay
@@ -432,7 +436,7 @@ The audit log is separate from recordings and append-only. It covers sign-in fai
 
 ## Data model
 
-The database holds users, roles, tools, permissions, terminals, recording metadata and the audit log. Recording contents stay on disk.
+The database holds users, roles, tools, permissions, terminals, recording metadata and the audit log, and which gateway is using it. Recording contents stay on disk.
 
 ```mermaid
 erDiagram

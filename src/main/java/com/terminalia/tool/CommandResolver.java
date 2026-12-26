@@ -211,6 +211,11 @@ public final class CommandResolver {
   }
 
   private static boolean fits(Tool tool, Map<String, Limit> limits, Map<String, String> values) {
+    // One on a parameter that the tool no longer has can't be checked, so it isn't met
+    Set<String> names = tool.params().stream().map(Param::name).collect(Collectors.toSet());
+    if (!names.containsAll(limits.keySet())) {
+      return false;
+    }
     return tool.params().stream()
         .allMatch(
             param -> {

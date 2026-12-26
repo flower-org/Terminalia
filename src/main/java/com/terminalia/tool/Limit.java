@@ -14,6 +14,7 @@ public record Limit(@Nullable List<String> values, @Nullable BigDecimal min, @Nu
       BigDecimal number = new BigDecimal(value);
       return (min == null || number.compareTo(min) >= 0) && (max == null || number.compareTo(max) <= 0);
     }
-    return true;
+    // A range of what isn't a number any more: the tool has changed since
+    return min == null && max == null;
   }
 }
