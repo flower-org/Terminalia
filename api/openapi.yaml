@@ -374,6 +374,14 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Tool" }
 
+    Place:
+      type: object
+      description: A zone, or a system in one. Its name can change, its ID can't
+      required: [id, name]
+      properties:
+        id: { type: string, example: clickhouse }
+        name: { type: string, example: ClickHouse }
+
     Tool:
       type: object
       required: [id, name, parameters, recorded, zone]
@@ -389,13 +397,11 @@ components:
           type: boolean
           description: Whether terminals are recorded, so the UI can tell the user before launch
         zone:
-          type: string
-          description: Where to list the tool, `General` if it has no zone. It has no other effect
-          example: ClickHouse
+          allOf: [{ $ref: "#/components/schemas/Place" }]
+          description: Where the tool is. `general` is the zone of tools that don't name one
         system:
-          type: string
-          description: Where to list the tool in its zone. Absent if it's directly in the zone
-          example: Recovery
+          allOf: [{ $ref: "#/components/schemas/Place" }]
+          description: Where the tool is in its zone. Absent if it's directly in the zone
         command:
           type: array
           description: >
@@ -549,11 +555,17 @@ components:
 
     Terminal:
       type: object
-      required: [id, toolId, toolName, state, createdAt]
+      required: [id, toolId, toolName, zone, state, createdAt]
       properties:
         id: { type: string, format: uuid }
         toolId: { $ref: "#/components/schemas/ToolId" }
         toolName: { type: string }
+        zone:
+          allOf: [{ $ref: "#/components/schemas/Place" }]
+          description: Where the tool was when it was launched, with the name that had then
+        system:
+          allOf: [{ $ref: "#/components/schemas/Place" }]
+          description: Where it was in its zone. Absent if it was directly in the zone
         state: { $ref: "#/components/schemas/TerminalState" }
         createdAt: { type: string, format: date-time }
         endedAt:
@@ -617,11 +629,11 @@ components:
         toolId: { $ref: "#/components/schemas/ToolId" }
         toolName: { type: string }
         zone:
-          type: string
-          description: Where the tool is listed now, as in `Tool`
+          allOf: [{ $ref: "#/components/schemas/Place" }]
+          description: Where the tool was when it was launched, with the name that had then
         system:
-          type: string
-          description: Where the tool is listed in its zone now, as in `Tool`
+          allOf: [{ $ref: "#/components/schemas/Place" }]
+          description: Where it was in its zone. Absent if it was directly in the zone
         userId:
           type: string
           description: The user who ran the tool

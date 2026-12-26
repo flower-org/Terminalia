@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.db.Audit;
@@ -23,6 +24,7 @@ import com.terminalia.terminal.TerminalManager;
 import com.terminalia.terminal.TestBackends;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Tool;
+import io.vertx.core.Promise;
 import io.vertx.sqlclient.Tuple;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -47,6 +49,7 @@ import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -56,6 +59,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
 import java.util.Set;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -108,6 +112,10 @@ class GatewayIT {
       users:
         - { certIdentity: alice@example.com, displayName: Alice, roles: [staff, admin] }
         - { certIdentity: bob@example.com, displayName: Bob, roles: [staff] }
+      zones:
+        general: { recordingOptional: true }
+        service-a: { name: Service A, recordingOptional: true, systems: { greetings: { name: Greetings } } }
+        hidden: { name: Hidden, systems: { vault: { name: Vault } } }
       tools:
         - { id: cat, name: Echo, runAs: "@ME@", executable: /bin/cat }
         - id: script
@@ -141,10 +149,10 @@ class GatewayIT {
             ratio: { type: number, min: 0, max: 2.5, optional: true }
             comment: { type: string, optional: true }
             token: { type: string, sensitive: true, optional: true }
-        - { id: casual, zone: Service A, system: Greetings, runAs: "@ME@", executable: /bin/echo, args: [hello], recording: best_effort }
+        - { id: casual, zone: service-a, system: greetings, runAs: "@ME@", executable: /bin/echo, args: [hello], recording: best_effort }
         - { id: silent, backend: ssh, host: "127.0.0.1:@PORT@", remoteUser: tester, executable: /bin/true }
         - { id: marker, runAs: "@ME@", executable: /usr/bin/touch, args: ["@MARKER@"] }
-        - { id: secret, zone: Hidden, system: Vault, runAs: "@ME@", executable: /bin/true }
+        - { id: secret, zone: hidden, system: vault, runAs: "@ME@", executable: /bin/true }
       permissions:
         - { role: staff, tool: cat }
         - { role: staff, tool: script, constraints: { word: [one] } }
@@ -182,7 +190,7 @@ class GatewayIT {
             List.of(env("HOST", "")), env("DATABASE", "terminalia"), env("USER", "terminalia"),
             env("PASSWORD", "terminalia"), 1, false, true, Duration.ofSeconds(20));
     try (Database database = new Database(config, Runnable::run)) {
-      database.createSchema().join();
+      database.prepare(true).join();
       for (String table : List.of("recordings", "recording_storage")) {
         database.read(c -> c.query("DELETE FROM " + table).execute()).join();
       }
@@ -251,8 +259,8 @@ class GatewayIT {
     }
   }
 
-  private static void importTools(String yaml) {
-    new ToolStore(context.getBean(Database.class)).replaceAll(ImportFile.parse(yaml)).join();
+  private static String importTools(String yaml) {
+    return new ToolStore(context.getBean(Database.class)).replaceAll(ImportFile.parse(yaml)).join();
   }
 
   private static HttpClient client(Path certificates, @Nullable String user) throws Exception {
@@ -497,47 +505,158 @@ class GatewayIT {
     assertFalse(shown.contains("Hidden") || shown.contains("Vault"), shown);
   }
 
-  /** Also of one that has moved since, or may not be run any more. */
+  private static String path(JsonNode shown) {
+    return shown.get("zone").get("name").asString() + "/" + shown.path("system").path("name").asString("");
+  }
+
+  private static final String CAT = "{ id: cat, ";
+  private static final String IN_RESEARCH = "{ id: cat, system: research, ";
+  private static final String GENERAL = "general: { recordingOptional: true }";
+  private static final String RENAMED =
+      "general: { name: Zürich, recordingOptional: true, systems: { research: { name: 'R&D \"x\"' } } }";
+
+  /** Whatever happens to the tool later: it moves, everything gets new names, or it's retired. */
   @Test
-  void showsWhereRecordedToolsAre() throws Exception {
-    String id = launch(alice, "cat", "{}");
-    terminate(alice, id);
-    assertEquals("General/", recordedIn(alice, id));
+  void keepsThePathOfEachLaunch() throws Exception {
+    String direct = launch(alice, "cat", "{}");
+    String nested;
+    String parents = "SELECT CONCAT(t.parent_id, ' ', r.parent_id, ' ', r.tool_id) FROM terminals t"
+        + " JOIN recordings r ON r.terminal_id = t.id WHERE t.id = ?";
     try {
-      importTools(tools.replace("{ id: cat, ", "{ id: cat, zone: Zürich, system: 'R&D \"x\"', "));
-      assertEquals("Zürich/R&D \"x\"", recordedIn(alice, id));
-      importTools(tools.replace("{ id: cat, ", "{ id: cat, zone: Moved, ").replace("  - { role: staff, tool: cat }\n", ""));
+      String moved = tools.replace(GENERAL, RENAMED).replace(CAT, IN_RESEARCH);
+      importTools(moved);
+      assertEquals("Zürich/R&D \"x\"", group(alice, "cat"));
+      // Still running, and later when it's only in the database
+      assertEquals("General/", path(get(alice, "/terminals/" + direct)));
+      terminate(alice, direct);
+      nested = launch(alice, "cat", "{}");
+      assertEquals("Zürich/R&D \"x\"", path(get(alice, "/terminals/" + nested)));
+      terminate(alice, nested);
+      assertEquals(List.of("zone:general zone:general cat"), strings(parents, direct));
+      assertEquals(List.of("system:general/research system:general/research cat"), strings(parents, nested));
+
+      // Without it, and without the system it was in
+      importTools(tools.replace(CAT, "{ id: other, ").replace("tool: cat }", "tool: other }"));
       assertEquals("none", group(alice, "cat"));
-      assertEquals("Moved/", recordedIn(alice, id));
-      assertEquals("none", recordedIn(bob, id));
+      assertEquals(403, post(alice, "cat", "{}").statusCode());
+      assertEquals("General/", recordedIn(alice, direct));
+      assertEquals("Zürich/R&D \"x\"", recordedIn(alice, nested));
+      assertEquals("none", recordedIn(bob, nested));
+    } finally {
+      importTools(tools);
+    }
+    assertEquals("General/", group(alice, "cat"));
+    assertEquals("Zürich/R&D \"x\"", recordedIn(alice, nested));
+    String ended = "SELECT 1 FROM terminals WHERE id = ? AND ended_at IS NOT NULL";
+    await("it's only in the database", () -> strings(ended, nested).size() == 1);
+    assertEquals("Zürich/R&D \"x\"", path(get(alice, "/terminals/" + nested)));
+  }
+
+  @Test
+  void savesWhetherARecordingWasRequired() throws Exception {
+    String required = "SELECT CAST(recording_required AS CHAR) FROM terminals WHERE id = ?";
+    String cat = launch(alice, "cat", "{}");
+    terminate(alice, cat);
+    assertEquals(List.of("1"), strings(required, cat));
+    assertEquals(List.of("0"), strings(required, launch(bob, "casual", "{}")));
+    String off = launch(bob, "script", "{\"word\":\"one\"}");
+    terminate(bob, off);
+    assertEquals(List.of("0"), strings(required, off));
+  }
+
+  @Test
+  void retiresWhatIsNoLongerInTheFile() throws Exception {
+    String state =
+        "SELECT CONCAT(id, ' ', CAST(retired AS CHAR)) FROM scopes"
+            + " WHERE id IN ('zone:hidden', 'system:hidden/vault', 'tool:secret') ORDER BY id";
+    String version = "SELECT CAST(version AS CHAR) FROM tools WHERE id = 'secret'";
+    List<String> before = strings(version);
+    String without =
+        tools.replaceAll("(?m)^ *hidden: .*\n", "").replaceAll("(?m)^.*(id|tool): secret.*\n", "");
+    assertFalse(without.contains("vault") || without.contains(": secret"), without);
+    try {
+      String summary = importTools(without);
+      assertTrue(summary.endsWith("Retired: system:hidden/vault, tool:secret, zone:hidden"), summary);
+      assertEquals(List.of("system:hidden/vault 1", "tool:secret 1", "zone:hidden 1"), strings(state));
+      assertEquals("none", group(alice, "secret"));
+      assertEquals(403, post(alice, "secret", "{}").statusCode());
+      // Again, it changes nothing
+      summary = importTools(without);
+      assertFalse(summary.contains("Retired") || summary.contains("Back again"), summary);
+      assertTrue(summary.contains("(0 new or changed)"), summary);
+    } finally {
+      String summary = importTools(tools);
+      assertTrue(summary.endsWith("Back again: system:hidden/vault, tool:secret, zone:hidden"), summary);
+    }
+    assertEquals(List.of("system:hidden/vault 0", "tool:secret 0", "zone:hidden 0"), strings(state));
+    assertEquals(before, strings(version));
+    assertEquals("Hidden/Vault", group(alice, "secret"));
+  }
+
+  /** Its recordings would belong to both. That's so for one that's retired as well. */
+  @Test
+  void refusesToMoveAToolToAnotherZone() throws Exception {
+    String elsewhere =
+        tools.replace(CAT, "{ id: cat, zone: service-a, ").replace("displayName: Bob,", "displayName: Robert,");
+    String retired = tools.replace(CAT, "{ id: other, ").replace("tool: cat }", "tool: other }");
+    String all = "SELECT CONCAT_WS(' ', id, parent_id, name, retired) FROM scopes ORDER BY id";
+    try {
+      for (String current : List.of(tools, retired)) {
+        importTools(current);
+        List<String> before = strings(all);
+        List<String> refused = load(context.getBean(Database.class), elsewhere);
+        assertEquals("1", refused.get(0), refused.get(1));
+        assertTrue(refused.get(1).contains("tool cat belongs to zone general"), refused.get(1));
+        assertEquals(!current.equals(tools), refused.get(1).contains("also while it's retired"));
+        assertEquals(before, strings(all));
+        assertEquals("Bob", get(bob, "/me").get("displayName").asString());
+      }
+      // A new one takes its place there
+      importTools(elsewhere.replace("{ id: cat, ", "{ id: cat-a, ").replace("tool: cat }", "tool: cat-a }"));
+      assertEquals("Service A/", group(bob, "cat-a"));
+      assertEquals("none", group(bob, "cat"));
     } finally {
       importTools(tools);
     }
   }
 
+  /** The import refuses that, but the database may still have it. */
+  @Test
+  void checksAtLaunchWhetherTheZoneNeedsRecordings() throws Exception {
+    assertEquals("Service A/Greetings", group(bob, "casual"));
+    try {
+      strings("UPDATE scopes SET recording_optional = 0 WHERE id = 'zone:service-a'");
+      assertEquals("none", group(bob, "casual"));
+      assertEquals(403, post(bob, "casual", "{}").statusCode());
+      assertEquals("General/", group(bob, "cat"));
+    } finally {
+      importTools(tools);
+    }
+    assertEquals("Service A/Greetings", group(bob, "casual"));
+  }
+
   private static String recordedIn(HttpClient user, String terminal) throws Exception {
     for (JsonNode each : get(user, "/recordings").get("items")) {
       if (each.get("terminalId").asString().equals(terminal)) {
-        return each.get("zone").asString() + "/" + each.path("system").asString("");
+        return path(each);
       }
     }
     return "none";
   }
 
-  /** What was stored before there were zones is the same as a file without them. Only a move makes a new version. */
+  /** Versions are of the definition: they don't change with a tool's place, or if a file is imported again. */
   @Test
-  void keepsVersionsOfToolsWithoutZones() {
-    String versions = "SELECT CONCAT_WS(' ', id, version) FROM tools WHERE enabled = 1 ORDER BY id";
+  void makesNewVersionsOnlyOfChangedTools() {
+    String versions = "SELECT CONCAT_WS(' ', id, version) FROM tools ORDER BY id";
     String cat = "SELECT CAST(version AS CHAR) FROM tools WHERE id = 'cat'";
     List<String> before = strings(versions);
-    strings("UPDATE tools SET definition = JSON_REMOVE(definition, '$.zone', '$.system') WHERE id = 'cat'");
-    assertEquals(List.of("0"), strings("SELECT CAST(definition LIKE '%\"zone\"%' AS CHAR) FROM tools WHERE id = 'cat'"));
-    importTools(tools);
-    assertEquals(before, strings(versions));
-    String version = strings(cat).get(0);
     try {
-      importTools(tools.replace("{ id: cat, ", "{ id: cat, zone: Moved, "));
-      assertEquals(Long.parseLong(version) + 1, Long.parseLong(strings(cat).get(0)));
+      importTools(tools);
+      importTools(tools.replace(GENERAL, RENAMED).replace(CAT, IN_RESEARCH));
+      assertEquals(before, strings(versions));
+      long version = Long.parseLong(strings(cat).get(0));
+      importTools(tools.replace("{ id: cat, name: Echo,", "{ id: cat, name: Repeat,"));
+      assertEquals(version + 1, Long.parseLong(strings(cat).get(0)));
     } finally {
       importTools(tools);
     }
@@ -546,7 +665,7 @@ class GatewayIT {
   private static String group(HttpClient user, String tool) throws Exception {
     for (JsonNode each : get(user, "/tools").get("items")) {
       if (each.get("id").asString().equals(tool)) {
-        return each.get("zone").asString() + "/" + each.path("system").asString("");
+        return path(each);
       }
     }
     return "none";
@@ -794,18 +913,6 @@ class GatewayIT {
   }
 
   @Test
-  void upgradesRolesWithoutDownloads() throws Exception {
-    strings("ALTER TABLE roles DROP COLUMN download_recordings");
-    try {
-      context.getBean(Database.class).createSchema().get(20, TimeUnit.SECONDS);
-      assertFalse(get(alice, "/me").get("downloadRecordings").asBoolean());
-    } finally {
-      importTools(tools);
-    }
-    assertTrue(get(alice, "/me").get("downloadRecordings").asBoolean());
-  }
-
-  @Test
   void masksSecretsInOutputAndRecordings() throws Exception {
     String secret = Files.readString(directory.resolve("dev/secrets/demo-token")).strip();
     String id = launch(bob, "leaky", "{}");
@@ -937,13 +1044,17 @@ class GatewayIT {
       for (var tool : stored.entrySet()) {
         String definition = tool.getValue().get(0).replace("\"id\":\"login\"", "\"id\":\"" + tool.getKey() + "\"");
         assertEquals(tool.getKey().matches("old-(default|enum)"), definition.contains("dummy-value"));
+        strings(
+            "INSERT INTO scopes (id, kind, parent_id, name, retired) VALUES (?, 'TOOL', 'zone:general', 'Old', 0)"
+                + " ON DUPLICATE KEY UPDATE retired = 0",
+            "tool:" + tool.getKey());
         database
             .transaction(
                 c ->
                     c.preparedQuery(
-                            "INSERT INTO tools (id, name, enabled, version, definition, updated_at)"
-                                + " VALUES (?, 'Old', 1, 1, ?, NOW(3)) ON DUPLICATE KEY UPDATE enabled = 1")
-                        .execute(Tuple.of(tool.getKey(), definition))
+                            "INSERT INTO tools (id, scope_id, version, definition, updated_at)"
+                                + " VALUES (?, ?, 1, ?, NOW(3)) ON DUPLICATE KEY UPDATE version = 1")
+                        .execute(Tuple.of(tool.getKey(), "tool:" + tool.getKey(), definition))
                         .compose(
                             ignored ->
                                 c.preparedQuery(
@@ -1216,13 +1327,15 @@ class GatewayIT {
       String id = UUID.randomUUID().toString();
       strings(
           "INSERT INTO terminals (id, user_id, tool_id, tool_name, tool_version, backend, command, state, created_at,"
-              + " ended_at) SELECT ?, t.user_id, t.tool_id, t.tool_name, t.tool_version, t.backend, t.command, t.state,"
-              + " t.created_at, t.ended_at FROM terminals t JOIN recordings r ON r.terminal_id = t.id WHERE r.id = ?",
+              + " ended_at, parent_id, zone_name, system_name, recording_required) SELECT ?, t.user_id, t.tool_id,"
+              + " t.tool_name, t.tool_version, t.backend, t.command, t.state, t.created_at, t.ended_at, t.parent_id,"
+              + " t.zone_name, t.system_name, t.recording_required FROM terminals t"
+              + " JOIN recordings r ON r.terminal_id = t.id WHERE r.id = ?",
           id, recording);
       strings(
-          "INSERT INTO recordings (id, user_id, terminal_id, input_recorded, state, size_bytes, duration_millis,"
-              + " started_at, expires_at) SELECT ?, user_id, ?, input_recorded, state, size_bytes, duration_millis,"
-              + " started_at, expires_at FROM recordings WHERE id = ?",
+          "INSERT INTO recordings (id, user_id, terminal_id, tool_id, parent_id, input_recorded, state, size_bytes,"
+              + " duration_millis, started_at, expires_at) SELECT ?, user_id, ?, tool_id, parent_id, input_recorded,"
+              + " state, size_bytes, duration_millis, started_at, expires_at FROM recordings WHERE id = ?",
           id, id, recording);
       Path pipe = directory.resolve(id + ".cast.enc");
       assertEquals(0, new ProcessBuilder("mkfifo", pipe.toString()).start().waitFor());
@@ -1877,6 +1990,189 @@ class GatewayIT {
     return List.of(String.valueOf(code), out.toString(StandardCharsets.UTF_8));
   }
 
+  private static Database database(String name) {
+    TerminaliaProperties.Database db = context.getBean(TerminaliaProperties.class).database();
+    return new Database(
+        new TerminaliaProperties.Database(
+            db.hosts(), name, db.user(), db.password(), 1, false, true, db.responseTimeout()),
+        Runnable::run);
+  }
+
+  private static String refused(Database database, boolean create) {
+    var error = assertThrows(CompletionException.class, () -> database.prepare(create).join());
+    return String.valueOf(error.getCause().getMessage());
+  }
+
+  private static List<String> rows(Database database, String sql) {
+    List<String> found = new ArrayList<>();
+    database.read(c -> c.query(sql).execute()).join().forEach(row -> found.add(String.valueOf(row.getValue(0))));
+    return found;
+  }
+
+  /** Skips the test if the account may not create databases whose names start with terminalia_. */
+  private static void createDatabase(String name) {
+    boolean allowed;
+    try {
+      strings("CREATE DATABASE " + name);
+      allowed = true;
+    } catch (CompletionException e) {
+      allowed = false;
+    }
+    assumeTrue(allowed, "The account may not create databases");
+  }
+
+  /**
+   * Two first imports at once, with the same tool in different zones. READ COMMITTED has no locks on rows that don't
+   * exist yet.
+   */
+  @Test
+  void importsOneFileAtATime() throws Exception {
+    String name = "terminalia_import_" + ProcessHandle.current().pid();
+    String yaml =
+        """
+        zones: { %1$s: { name: Zone %1$s } }
+        tools:
+          - { id: shared, zone: %1$s, runAs: me, executable: /bin/true }
+        """;
+    createDatabase(name);
+    try (Database a = database(name);
+        Database b = database(name);
+        Database other = database(name)) {
+      a.prepare(true).join();
+      for (Database each : List.of(a, b)) {
+        // Stays so, as it has only one connection
+        rows(each, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        // Its name depends on the server and its version
+        String level = "SHOW VARIABLES WHERE variable_name IN ('transaction_isolation', 'tx_isolation')";
+        assertEquals(
+            "READ-COMMITTED",
+            each.read(c -> c.query(level).execute()).join().iterator().next().getString(1));
+      }
+      // Holds up both after they have read what's there, unless one waits for the other before that
+      Promise<Void> release = Promise.promise();
+      CountDownLatch holding = new CountDownLatch(1);
+      var held =
+          other.transaction(
+              c ->
+                  c.query("INSERT INTO roles VALUES ('held', NULL, 0, 0, 0)").execute()
+                      .compose(
+                          x -> {
+                            holding.countDown();
+                            return release.future();
+                          }));
+      assertTrue(holding.await(10, TimeUnit.SECONDS));
+      var imports =
+          Map.of(
+              "a", new ToolStore(a).replaceAll(ImportFile.parse(yaml.formatted("a"))),
+              "b", new ToolStore(b).replaceAll(ImportFile.parse(yaml.formatted("b"))));
+      Thread.sleep(2000);
+      assertTrue(imports.values().stream().noneMatch(CompletableFuture::isDone));
+      release.complete();
+      held.join();
+
+      List<String> imported = new ArrayList<>();
+      imports.forEach(
+          (zone, done) -> {
+            Throwable error = done.handle((summary, e) -> e).join();
+            if (error == null) {
+              imported.add(zone);
+            } else {
+              assertTrue(String.valueOf(error).contains("tool shared belongs to zone"), String.valueOf(error));
+            }
+          });
+      assertEquals(1, imported.size(), imported.toString());
+      assertEquals(
+          List.of("zone:" + imported.get(0)), rows(other, "SELECT parent_id FROM scopes WHERE id = 'tool:shared'"));
+      assertEquals(
+          List.of("zone:" + imported.get(0), "zone:general"),
+          rows(other, "SELECT id FROM scopes WHERE kind = 'ZONE' ORDER BY id"));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  @Test
+  void createsTablesOnlyInAnEmptyDatabase() {
+    String name = "terminalia_empty_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    String tables = "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY 1";
+    try (Database database = database(name);
+        Database other = database(name)) {
+      assertTrue(refused(database, false).contains("is empty"));
+      assertEquals(List.of(), rows(database, tables));
+
+      // Someone else's, or from before there were versions
+      rows(database, "CREATE TABLE users (id INT PRIMARY KEY)");
+      assertTrue(refused(database, true).contains("has tables, but not"));
+      assertEquals(List.of("users"), rows(database, tables));
+      rows(database, "DROP TABLE users");
+
+      // It stopped before the end, or is still going on
+      rows(database, "CREATE TABLE schema_version (version INT NOT NULL PRIMARY KEY)");
+      assertTrue(refused(database, true).contains("isn't set up completely"));
+      assertEquals(List.of("schema_version"), rows(database, tables));
+      rows(database, "DROP TABLE schema_version");
+
+      // Two at once: at least one succeeds, and there's one complete set of tables
+      var both = List.of(database.prepare(true), other.prepare(true));
+      long succeeded = both.stream().filter(p -> p.handle((ignored, error) -> error == null).join()).count();
+      assertTrue(succeeded >= 1);
+      database.prepare(true).join();
+      other.prepare(false).join();
+      assertEquals(rows(context.getBean(Database.class), tables), rows(database, tables));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /** Another gateway like this one, as a process of its own that has to end by itself. Returns its exit code. */
+  private static int runGateway(Path output) throws Exception {
+    // Not as arguments, which every user of this machine could read
+    Path config = directory.resolve("refused.properties");
+    Files.write(config, Arrays.stream(settings).map(s -> s.substring("--".length())).toList());
+    Process gateway =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), TerminaliaApplication.class.getName(),
+                "--spring.config.additional-location=file:" + config)
+            .redirectErrorStream(true)
+            .redirectOutput(output.toFile())
+            .start();
+    try {
+      assertTrue(gateway.waitFor(40, TimeUnit.SECONDS), "It's still running");
+      return gateway.exitValue();
+    } finally {
+      gateway.destroyForcibly();
+    }
+  }
+
+  /** Neither a gateway nor an import touches it. */
+  @Test
+  void refusesTablesOfAnotherVersion() throws Exception {
+    String id = launch(alice, "cat", "{}");
+    Database database = context.getBean(Database.class);
+    String claimed = "SELECT instance FROM gateway_claims";
+    List<String> claim = strings(claimed);
+    strings("UPDATE schema_version SET version = version + 1000");
+    try {
+      for (boolean create : new boolean[] {false, true}) {
+        assertTrue(refused(database, create).contains("has version 1001 of the tables"));
+      }
+      Path output = directory.resolve("refused.log");
+      assertEquals(1, runGateway(output));
+      String said = Files.readString(output);
+      assertTrue(said.contains("has version 1001 of the tables"), said);
+      assertEquals(claim, strings(claimed));
+    } finally {
+      strings("UPDATE schema_version SET version = version - 1000");
+    }
+    database.prepare(false).join();
+    // By this gateway, as nobody has opened it: the other one would have said that it was restarted
+    String reason = "SELECT termination_reason FROM terminals WHERE id = ? AND ended_at IS NOT NULL";
+    await("it ends", () -> !strings(reason, id).isEmpty());
+    assertNotEquals(List.of("GATEWAY_RESTART"), strings(reason, id));
+  }
+
   /** It must not say that nothing was changed when that isn't known. */
   @Test
   void theImportSaysWhatItKnows() throws Exception {
@@ -2173,39 +2469,6 @@ class GatewayIT {
     assertEquals("GATEWAY_STOPPED", get(bob, path).get("problem").asString());
     HttpResponse<String> content = send(bob, "GET", "/api/v1" + path + "/content", null, false);
     assertTrue(content.body().contains("hello"), content.body());
-  }
-
-  @Test
-  void upgradesRecordingsWithoutStates() throws Exception {
-    Database database = context.getBean(Database.class);
-    String complete = launch(bob, "casual", "{}");
-    String failed = launch(bob, "casual", "{}");
-    awaitRecording(complete, "COMPLETE");
-    awaitRecording(failed, "COMPLETE");
-    String crashed = unfinishedRecordings().get(0);
-    strings("UPDATE terminals SET termination_reason = 'RECORDING_FAILED' WHERE id = ?", failed);
-    for (boolean interrupted : new boolean[] {false, true}) {
-      strings("UPDATE recordings SET size_bytes = 0, duration_millis = 0 WHERE terminal_id = ?", crashed);
-      try {
-        if (interrupted) {
-          strings("ALTER TABLE recordings MODIFY state VARCHAR(16) NULL");
-          strings("UPDATE recordings SET state = NULL, problem = NULL");
-        } else {
-          strings("ALTER TABLE recordings DROP COLUMN state, DROP COLUMN problem");
-        }
-      } finally {
-        database.createSchema().get(20, TimeUnit.SECONDS);
-      }
-      awaitRecording(complete, "COMPLETE");
-      awaitRecording(failed, "INCOMPLETE");
-      awaitRecording(crashed, "RECORDING");
-      assertEquals(List.of("null"), strings("SELECT size_bytes FROM recordings WHERE terminal_id = ?", crashed));
-      assertEquals(
-          List.of("NO"),
-          strings(
-              "SELECT is_nullable FROM information_schema.columns WHERE table_schema = DATABASE()"
-                  + " AND table_name = 'recordings' AND column_name = 'state'"));
-    }
   }
 
   @Test

@@ -5,6 +5,7 @@ import com.terminalia.api.model.RecordingProblem;
 import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.api.model.TerminationReason;
+import com.terminalia.tool.ToolPath;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlClient;
@@ -22,7 +23,7 @@ import org.jspecify.annotations.Nullable;
 
 /** Terminals and their recordings' metadata. */
 public final class TerminalStore {
-  /** Whether it was recorded, at least at first, is null until it has started. */
+  /** Whether it was recorded, at least at first, is null until it has started. The path is that of its launch. */
   public record TerminalRow(
       String id,
       String userId,
@@ -34,7 +35,8 @@ public final class TerminalStore {
       LocalDateTime createdAt,
       @Nullable LocalDateTime endedAt,
       @Nullable String recordingId,
-      @Nullable Boolean recorded) {}
+      @Nullable Boolean recorded,
+      ToolPath path) {}
 
   public record NewTerminal(
       String id,
@@ -47,7 +49,9 @@ public final class TerminalStore {
       String command,
       Instant createdAt,
       @Nullable String recordingId,
-      Instant recordingExpiresAt) {}
+      Instant recordingExpiresAt,
+      ToolPath path,
+      boolean recordingRequired) {}
 
   public record RecordingRow(
       String id,
@@ -62,8 +66,7 @@ public final class TerminalStore {
       @Nullable Long durationMillis,
       LocalDateTime startedAt,
       LocalDateTime expiresAt,
-      @Nullable String zone,
-      @Nullable String system) {}
+      ToolPath path) {}
 
   /** How a recording ended. The size and duration are of what can be replayed. */
   public record RecordingEnd(
@@ -85,15 +88,14 @@ public final class TerminalStore {
 
   private static final String TERMINALS =
       "SELECT t.id, t.user_id, t.tool_id, t.tool_name, t.state, t.termination_reason, t.exit_code, t.created_at,"
-          + " t.ended_at, r.id AS recording_id, t.recorded FROM terminals t LEFT JOIN recordings r"
-          + " ON r.terminal_id = t.id AND r.state <> 'FAILED' WHERE ";
+          + " t.ended_at, r.id AS recording_id, t.recorded, t.parent_id, t.zone_name, t.system_name"
+          + " FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id AND r.state <> 'FAILED' WHERE ";
 
-  /** The zone and system are where the tool is now, so that it's found in the same place as on the start page. */
   private static final String RECORDINGS =
-      "SELECT r.id, r.user_id, r.terminal_id, t.tool_id, t.tool_name, r.input_recorded, r.size_bytes,"
-          + " r.duration_millis, r.started_at, r.expires_at, r.state, r.problem,"
-          + " JSON_VALUE(d.definition, '$.zone'), JSON_VALUE(d.definition, '$.system')"
-          + " FROM recordings r JOIN terminals t ON t.id = r.terminal_id LEFT JOIN tools d ON d.id = t.tool_id WHERE ";
+      "SELECT r.id, r.user_id, r.terminal_id, r.tool_id, t.tool_name, r.input_recorded, r.size_bytes,"
+          + " r.duration_millis, r.started_at, r.expires_at, r.state, r.problem, r.parent_id, t.zone_name,"
+          + " t.system_name"
+          + " FROM recordings r JOIN terminals t ON t.id = r.terminal_id WHERE ";
 
   private final Database database;
 
@@ -109,13 +111,15 @@ public final class TerminalStore {
     Tuple row = Tuple.tuple();
     row.addString(t.id()).addString(t.userId()).addString(t.toolId()).addString(t.toolName()).addLong(t.toolVersion())
         .addString(t.backend()).addString(t.host()).addString(t.command()).addString(TerminalState.STARTING.getValue())
-        .addLocalDateTime(Database.utc(t.createdAt()));
+        .addLocalDateTime(Database.utc(t.createdAt())).addString(t.path().parentId()).addString(t.path().zoneName())
+        .addString(t.path().systemName()).addBoolean(t.recordingRequired());
     CompletableFuture<Void> inserted =
         database.transaction(
             c ->
                 c.preparedQuery(
                         "INSERT INTO terminals (id, user_id, tool_id, tool_name, tool_version, backend, host, command,"
-                            + " state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                            + " state, created_at, parent_id, zone_name, system_name, recording_required)"
+                            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                     .execute(row)
                     .compose(ignored -> insertRecording(c, t))
                     .compose(ignored -> Audit.insert(c, event)));
@@ -139,11 +143,12 @@ public final class TerminalStore {
       return Future.succeededFuture();
     }
     return c.preparedQuery(
-            "INSERT INTO recordings (id, user_id, terminal_id, input_recorded, state, started_at, expires_at)"
-                + " VALUES (?, ?, ?, 0, 'RECORDING', ?, ?)")
+            "INSERT INTO recordings (id, user_id, terminal_id, tool_id, parent_id, input_recorded, state, started_at,"
+                + " expires_at) VALUES (?, ?, ?, ?, ?, 0, 'RECORDING', ?, ?)")
         .execute(
             Tuple.of(
-                t.recordingId(), t.userId(), t.id(), Database.utc(t.createdAt()), Database.utc(t.recordingExpiresAt())))
+                t.recordingId(), t.userId(), t.id(), t.toolId(), t.path().parentId(), Database.utc(t.createdAt()),
+                Database.utc(t.recordingExpiresAt())))
         .mapEmpty();
   }
 
@@ -310,7 +315,7 @@ public final class TerminalStore {
     return new TerminalRow(
         row.getString(0), row.getString(1), row.getString(2), row.getString(3), TerminalState.fromValue(row.getString(4)),
         reason == null ? null : TerminationReason.fromValue(reason), row.getInteger(6), row.getLocalDateTime(7),
-        row.getLocalDateTime(8), row.getString(9), row.getBoolean(10));
+        row.getLocalDateTime(8), row.getString(9), row.getBoolean(10), path(row, 11));
   }
 
   public CompletableFuture<Void> deleteRecording(String id) {
@@ -354,7 +359,7 @@ public final class TerminalStore {
       values.addString(userId);
     }
     if (toolId != null) {
-      sql.append(" AND t.tool_id = ?");
+      sql.append(" AND r.tool_id = ?");
       values.addString(toolId);
     }
     if (from != null) {
@@ -380,12 +385,17 @@ public final class TerminalStore {
             });
   }
 
+  /** From the parent's id and the two names, which start at {@code column}. */
+  private static ToolPath path(Row row, int column) {
+    return ToolPath.of(row.getString(column), row.getString(column + 1), row.getString(column + 2));
+  }
+
   private static RecordingRow recording(Row row) {
     String problem = row.getString(11);
     return new RecordingRow(
         row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getBoolean(5),
         RecordingState.fromValue(row.getString(10)), problem == null ? null : RecordingProblem.fromValue(problem),
         row.getLong(6), row.getLong(7), row.getLocalDateTime(8), row.getLocalDateTime(9),
-        row.getString(12), row.getString(13));
+        path(row, 12));
   }
 }

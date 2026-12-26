@@ -8,6 +8,7 @@ import com.terminalia.api.model.CommandPart;
 import com.terminalia.api.model.CreateTerminalRequest;
 import com.terminalia.api.model.CommandPreview;
 import com.terminalia.api.model.CurrentUser;
+import com.terminalia.api.model.Place;
 import com.terminalia.api.model.PreviewArgument;
 import com.terminalia.api.model.PreviewRequest;
 import com.terminalia.api.model.Recording;
@@ -35,6 +36,7 @@ import com.terminalia.tool.Limit;
 import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool.Param;
 import com.terminalia.tool.ToolAccess;
+import com.terminalia.tool.ToolPath;
 import jakarta.servlet.http.HttpServletRequest;
 import java.math.BigDecimal;
 import java.net.URI;
@@ -120,9 +122,12 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         .thenApply(found -> ResponseEntity.ok(new ToolList(found.stream().map(Controllers::tool).toList())));
   }
 
-  /** The zone of a tool, also if it has none. */
-  private static String zone(@Nullable String name) {
-    return Objects.requireNonNullElse(name, "General");
+  private static Place zone(ToolPath path) {
+    return new Place(path.zone(), path.zoneName());
+  }
+
+  private static @Nullable Place system(ToolPath path) {
+    return path.system() == null || path.systemName() == null ? null : new Place(path.system(), path.systemName());
   }
 
   static Tool tool(ToolAccess access) {
@@ -133,8 +138,8 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             tool.name(),
             tool.params().stream().map(p -> parameter(p, access.permissions())).toList(),
             tool.recording() != com.terminalia.tool.Tool.Recording.OFF,
-            zone(tool.zone()));
-    result.setSystem(tool.system());
+            zone(access.path()));
+    result.setSystem(system(access.path()));
     result.setDescription(tool.description());
     // Null rather than none, which would say that it's shown but empty
     result.setCommand(null);
@@ -292,7 +297,10 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
 
   private static Terminal terminal(TerminalRow row) {
     Terminal result =
-        new Terminal(UUID.fromString(row.id()), row.toolId(), row.toolName(), row.state(), Database.utc(row.createdAt()));
+        new Terminal(
+            UUID.fromString(row.id()), row.toolId(), row.toolName(), zone(row.path()), row.state(),
+            Database.utc(row.createdAt()));
+    result.setSystem(system(row.path()));
     LocalDateTime endedAt = row.endedAt();
     result.setEndedAt(endedAt == null ? null : Database.utc(endedAt));
     result.setExitCode(row.exitCode());
@@ -336,9 +344,9 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     Recording result =
         new Recording(
             UUID.fromString(row.id()), UUID.fromString(row.terminalId()), row.toolId(), row.toolName(),
-            zone(row.zone()), row.userId(), row.state(), Database.utc(row.startedAt()),
+            zone(row.path()), row.userId(), row.state(), Database.utc(row.startedAt()),
             row.inputRecorded(), Database.utc(row.expiresAt()));
-    result.setSystem(row.system());
+    result.setSystem(system(row.path()));
     result.setProblem(row.problem());
     result.setSizeBytes(row.sizeBytes());
     result.setDurationMillis(row.durationMillis());

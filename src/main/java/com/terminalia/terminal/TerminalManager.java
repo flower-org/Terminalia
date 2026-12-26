@@ -299,7 +299,7 @@ public final class TerminalManager implements AutoCloseable {
         new NewTerminal(
             id, user.id(), tool.id(), tool.name(), access.version(), tool.backend().name().toLowerCase(Locale.ROOT),
             tool.host(), commandText, now, recorded ? UUID.randomUUID().toString() : null,
-            now.plus(config.recordings().retention()));
+            now.plus(config.recordings().retention()), access.path(), tool.recording() == Tool.Recording.REQUIRED);
 
     Startup startup = takeSlot(user.id(), id);
     return store
@@ -726,7 +726,7 @@ public final class TerminalManager implements AutoCloseable {
     if (cancelled != null && stored.endedAt() == null) {
       return new TerminalRow(
           stored.id(), stored.userId(), stored.toolId(), stored.toolName(), stored.state(), cancelled, null,
-          stored.createdAt(), null, stored.recordingId(), stored.recorded());
+          stored.createdAt(), null, stored.recordingId(), stored.recorded(), stored.path());
     }
     TerminalEnd end = saves.end(stored.id());
     if (end == null) {
@@ -735,7 +735,8 @@ public final class TerminalManager implements AutoCloseable {
     boolean replayable = end.recording() != null && end.recording().state() != RecordingState.FAILED;
     return new TerminalRow(
         stored.id(), stored.userId(), stored.toolId(), stored.toolName(), end.state(), end.reason(), end.exitCode(),
-        stored.createdAt(), Database.utc(end.endedAt()), replayable ? stored.recordingId() : null, stored.recorded());
+        stored.createdAt(), Database.utc(end.endedAt()), replayable ? stored.recordingId() : null, stored.recorded(),
+        stored.path());
   }
 
   private static TerminalRow row(RunningTerminal t) {
@@ -744,7 +745,7 @@ public final class TerminalManager implements AutoCloseable {
     return new TerminalRow(
         info.id(), info.userId(), info.toolId(), info.toolName(), t.state(), t.reason(),
         t.exitCode(), Database.utc(info.createdAt()), endedAt == null ? null : Database.utc(endedAt),
-        t.recorder() == null ? null : info.recordingId(), t.recorder() != null);
+        t.recorder() == null ? null : info.recordingId(), t.recorder() != null, info.path());
   }
 
   /** Asks the terminal to end, also if it's still starting, and returns without waiting for that. */

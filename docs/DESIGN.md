@@ -90,7 +90,7 @@ interface TerminalProcess {
 | Remote PTY | Apache MINA SSHD client |
 | Containers | Podman, rootless |
 | Browser terminal | xterm.js with the fit addon, served by the gateway from WebJars: no CDN, no npm build |
-| Database | MySQL or Percona from 8.0.21, or MariaDB from 10.2.6, for `JSON_VALUE`; standalone or on Galera |
+| Database | MySQL or Percona from 8.0.21, or MariaDB from 10.2.6; standalone or on Galera |
 | Database access | Vert.x MySQL client, with `flower-mysql-transactions` |
 | Recordings | Files on disk, asciicast v2 |
 
@@ -243,12 +243,15 @@ Launch rules:
 
 ### Zones and systems
 
-A tool can have a `zone`, such as ClickHouse, and a `system` in it, such as Recovery. The start page has a tab for each zone, with its systems as sections that open, and below them the tools that have no system, like folders and files. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. A tool without a zone is in the zone `General`. If none of a user's tools has a zone or system, they get a plain list.
+A **zone**, such as ClickHouse, is a team's area, and a **system** in it, such as Recovery, groups tools. A tool names its zone and system by ID, and both are defined under `zones` in the import file. Without a zone, a tool is in `general`, which always exists. The start page has a tab for each zone, with its systems as sections that open, and below them the tools that have no system, like folders and files. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. If all of a user's tools are directly in `general`, they get a plain list.
 
-- **They are only names for finding tools.** Permissions, launches and the audit log don't use them, and a tool's ID is still unique everywhere.
+- **Permissions don't use them yet**: they are still given per tool. A tool's ID is unique everywhere.
+- **IDs stay, names can change.** Zones, and the systems in one, must have different names, because users only see those.
+- **A tool can move within its zone, but not to another one.** The import refuses that, also for a tool that is retired. To transfer a tool, give it a new ID there and leave the old one out.
+- **All tools in a zone must have `recording: required`**, unless the zone has `recordingOptional: true`. This is checked at launch too: a tool that breaks the rule in the database cannot be used.
 - **The page makes the groups** from the tools the user may run, so its tabs and sections have only groups the user has something in.
-- **Running terminals and recordings are listed with them**, as `ClickHouse → Recovery → Verify backup`. It's where the tool is now, also if it was somewhere else when it ran, or is disabled. The arrow beside it goes to the tool. If the user may not run the tool, the arrow is disabled; a recording still has its path, but a running terminal only its name. The start page gets the tools once, so running terminals show changes to them after a reload.
-- **They are stored with the tool, as null if the file doesn't have them.** Tools stored before there were zones load as they are, and importing them again makes no new version. Moving a tool to another zone does.
+- **Terminals and recordings keep the path of their launch**, as `ClickHouse → Recovery → Verify backup`, with the names of that time. It stays the same if the tool moves, is renamed or is retired. The arrow beside it goes to the tool where it is now, and is disabled if the user may not run it.
+- **What is no longer in the file is retired, not deleted**: zones, systems and tools. If the same ID comes back, it is the same zone, system or tool again, and a tool's versions continue. The import's summary says what was retired and what came back.
 - **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 
 ## Arguments
@@ -444,6 +447,9 @@ erDiagram
     users ||--o{ user_roles : has
     roles ||--o{ user_roles : "given to"
     roles ||--o{ tool_permissions : grants
+    scopes |o--o{ scopes : contains
+    scopes ||--o| tools : "is"
+    scopes ||--o{ terminals : "launched from"
     tools ||--o{ tool_permissions : "permitted by"
     tools ||--o{ terminals : "launched as"
     users ||--o{ terminals : runs
@@ -470,11 +476,18 @@ erDiagram
         boolean download_recordings "those they may view"
         boolean manage_terminals "may end everyone's"
     }
+    scopes {
+        varchar id PK "such as zone:clickhouse, system:clickhouse/recovery or tool:verify-backup"
+        varchar kind "zone, system or tool"
+        varchar parent_id FK "null for a zone"
+        varchar name
+        boolean retired
+        boolean recording_optional "null unless a zone"
+    }
     tools {
         varchar id PK "such as tail-app-log"
-        varchar name
-        boolean enabled
-        bigint version "increases with every change"
+        varchar scope_id FK, UK
+        bigint version "increases with every change of the definition"
         json definition "backend, executable, arguments, parameters"
         datetime updated_at
     }
@@ -487,6 +500,9 @@ erDiagram
         varchar id PK
         varchar user_id FK
         varchar tool_id FK
+        varchar parent_id FK "the system or zone it was launched from"
+        varchar zone_name "as it was at launch"
+        varchar system_name "as it was at launch, null without a system"
         varchar tool_name "as it was at launch"
         bigint tool_version "as it was at launch"
         varchar backend "local, ssh or podman"
@@ -495,6 +511,7 @@ erDiagram
         varchar state
         varchar termination_reason "null unless terminated"
         int exit_code "null unless exited"
+        boolean recording_required "at launch"
         boolean recorded "whether recording started, null until the tool has"
         datetime created_at
         datetime ended_at "null while running"
@@ -502,6 +519,8 @@ erDiagram
     recordings {
         varchar id PK
         varchar user_id FK "the user who ran the terminal"
+        varchar tool_id FK "copied from the terminal"
+        varchar parent_id FK "copied from the terminal"
         varchar terminal_id FK, UK
         boolean input_recorded
         varchar state "recording, complete, incomplete, failed or unreadable"
@@ -528,15 +547,16 @@ erDiagram
 Conventions, following Poplavok's Ephemra schema:
 
 - Every table is InnoDB with a primary key, as Galera requires.
-- IDs are UUIDs generated by the gateway, so nothing depends on how `AUTO_INCREMENT` behaves on Galera.
+- IDs are UUIDs generated by the gateway, or come from the import file, as those of roles, zones, systems and tools do. Nothing depends on how `AUTO_INCREMENT` behaves on Galera.
 - ID columns use a binary collation, so they match exactly. So does `cert_identity`: a case-insensitive match could confuse two users.
 - Times are `DATETIME(3)` in UTC.
 - JSON is stored as `TEXT`, because MySQL and MariaDB implement a JSON column differently.
 - States are `VARCHAR`, not `ENUM`, so adding one needs no table rebuild.
+- `schema_version` has one row with the version of the tables. The gateway and the import check it before they do anything else, and refuse another version, or tables without one. There are no upgrades yet: a new version needs an empty database. With `terminalia.database.create-schema`, an empty database gets the tables. An import locks that row first, so there is only one at a time.
 
 Rules for the tables:
 
-- **Users and tools are disabled, not deleted**, so terminals and audit entries always point to a real one.
+- **Users are disabled, and zones, systems and tools retired, not deleted**, so terminals and audit entries always point to a real one.
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
 - **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.
 - **Expired recordings** lose both the file and the row. The terminal and its audit entries remain.

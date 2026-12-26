@@ -26,6 +26,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -50,6 +51,12 @@ public final class Database implements AutoCloseable {
 
   private static final int RETRIES = 4;
 
+  /** Of the tables. Increased with every change to terminalia-schema.sql, which has it as well. */
+  private static final int SCHEMA_VERSION = 1;
+
+  private static final String TABLES =
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()";
+
   private final TerminaliaProperties.Database config;
   private final Vertx vertx;
   private final Pool pool;
@@ -59,11 +66,10 @@ public final class Database implements AutoCloseable {
     this.config = config;
     this.executor = executor;
     vertx = Vertx.vertx(new VertxOptions().setEventLoopPoolSize(2));
-    pool = pool(config.responseTimeout());
+    pool = createPool();
   }
 
-  /** {@code responseTimeout} can be zero, for none. */
-  private Pool pool(Duration responseTimeout) {
+  private Pool createPool() {
     List<SqlConnectOptions> servers = new ArrayList<>();
     for (String host : config.hosts()) {
       int colon = host.lastIndexOf(':');
@@ -77,7 +83,7 @@ public final class Database implements AutoCloseable {
               .setCharset("utf8mb4")
               .setConnectTimeout(5_000)
               // Also closes those that are only unused for so long: the pool replaces them
-              .setIdleTimeout((int) responseTimeout.toMillis())
+              .setIdleTimeout((int) config.responseTimeout().toMillis())
               .setIdleTimeoutUnit(TimeUnit.MILLISECONDS));
     }
     return MySQLBuilder.pool()
@@ -145,8 +151,52 @@ public final class Database implements AutoCloseable {
         || error instanceof VertxException;
   }
 
-  /** Creates the tables that don't exist, and upgrades those of earlier versions. */
-  public CompletableFuture<Void> createSchema() {
+  /**
+   * Checks that the database has the tables of this version, and otherwise fails before anything is changed. Creates
+   * them if it's empty and {@code create} is set.
+   */
+  public CompletableFuture<Void> prepare(boolean create) {
+    Future<Void> prepared =
+        retried(() -> pool.query(TABLES).execute())
+            .compose(
+                rows -> {
+                  Set<String> tables = new HashSet<>();
+                  rows.forEach(row -> tables.add(row.getString(0)));
+                  if (tables.isEmpty() && create) {
+                    return createSchema();
+                  }
+                  if (!tables.contains("schema_version")) {
+                    return refused(
+                        tables.isEmpty()
+                            ? "is empty. Set terminalia.database.create-schema to create the tables"
+                            : "has tables, but not a version of Terminalia's. Use an empty one");
+                  }
+                  return checkVersion();
+                });
+    return completing(prepared);
+  }
+
+  private Future<Void> checkVersion() {
+    return retried(() -> pool.query("SELECT version FROM schema_version").execute())
+        .compose(
+            rows -> {
+              if (rows.size() != 1) {
+                return refused(
+                    "isn't set up completely. If nothing else is doing that at the moment, empty it and start again");
+              }
+              int version = rows.iterator().next().getInteger(0);
+              return version == SCHEMA_VERSION
+                  ? Future.succeededFuture()
+                  : refused("has version " + version + " of the tables, but this needs version " + SCHEMA_VERSION);
+            });
+  }
+
+  private Future<Void> refused(String why) {
+    return Future.failedFuture(new IllegalStateException("The database " + config.name() + " " + why));
+  }
+
+  /** Of two that do this at once, one fails with the first statement. */
+  private Future<Void> createSchema() {
     String schema;
     try (InputStream in = Database.class.getResourceAsStream("terminalia-schema.sql")) {
       if (in == null) {
@@ -154,84 +204,15 @@ public final class Database implements AutoCloseable {
       }
       schema = new String(in.readAllBytes(), StandardCharsets.UTF_8);
     } catch (IOException e) {
-      return CompletableFuture.failedFuture(e);
+      return Future.failedFuture(e);
     }
-    // Changing a large table may take long, without a word
-    Pool patient = pool(Duration.ZERO);
     Future<Void> created = Future.succeededFuture();
     for (String statement : schema.replaceAll("(?m)^\\s*--.*$", "").split(";", -1)) {
       if (!statement.isBlank()) {
-        created = created.compose(ignored -> patient.query(statement).execute().mapEmpty());
+        created = created.compose(ignored -> pool.query(statement).execute().mapEmpty());
       }
     }
-    return completing(
-        created
-            .compose(ignored -> addRecordingStates(patient))
-            .compose(ignored -> addDownloadPermission(patient))
-            .eventually(() -> patient.close()));
-  }
-
-  /**
-   * Upgrades a recordings table without states. MySQL has no ADD COLUMN IF NOT EXISTS. The state is made NOT NULL last,
-   * so an interrupted upgrade is noticed and continued.
-   */
-  private static Future<Void> addRecordingStates(Pool pool) {
-    return pool.query(
-            "SELECT is_nullable FROM information_schema.columns WHERE table_schema = DATABASE()"
-                + " AND table_name = 'recordings' AND column_name = 'state'")
-        .execute()
-        .compose(
-            rows -> {
-              Future<Void> added = Future.succeededFuture();
-              if (rows.size() == 0) {
-                added =
-                    statement(
-                        pool,
-                        "ALTER TABLE recordings ADD COLUMN state VARCHAR(16) NULL AFTER input_recorded,"
-                            + " ADD COLUMN problem VARCHAR(32) NULL AFTER state");
-              } else if (rows.iterator().next().getString(0).equals("NO")) {
-                return added;
-              }
-              // A size of 0 was given to those a crash interrupted: the gateway will look at their files again
-              return added
-                  .compose(
-                      ignored ->
-                          statement(
-                              pool,
-                              "UPDATE recordings r JOIN terminals t ON t.id = r.terminal_id SET"
-                                  + " r.problem = IF(r.size_bytes > 0 AND t.termination_reason = 'RECORDING_FAILED',"
-                                  + " 'WRITE_FAILED', NULL),"
-                                  + " r.state = CASE WHEN COALESCE(r.size_bytes, 0) = 0 THEN 'RECORDING'"
-                                  + " WHEN t.termination_reason = 'RECORDING_FAILED' THEN 'INCOMPLETE'"
-                                  + " ELSE 'COMPLETE' END WHERE r.state IS NULL"))
-                  .compose(
-                      ignored ->
-                          statement(
-                              pool,
-                              "UPDATE recordings SET size_bytes = NULL, duration_millis = NULL"
-                                  + " WHERE state = 'RECORDING'"))
-                  .compose(ignored -> statement(pool, "ALTER TABLE recordings MODIFY state VARCHAR(16) NOT NULL"));
-            });
-  }
-
-  /** Upgrades a roles table without it. Nobody has it until the next import. */
-  private static Future<Void> addDownloadPermission(Pool pool) {
-    return pool.query(
-            "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE()"
-                + " AND table_name = 'roles' AND column_name = 'download_recordings'")
-        .execute()
-        .compose(
-            rows ->
-                rows.size() > 0
-                    ? Future.succeededFuture()
-                    : statement(
-                        pool,
-                        "ALTER TABLE roles ADD COLUMN download_recordings BOOLEAN NOT NULL DEFAULT FALSE"
-                            + " AFTER view_recordings"));
-  }
-
-  private static Future<Void> statement(Pool pool, String sql) {
-    return pool.query(sql).execute().mapEmpty();
+    return created;
   }
 
   public static LocalDateTime utc(Instant instant) {

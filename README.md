@@ -21,13 +21,15 @@ The Spring interfaces are generated from `api/openapi.yaml` into `build/` on eve
 TERMINALIA_MYSQL_HOST=127.0.0.1 gradle test   # also _DATABASE, _USER, _PASSWORD: terminalia by default
 ```
 
+Two of these tests create a database of their own, named `terminalia_empty_...` and `terminalia_import_...`, and are skipped if the account may not.
+
 `PagesTest` tests the pages in Firefox, without a gateway, and is skipped if there's no `firefox`.
 
 One test needs a cgroup of its own, and is skipped otherwise: put `systemd-run --user --scope -p Delegate=yes` before `gradle --no-daemon test`.
 
 ## Try it
 
-Needs an empty MySQL (8.0.21 or later) or MariaDB (10.2.6 or later) database. The tools here run as your own account, which is for development only: such a tool can read the gateway's keys.
+Needs an empty MySQL (8.0.21 or later) or MariaDB (10.2.6 or later) database. One from an earlier build is refused, as there are no upgrades yet. The tools here run as your own account, which is for development only: such a tool can read the gateway's keys.
 
 ```sh
 scripts/dev-setup.sh        # certificates, keys and example tools, in dev/
@@ -46,9 +48,9 @@ In your browser, import `dev/alice.p12` (password `terminalia`) as your certific
 
 ## Tools and permissions
 
-Users, roles, tools and permissions are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. A role needs `downloadRecordings` to save recordings as files, which aren't encrypted and don't expire. Importing the file makes the database match: users and tools that aren't in the file are disabled. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
+Users, roles, zones, tools and permissions are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. A role needs `downloadRecordings` to save recordings as files, which aren't encrypted and don't expire. Importing the file makes the database match: users that aren't in the file are disabled, and zones, systems and tools are retired. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
 
-With many tools, give them a `zone`, and a `system` in it if you like: the start page then has a tab for each zone, with its systems and its own tools. This doesn't change who may run them: see [Zones and systems](docs/DESIGN.md#zones-and-systems).
+Define teams' areas under `zones`, with `systems` in them if you like, and give tools their `zone` and `system`: the start page then has a tab for each zone. All tools must be recorded, unless their zone has `recordingOptional: true`. Zones don't change who may run a tool: see [Zones and systems](docs/DESIGN.md#zones-and-systems).
 
 Arguments can be constant, optional, flags or options with a value, and users can be shown the command: see [Arguments](docs/DESIGN.md#arguments).
 
@@ -64,7 +66,7 @@ Linux is the supported platform for production, with cgroups v2 and a kernel fro
 
 All settings, with their defaults, are in [TerminaliaProperties](src/main/java/com/terminalia/TerminaliaProperties.java). In production:
 
-- Give the import its own database account. The gateway's needs no write access to `users`, `roles`, `user_roles`, `tools` or `tool_permissions`, and only `SELECT` and `INSERT` on `audit_events`.
+- Give the import its own database account. The gateway's needs no write access to `schema_version`, `users`, `roles`, `user_roles`, `scopes`, `tools` or `tool_permissions`, and only `SELECT` and `INSERT` on `audit_events`.
 - With systemd, set `Delegate=yes` in the gateway's unit, and `TERMINALIA_LOCAL_REQUIRECGROUPS=true`. Otherwise some of what a tool starts can keep running after its terminal has ended: see [Terminals](docs/DESIGN.md#terminal-lifecycle).
 - Leave `TERMINALIA_LOCAL_ALLOWGATEWAYACCOUNT` off, and allow the tools' accounts in `sudoers`.
 - On a Galera cluster, list its members in `TERMINALIA_DATABASE_HOSTS` and set `TERMINALIA_DATABASE_GALERA=true`.

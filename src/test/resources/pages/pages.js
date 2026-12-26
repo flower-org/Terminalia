@@ -2,7 +2,9 @@
 const WINDOW = 256 * 1024;
 const MAY_BE_LOST = 'Connected. Some of your input may not have reached the tool: check before you continue';
 
-const running = (more) => ({ id: 't1', toolId: 'echo', toolName: 'Echo', state: 'RUNNING', createdAt: '2026-01-01T00:00:00Z', ...more });
+/** A zone or system, as in the API. Its ID is made from the name here. */
+const place = (name) => name && { id: name.toLowerCase().replaceAll(' ', '-'), name };
+const running = (more) => ({ id: 't1', toolId: 'echo', toolName: 'Echo', zone: place('General'), state: 'RUNNING', createdAt: '2026-01-01T00:00:00Z', ...more });
 const endButton = () => document.querySelector('#running .actions button');
 const openLink = () => document.querySelector('#running a');
 
@@ -37,7 +39,7 @@ const RECORDED = [[1, 'o', 'a'], [10, 'o', 'b'], [10.05, 'o', 'c'], [30, 'o', 'd
 const asciicast = (events, header) =>
   [{ version: 2, width: 80, height: 24, ...header }, ...events].map((line) => JSON.stringify(line)).join('\n');
 
-const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', zone: 'General', startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000 };
+const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', zone: place('General'), startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000 };
 
 /** Opens a recording, and goes from its end, which it shows first, to its start. */
 async function replay(page, events, recording) {
@@ -770,7 +772,7 @@ export const checks = {
   async 'list: builds a form for every kind of argument, and previews the command'(page) {
     const parameter = (name, type, more) => ({ name, type, required: false, sensitive: false, ...more });
     const tool = {
-      id: 'args', name: 'Arguments', recorded: false, zone: 'General',
+      id: 'args', name: 'Arguments', recorded: false, zone: place('General'),
       command: [{ text: '/bin/x', executable: true }, { text: '--password=****', masked: true }, { text: '--mirror=eu' }, { text: "it's" }, { text: 'a****' }, { text: '--fix', parameter: 'fix' }, { text: '--release', parameter: 'release' }, { parameter: 'pkg' }],
       parameters: [
         parameter('pkg', 'ENUM', { required: true, allowedValues: ['nginx', 'curl'], label: 'Package' }),
@@ -787,7 +789,7 @@ export const checks = {
       ],
     };
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
-    (await page.request('GET', '/tools')).answer(200, { items: [tool, { id: 'old', name: 'Old', recorded: false, zone: 'General', parameters: [] }] });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool, { id: 'old', name: 'Old', recorded: false, zone: place('General'), parameters: [] }] });
     await answer(page, await list(page), []);
     const form = document.getElementById('form-args');
     const input = (name) => form.querySelector(`[data-parameter=${name}]`);
@@ -897,7 +899,7 @@ export const checks = {
 
   async 'list: has a tab for each zone, and its systems in it'(page) {
     const count = { type: 'INTEGER', name: 'count', required: false, sensitive: false, optional: true, included: false, defaultValue: '1' };
-    const tool = (id, zone, system) => ({ id, name: `Tool ${id}`, recorded: false, zone, system, parameters: [count, { ...count, name: 'token', type: 'STRING', defaultValue: undefined, sensitive: true }], command: [{ text: '/bin/x', executable: true }] });
+    const tool = (id, zone, system) => ({ id, name: `Tool ${id}`, recorded: false, zone: place(zone), system: place(system), parameters: [count, { ...count, name: 'token', type: 'STRING', defaultValue: undefined, sensitive: true }], command: [{ text: '/bin/x', executable: true }] });
     const items = [
       tool('b', 'MySQL', 'Recovery'), tool('z', 'ClickHouse', 'Reporter'), tool('a', 'ClickHouse', 'Recovery'), tool('old', 'General'),
       tool('c', 'ClickHouse', 'Reporter'), tool('evil', '<img src=x onerror=alert(1)>', '<b>bold</b>'), tool('long', 'W'.repeat(64), 'M'.repeat(64)),
@@ -969,14 +971,14 @@ export const checks = {
   },
 
   async 'list: a zone has tools of its own, after its systems'(page) {
-    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone, system, parameters: [] });
+    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone: place(zone), system: place(system), parameters: [] });
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
     (await page.request('GET', '/tools')).answer(200, { items: [
       tool('c', 'A', 'One'), tool('b', 'A'), tool('a', 'A'), tool('d', 'B', 'General'), tool('e', 'General'), tool('f', 'General', 'Two'),
     ] });
     const [terminals, recordings] = await list(page);
-    terminals.answer(200, { items: [running({ toolId: 'a' })] });
-    recordings.answer(200, { items: [{ ...RECORDING, userId: 'u1', state: 'COMPLETE', toolId: 'e', zone: 'General', system: undefined }] });
+    terminals.answer(200, { items: [running({ toolId: 'a', zone: place('A') })] });
+    recordings.answer(200, { items: [{ ...RECORDING, userId: 'u1', state: 'COMPLETE', toolId: 'e', zone: place('General'), system: undefined }] });
     const show = await page.until('the recording', () => document.querySelector('#recordings .show-tool'));
     const [a, b, general] = document.querySelectorAll('[role=tabpanel]');
     const inside = (panel) => [...panel.children].map((e) => `${e.querySelector(':scope > summary > h3')?.textContent ?? ''}:${[...e.querySelectorAll('form')].map((f) => f.id.slice(5)).join('+')}:${e.open ?? ''}`).join();
@@ -1000,7 +1002,8 @@ export const checks = {
   },
 
   async 'list: stays flat without zones'(page) {
-    const tool = (id) => ({ id, name: id, recorded: false, zone: 'General', parameters: [] });
+    // Whatever that zone is called
+    const tool = (id) => ({ id, name: id, recorded: false, zone: { id: 'general', name: 'Everyday' }, parameters: [] });
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
     (await page.request('GET', '/tools')).answer(200, { items: [tool('b'), tool('a')] });
     await answer(page, await list(page), []);
@@ -1009,12 +1012,20 @@ export const checks = {
     page.equal(document.getElementById('tools-title').hidden, false);
   },
 
+  async 'list: another zone called General is like any other'(page) {
+    const tool = (id, zone, name) => ({ id, name: id, recorded: false, zone: { id: zone, name }, parameters: [] });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool('b', 'x', 'General'), tool('a', 'general', 'Everyday')] });
+    await answer(page, await list(page), []);
+    page.equal([...document.querySelectorAll('[role=tab]')].map((tab) => tab.textContent).join(), 'Everyday,General');
+  },
+
   async 'list: shows where recorded tools are'(page) {
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice', downloadRecordings: true });
     (await page.request('GET', '/tools')).answer(200, { items: [] });
     const [terminals, recordings] = await list(page);
     terminals.answer(200, { items: [] });
-    const recording = (zone, system) => ({ ...RECORDING, userId: 'u1', state: 'COMPLETE', zone, system });
+    const recording = (zone, system) => ({ ...RECORDING, userId: 'u1', state: 'COMPLETE', zone: place(zone), system: place(system) });
     recordings.answer(200, { items: [
       recording('ClickHouse', 'Recovery'), recording('General'), recording('ClickHouse'), recording('<b>W</b>'.repeat(8), 'M'.repeat(64)),
     ] });
@@ -1041,7 +1052,7 @@ export const checks = {
 
   async 'list: goes from a recording to its tool'(page) {
     const parameters = Array.from({ length: 30 }, (_, i) => ({ name: `p${i}`, type: 'STRING', required: false, sensitive: false }));
-    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone, system, parameters });
+    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone: place(zone), system: place(system), parameters });
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
     (await page.request('GET', '/tools')).answer(200, { items: [tool('a', 'A', 'One'), tool('b', 'B', 'One'), tool('echo', 'B', 'Two')] });
     const [terminals, recordings] = await list(page);
@@ -1072,15 +1083,15 @@ export const checks = {
   },
 
   async 'list: shows where running tools are, and goes to them'(page) {
-    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone, system, parameters: [] });
+    const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone: place(zone), system: place(system), parameters: [] });
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
     (await page.request('GET', '/tools')).answer(200, { items: [tool('a', 'A', 'One'), tool('echo', 'ClickHouse', 'Recovery'), tool('b', 'ClickHouse', 'Reporter'), tool('flat', 'General')] });
-    await answer(page, await list(page), [running(), running({ id: 't2', toolId: 'flat' }), running({ id: 't3', toolId: 'gone' })]);
+    await answer(page, await list(page), [running({ zone: place('ClickHouse'), system: place('Recovery') }), running({ id: 't2', toolId: 'flat' }), running({ id: 't3', toolId: 'gone', zone: place('Retired') })]);
     const items = await page.until('the terminals', () => {
       const found = [...document.querySelectorAll('#running > li')];
       return found.length === 3 && found;
     });
-    page.equal(items.map((item) => item.querySelector('strong').textContent).join('|'), 'ClickHouse → Recovery → Echo|Echo|Echo');
+    page.equal(items.map((item) => item.querySelector('strong').textContent).join('|'), 'ClickHouse → Recovery → Echo|Echo|Retired → Echo');
     const arrows = items.map((item) => item.querySelector('.show-tool'));
     page.equal(arrows.map((arrow) => arrow.disabled).join(), 'false,false,true');
     page.equal(items.map((item) => [...item.querySelector('.actions').children].map((e) => e.textContent).join('+')).join(), 'Open+End,Open+End,Open+End');

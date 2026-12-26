@@ -31,8 +31,16 @@ import tools.jackson.databind.ValueDeserializer;
 import tools.jackson.databind.annotation.JsonDeserialize;
 import tools.jackson.dataformat.yaml.YAMLMapper;
 
-/** The YAML file administrators define users, roles, tools and permissions in, validated as a whole. */
-public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, List<Permission> permissions) {
+/** The YAML file administrators define users, roles, zones, tools and permissions in, validated as a whole. */
+public record ImportFile(
+    List<Role> roles,
+    List<User> users,
+    /* There's always the general one */
+    List<Zone> zones,
+    List<Tool> tools,
+    /* Where each tool is, by its id */
+    Map<String, ToolPath> paths,
+    List<Permission> permissions) {
   public record Role(
       String id,
       @Nullable String description,
@@ -43,6 +51,11 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
   public record User(String certIdentity, String displayName, List<String> roles, boolean enabled) {}
 
   public record Permission(String role, String tool, Map<String, Limit> constraints) {}
+
+  /** {@code recordingOptional}: whether its tools may do without a recording. */
+  public record Zone(String id, String name, boolean recordingOptional, List<SystemGroup> systems) {}
+
+  public record SystemGroup(String id, String name) {}
 
   /** What's wrong with the file, all of it at once. */
   public static class InvalidFileException extends RuntimeException {
@@ -55,6 +68,7 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
   private record RawFile(
       @Nullable Map<String, RawRole> roles,
       @Nullable List<RawUser> users,
+      @Nullable Map<String, RawZone> zones,
       @Nullable List<RawTool> tools,
       @Nullable List<RawPermission> permissions) {}
 
@@ -66,6 +80,11 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
 
   private record RawUser(
       @Nullable String certIdentity, @Nullable String displayName, @Nullable List<String> roles, @Nullable Boolean enabled) {}
+
+  private record RawZone(
+      @Nullable String name, @Nullable Boolean recordingOptional, @Nullable Map<String, RawSystem> systems) {}
+
+  private record RawSystem(@Nullable String name) {}
 
   private record RawMount(@Nullable String source, @Nullable String target, @Nullable Boolean writable) {}
 
@@ -202,7 +221,17 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       }
       unique(users, User::certIdentity, "user");
 
-      List<Tool> tools = or(raw.tools(), List.<RawTool>of()).stream().map(this::tool).toList();
+      List<Zone> zones = zones(or(raw.zones(), Map.<String, RawZone>of()));
+      List<Tool> tools = new ArrayList<>();
+      Map<String, ToolPath> paths = new LinkedHashMap<>();
+      for (RawTool rawTool : or(raw.tools(), List.<RawTool>of())) {
+        Tool tool = tool(rawTool);
+        tools.add(tool);
+        ToolPath path = path(tool, rawTool, zones);
+        if (path != null) {
+          paths.put(tool.id(), path);
+        }
+      }
       unique(tools, Tool::id, "tool");
       Map<String, Tool> byId = new LinkedHashMap<>();
       tools.forEach(t -> byId.put(t.id(), t));
@@ -230,7 +259,7 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
       if (!errors.isEmpty()) {
         throw new InvalidFileException(errors);
       }
-      return new ImportFile(roles, users, tools, permissions);
+      return new ImportFile(roles, users, zones, tools, paths, permissions);
     }
 
     private Tool tool(RawTool raw) {
@@ -284,21 +313,71 @@ public record ImportFile(List<Role> roles, List<User> users, List<Tool> tools, L
           raw.container() == null ? null : container(where, raw.container()),
           params,
           or(raw.recording(), Tool.Recording.REQUIRED),
-          or(raw.showCommand(), false),
-          group(where + "zone", raw.zone()),
-          group(where + "system", raw.system()));
+          or(raw.showCommand(), false));
     }
 
     /** Words with a space between them, without other spaces, control characters or ones without a width. */
     private static final Pattern GROUP_NAME =
         Pattern.compile("[^\\p{Z}\\p{Cc}\\p{Cf}]+( [^\\p{Z}\\p{Cc}\\p{Cf}]+)*");
 
-    /** Names that look the same must be the same, or there would be two groups with one name. */
-    private @Nullable String group(String what, @Nullable String name) {
+    private String groupName(String what, @Nullable String name, String fallback) {
       require(
           name == null || (name.length() <= 64 && GROUP_NAME.matcher(name).matches()),
-          what + " must be 1 to 64 characters, with single spaces between words and no invisible characters");
-      return name;
+          what + ": the name must be 1 to 64 characters, with single spaces between words and no invisible characters");
+      return or(name, fallback);
+    }
+
+    private List<Zone> zones(Map<String, RawZone> raw) {
+      List<Zone> zones = new ArrayList<>();
+      raw.forEach((id, zone) -> zones.add(zone(id, zone)));
+      if (!raw.containsKey(ToolPath.GENERAL)) {
+        zones.add(zone(ToolPath.GENERAL, null));
+      }
+      // Users only see the names
+      unique(zones, Zone::name, "a zone named");
+      return zones;
+    }
+
+    private Zone zone(String id, @Nullable RawZone raw) {
+      String where = "zone " + matching(id, ID, "zone id");
+      String fallback = id.equals(ToolPath.GENERAL) ? "General" : id;
+      if (raw == null) {
+        return new Zone(id, fallback, false, List.of());
+      }
+      List<SystemGroup> systems = new ArrayList<>();
+      or(raw.systems(), Map.<String, RawSystem>of())
+          .forEach(
+              (systemId, system) -> {
+                String what = where + ": system " + matching(systemId, ID, where + ": system id");
+                String name = system == null ? null : system.name();
+                systems.add(new SystemGroup(systemId, groupName(what, name, systemId)));
+              });
+      unique(systems, SystemGroup::name, where + ": a system named");
+      return new Zone(id, groupName(where, raw.name(), fallback), or(raw.recordingOptional(), false), systems);
+    }
+
+    /** Null if there's no such place. */
+    private @Nullable ToolPath path(Tool tool, RawTool raw, List<Zone> zones) {
+      String where = "tool " + tool.id() + ": ";
+      String zoneId = or(raw.zone(), ToolPath.GENERAL);
+      Zone zone = zones.stream().filter(z -> z.id().equals(zoneId)).findFirst().orElse(null);
+      if (zone == null) {
+        errors.add(where + "there's no zone " + zoneId + " in zones");
+        return null;
+      }
+      require(
+          tool.recording() == Tool.Recording.REQUIRED || zone.recordingOptional(),
+          where + "it has to be recorded, unless zone " + zoneId + " has recordingOptional: true");
+      if (raw.system() == null) {
+        return new ToolPath(zone.id(), zone.name(), null, null);
+      }
+      SystemGroup system =
+          zone.systems().stream().filter(s -> s.id().equals(raw.system())).findFirst().orElse(null);
+      if (system == null) {
+        errors.add(where + "zone " + zoneId + " has no system " + raw.system());
+        return null;
+      }
+      return new ToolPath(zone.id(), zone.name(), system.id(), system.name());
     }
 
     private Arg arg(String tool, @Nullable RawEntry entry, Map<String, Param> params, Set<String> used) {

@@ -11,6 +11,7 @@ import com.terminalia.recording.Recorder;
 import com.terminalia.recording.Recordings;
 import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool;
+import com.terminalia.tool.ToolPath;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -128,7 +129,10 @@ class RunningTerminalTest {
 
   private static RunningTerminal terminal(Stubborn process, Duration killDelay, @Nullable Recorder recorder) {
     Instant now = Instant.now();
-    NewTerminal info = new NewTerminal("id-1", "user", "tool", "tool", 1, "LOCAL", null, "tool", now, null, now);
+    NewTerminal info =
+        new NewTerminal(
+            "id-1", "user", "tool", "tool", 1, "LOCAL", null, "tool", now, null, now,
+            new ToolPath(ToolPath.GENERAL, "General", null, null), recorder != null);
     return new RunningTerminal(
         info, process, new Masker(List.of()), recorder == null ? Tool.Recording.OFF : Tool.Recording.REQUIRED,
         recorder, killDelay, ended -> {});

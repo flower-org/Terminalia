@@ -27,6 +27,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /** The kinds of arguments, what may be left out, and the command's preview. */
 class ArgumentsTest {
+  private static final ToolPath PATH = new ToolPath(ToolPath.GENERAL, "General", null, null);
+
   private static final String FILE =
       """
       roles: { limited: {}, free: {} }
@@ -75,7 +77,7 @@ class ArgumentsTest {
     ImportFile file = ImportFile.parse(yaml);
     var limits = file.permissions().stream().map(ImportFile.Permission::constraints).toList();
     return new ToolAccess(
-        file.tools().get(0), 1,
+        file.tools().get(0), 1, PATH, true,
         permissions.length == 0 ? limits : Arrays.stream(permissions).mapToObj(limits::get).toList());
   }
 
@@ -181,7 +183,7 @@ class ArgumentsTest {
     Tool tool = access(FILE).tool();
     String stored = Json.write(tool).replace("\"name\":\"comment\"", "\"name\":\"secret:api-key\"")
         .replace("\"param\":\"comment\"", "\"param\":\"secret:api-key\"");
-    ToolAccess access = new ToolAccess(ToolStore.tool(stored), 1, List.of(Map.of()));
+    ToolAccess access = new ToolAccess(ToolStore.tool(stored), 1, PATH, true, List.of(Map.of()));
     assertTrue(access.problems().toString().contains("secret:api-key: the name isn't valid"));
     assertTrue(access(FILE).problems().isEmpty());
     var args = CommandResolver.resolve(access, given(), secrets).args();
@@ -196,7 +198,7 @@ class ArgumentsTest {
         List.of(
             Map.of("renamed", new Limit(List.of("x"), null, null)),
             Map.of("comment", new Limit(null, null, BigDecimal.TEN)))) {
-      ToolAccess access = new ToolAccess(tool, 1, List.of(limits));
+      ToolAccess access = new ToolAccess(tool, 1, PATH, true, List.of(limits));
       assertEquals(1, access.problems().size(), access.problems().toString());
       Map<String, ?> params = given("comment", "x");
       for (Executable use :
@@ -206,7 +208,7 @@ class ArgumentsTest {
         assertEquals(403, assertThrows(ApiException.class, use).status().value());
       }
       // Another permission still does
-      CommandResolver.preview(new ToolAccess(tool, 1, List.of(limits, Map.of())), params);
+      CommandResolver.preview(new ToolAccess(tool, 1, PATH, true, List.of(limits, Map.of())), params);
     }
   }
 
@@ -273,14 +275,6 @@ class ArgumentsTest {
         """;
     // Equal, so importing it again doesn't make a new version
     assertEquals(ImportFile.parse(yaml).tools().get(0), ToolStore.tool(old));
-    Tool grouped = ImportFile.parse(yaml.replace("runAs:", "zone: Service A\n    system: Files\n    runAs:")).tools().get(0);
-    assertEquals("Service A Files", grouped.zone() + " " + grouped.system());
-    assertEquals(grouped, ToolStore.tool(Json.write(grouped)));
-    for (String name : List.of("''", "' A'", "'A '", "\"A\\nB\"", "Service  A", "\"\\u00a0\"", "\"\\u00a0A\"", "\"A\\u2003B\"",
-        "\"A\\u200bB\"", "x".repeat(65))) {
-      String invalid = yaml.replace("runAs:", "zone: " + name + "\n    runAs:");
-      assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(invalid), name);
-    }
     assertTrue(Json.write(ToolStore.tool(old)).contains("\"args\":[\"-n\",\"{lines}\",\"/etc/{file}\"]"));
   }
 

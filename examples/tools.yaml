@@ -1,5 +1,5 @@
-# The complete list of users, roles, tools and permissions. Import it with: java -jar Terminalia.jar import tools.yaml
-# Users and tools that aren't in the file are disabled.
+# The complete list of users, roles, zones, tools and permissions. Import it with: java -jar Terminalia.jar import tools.yaml
+# Users that aren't in the file are disabled, and zones, systems and tools are retired: their history stays.
 roles:
   support: { description: First-line support }
   dba: { description: Database administrators }
@@ -11,11 +11,24 @@ users:
   - { certIdentity: bob@example.com, displayName: Bob, roles: [support] }
   - { certIdentity: carol@example.com, displayName: Carol, roles: [auditor], enabled: false }
 
+# The start page has a tab for each zone, with its systems and its own tools. Names can change, but IDs are what
+# tools, terminals and recordings refer to. There's always a zone general, also if it isn't here
+zones:
+  applications:
+    name: Applications
+    systems:
+      logs: { name: Logs }
+  databases:
+    name: Databases
+    recordingOptional: false # the default: all tools in it must have recording: required
+    systems:
+      reporting: { name: Reporting }
+
 tools:
-  # The start page has a tab for each zone, with its systems and its own tools. Both are optional, and only for finding tools
+  # Zone and system are optional. A tool can move to another system, but never to another zone: that needs a new ID
   - id: tail-app-log
-    zone: Applications
-    system: Logs
+    zone: applications
+    system: logs
     name: Follow an application log
     backend: local
     runAs: logs-reader
@@ -26,8 +39,8 @@ tools:
       service: { type: enum, values: [billing, orders, auth] }
 
   - id: db-console
-    zone: Databases
-    system: Reporting
+    zone: databases
+    system: reporting
     name: Database console
     description: Read-only access to the reporting databases.
     backend: ssh
@@ -37,7 +50,7 @@ tools:
     args: ["--dbname", "{database}"]
     params:
       database: { type: enum, values: [orders, reporting] }
-    recording: required # the default; or best_effort, off
+    recording: required # the default; or best_effort or off, if the zone has recordingOptional: true
 
   # The image must already be installed for the account in runAs: Terminalia never pulls images
   - id: python

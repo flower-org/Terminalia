@@ -8,17 +8,38 @@ users:
   - { certIdentity: alice@example.com, displayName: Alice, roles: [everyone, auditor, admin] }
   - { certIdentity: bob@example.com, displayName: Bob, roles: [everyone] }
 
+zones:
+  this-machine:
+    name: This machine
+    systems:
+      monitoring: { name: Monitoring }
+      files: { name: Files }
+  examples:
+    name: Examples
+    systems:
+      arguments: { name: Arguments }
+      secrets: { name: Secrets }
+  clickhouse:
+    name: ClickHouse
+    systems:
+      recovery: { name: Recovery }
+      compactor: { name: Compactor }
+  mysql:
+    name: MySQL
+    systems:
+      monitoring: { name: Monitoring }
+
 tools:
   - id: top
-    zone: This machine
-    system: Monitoring
+    zone: this-machine
+    system: monitoring
     name: Processes
     description: Shows what's running on this machine.
     runAs: "@ACCOUNT@"
     executable: /usr/bin/top
   - id: read-file
-    zone: This machine
-    system: Files
+    zone: this-machine
+    system: files
     name: Read a system file
     runAs: "@ACCOUNT@"
     executable: /usr/bin/head
@@ -33,16 +54,16 @@ tools:
     runAs: "@ACCOUNT@"
     executable: /bin/cat
   - id: environment
-    zone: Examples
-    system: Secrets
+    zone: examples
+    system: secrets
     name: Environment
     description: Prints its environment. It has a secret token in it, which you won't see.
     runAs: "@ACCOUNT@"
     executable: /usr/bin/env
     env: { DEMO_TOKEN: "{secret:demo-token}" }
   - id: arguments
-    zone: Examples
-    system: Arguments
+    zone: examples
+    system: arguments
     name: Arguments
     description: Prints the arguments it gets, one per line in brackets. It has one of every kind.
     runAs: "@ACCOUNT@"
@@ -78,22 +99,22 @@ tools:
       token: { type: string, label: Token, sensitive: true, optional: true }
       service: { type: enum, label: Service, values: [billing, orders], default: billing }
   - id: uptime
-    zone: This machine
-    system: Monitoring
+    zone: this-machine
+    system: monitoring
     name: Uptime
     runAs: "@ACCOUNT@"
     executable: /usr/bin/uptime
   - id: disk-space
-    zone: This machine
-    system: Monitoring
+    zone: this-machine
+    system: monitoring
     name: Disk space
     runAs: "@ACCOUNT@"
     executable: /usr/bin/df
     args: [-h]
   # These only print what they would do
   - id: ch-restore
-    zone: ClickHouse
-    system: Recovery
+    zone: clickhouse
+    system: recovery
     name: Restore from backup
     description: Only pretends to.
     runAs: "@ACCOUNT@"
@@ -103,8 +124,8 @@ tools:
       database: { type: enum, label: Database, values: [reporting, production] }
       backup: { type: string, label: Backup, default: latest, suggestions: [latest, yesterday] }
   - id: ch-verify
-    zone: ClickHouse
-    system: Recovery
+    zone: clickhouse
+    system: recovery
     name: Verify backup
     description: Only pretends to.
     runAs: "@ACCOUNT@"
@@ -113,22 +134,22 @@ tools:
     params:
       database: { type: enum, label: Database, values: [reporting, production] }
   - id: ch-compactor-status
-    zone: ClickHouse
-    system: Compactor
+    zone: clickhouse
+    system: compactor
     name: Check status
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo
     args: [The compactor would be fine]
   # Directly in its zone, without a system
   - id: ch-version
-    zone: ClickHouse
+    zone: clickhouse
     name: Show version
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo
     args: [ClickHouse would say its version]
   - id: mysql-status
-    zone: MySQL
-    system: Monitoring
+    zone: mysql
+    system: monitoring
     name: Check status
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo

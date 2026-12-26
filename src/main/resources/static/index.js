@@ -291,8 +291,12 @@ const toolList = (tools) => element('ul', { className: 'list' }, ...tools.map(to
 /** The tools by zone or system, in alphabetical order. In a group, they keep theirs. */
 function grouped(tools, by) {
   const groups = new Map();
-  for (const tool of tools) groups.set(tool[by], [...(groups.get(tool[by]) ?? []), tool]);
-  return [...groups].sort(([a], [b]) => a.localeCompare(b));
+  for (const tool of tools) {
+    const { id, name } = tool[by];
+    if (!groups.has(id)) groups.set(id, [name, []]);
+    groups.get(id)[1].push(tool);
+  }
+  return [...groups.values()].sort(([a], [b]) => a.localeCompare(b));
 }
 
 function systemItem([name, tools], only) {
@@ -355,7 +359,7 @@ let permitted = new Map();
 
 function showTools(tools) {
   permitted = new Map(tools.map((tool) => [tool.id, tool]));
-  const flat = tools.every(({ zone, system }) => zone === 'General' && !system);
+  const flat = tools.every(isUngrouped);
   byId('tools-title').hidden = !flat;
   byId('tools').replaceChildren(...(flat ? [toolList(tools)] : zoneTabs(tools)));
   if (tools.length === 0) {
@@ -363,9 +367,12 @@ function showTools(tools) {
   }
 }
 
-/** Where the tool is and its name. Only that if it's not in any zone or system. */
+/** Directly in the zone for everything that has no other. Its ID stays the same if it gets another name. */
+const isUngrouped = ({ zone, system }) => zone.id === 'general' && !system;
+
+/** Where the tool is, or was at launch, and its name. Only that if it's ungrouped. */
 const pathOf = ({ zone, system, toolName }) =>
-  zone === 'General' && !system ? toolName : [zone, system, toolName].filter(Boolean).join(' → ');
+  isUngrouped({ zone, system }) ? toolName : [zone.name, system?.name, toolName].filter(Boolean).join(' → ');
 
 /** Goes to the tool in the list above, wherever it is, and highlights it until the user goes on. */
 function showTool(form) {
@@ -410,8 +417,6 @@ function runningItem(terminal) {
   const ending = isEnding(terminal);
   end.disabled = ending;
   const state = ending ? 'ending' : starting ? 'still starting' : terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
-  // Without a path if the user may not run it any more
-  const { zone, system } = permitted.get(terminal.toolId) ?? { zone: 'General' };
   return element(
     'li',
     { className: 'row' },
@@ -419,7 +424,7 @@ function runningItem(terminal) {
     element(
       'div',
       {},
-      element('strong', { textContent: pathOf({ zone, system, toolName: terminal.toolName }) }),
+      element('strong', { textContent: pathOf(terminal) }),
       element('p', { className: 'soft', textContent: `Started ${formatTime(terminal.createdAt)}, ${state}` }),
     ),
     element(

@@ -10,6 +10,7 @@ import com.terminalia.recording.RecordingReads;
 import com.terminalia.recording.Recordings;
 import com.terminalia.terminal.TerminalManager;
 import java.io.IOException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -50,8 +51,12 @@ public class GatewayConfig {
   @Bean
   Database database(TerminaliaProperties config, ExecutorService workExecutor) {
     Database database = new Database(config.database(), workExecutor);
-    if (config.database().createSchema()) {
-      database.createSchema().join();
+    try {
+      database.prepare(config.database().createSchema()).join();
+    } catch (CompletionException e) {
+      // Spring only closes what it was given, and the open one would keep the process from ending
+      database.close();
+      throw e;
     }
     return database;
   }

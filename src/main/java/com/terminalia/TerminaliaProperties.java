@@ -29,6 +29,7 @@ public record TerminaliaProperties(
    *
    * @param hosts the server, or the Galera members, as host or host:port
    * @param galera whether it's a Galera cluster: reads then wait for what other members have committed
+   * @param createSchema whether to create the tables if the database is empty. They are never changed
    * @param responseTimeout how long a connection may be without any traffic before it counts as lost and is closed
    */
   public record Database(

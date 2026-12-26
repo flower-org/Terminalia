@@ -20,6 +20,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /** The import file, and the commands its tools resolve to. */
 class ToolsTest {
+  private static final ToolPath PATH = new ToolPath(ToolPath.GENERAL, "General", null, null);
+
   private static final String FILE =
       """
       roles: { support: {}, dba: {} }
@@ -40,7 +42,7 @@ class ToolsTest {
 
   private static ToolAccess access(String yaml) {
     ImportFile file = ImportFile.parse(yaml);
-    return new ToolAccess(file.tools().get(0), 1, file.permissions().stream().map(p -> p.constraints()).toList());
+    return new ToolAccess(file.tools().get(0), 1, PATH, true, file.permissions().stream().map(p -> p.constraints()).toList());
   }
 
   private static CommandResolver.Resolved resolve(Object... params) throws IOException {
@@ -156,6 +158,8 @@ class ToolsTest {
     ImportFile file = ImportFile.parse(Files.readString(Path.of("examples/tools.yaml")));
     assertEquals(5, file.tools().size());
     assertEquals("dbread", file.tools().get(1).runAs());
+    assertEquals("system:databases/reporting", file.paths().get("db-console").parentId());
+    assertEquals("zone:general", file.paths().get("python").parentId());
     ImportFile.parse(Files.readString(Path.of("examples/dev-tools.yaml")).replace("@ACCOUNT@", "dev"));
   }
 
@@ -177,6 +181,64 @@ class ToolsTest {
     String changed = FILE.replace(parts[0], parts[1]);
     assertTrue(!changed.equals(FILE));
     assertThrows(RuntimeException.class, () -> ImportFile.parse(changed));
+  }
+
+  private static final String ZONES =
+      """
+      zones:
+        a: { name: Service A, recordingOptional: true, systems: { files: { name: Files }, plain: } }
+        b: { systems: { files: { name: Files } } }
+      tools:
+        - { id: t, zone: a, system: files, recording: off, runAs: me, executable: /bin/echo }
+        - { id: u, zone: b, runAs: me, executable: /bin/echo }
+        - { id: v, runAs: me, executable: /bin/echo }
+      """;
+
+  @Test
+  void readsZonesAndSystems() {
+    ImportFile file = ImportFile.parse(ZONES);
+    assertEquals(new ToolPath("a", "Service A", "files", "Files"), file.paths().get("t"));
+    assertEquals(new ToolPath("b", "b", null, null), file.paths().get("u"));
+    assertEquals(new ToolPath("general", "General", null, null), file.paths().get("v"));
+    assertEquals(
+        List.of("a Service A true", "b b false", "general General false"),
+        file.zones().stream().map(z -> z.id() + " " + z.name() + " " + z.recordingOptional()).toList());
+    assertEquals("plain", file.zones().get(0).systems().get(1).name());
+    for (ToolPath path : file.paths().values()) {
+      assertEquals(path, ToolPath.of(path.parentId(), path.zoneName(), path.systemName()));
+    }
+
+    ImportFile renamed = ImportFile.parse(ZONES.replace("zones:", "zones:\n  general: { name: Everyday }"));
+    assertEquals(new ToolPath("general", "Everyday", null, null), renamed.paths().get("v"));
+    // The longest there may be: the database has room for it
+    assertEquals(136, ToolPath.systemId("z".repeat(64), "s".repeat(64)).length());
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "zone: b,                | zone: c,                  | there's no zone c",
+        "zone: a, system: files  | zone: a, system: other    | has no system other",
+        "zone: b,                | zone: b, system: plain,   | has no system plain",
+        "id: v,                  | id: v, system: files,    | zone general has no system files",
+        "recordingOptional: true | recordingOptional: false  | it has to be recorded",
+        "zone: b,                | zone: b, recording: best_effort, | it has to be recorded",
+        "b: { systems            | b: { name: Service A, systems | a zone named Service A is defined twice",
+        "b: { systems            | b: { name: General, systems | a zone named General is defined twice",
+        "plain: }                | plain: { name: Files } }  | a system named Files is defined twice",
+        "b: { systems            | B: { systems              | zone id is missing or not valid",
+        "{ files: { name: Files } } } | { a/b: } }            | system id is missing or not valid",
+        "name: Service A         | name: 'Service  A'        | single spaces",
+        "name: Service A         | name: ''                  | single spaces",
+        "name: Service A         | name: \"A\\u200bB\"       | single spaces",
+        "name: Service A         | name: \"\\u00a0A\"        | single spaces",
+      })
+  void refusesZonesThatDontFit(String from, String to, String expected) {
+    String changed = ZONES.replace(from, to);
+    assertFalse(changed.equals(ZONES));
+    var error = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(changed));
+    assertTrue(String.valueOf(error.getMessage()).contains(expected), error.getMessage());
   }
 
   @ParameterizedTest

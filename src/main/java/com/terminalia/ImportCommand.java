@@ -37,14 +37,11 @@ final class ImportCommand {
     try (var context =
             new SpringApplicationBuilder(Settings.class).web(WebApplicationType.NONE).logStartupInfo(false).run();
         Database database = new Database(context.getBean(TerminaliaProperties.class).database(), Runnable::run)) {
-      if (context.getBean(TerminaliaProperties.class).database().createSchema()) {
-        try {
-          database.createSchema().join();
-        } catch (CompletionException e) {
-          System.err.println(
-              "The tables couldn't be created or upgraded, so nothing was imported: " + e.getCause());
-          return 1;
-        }
+      try {
+        database.prepare(context.getBean(TerminaliaProperties.class).database().createSchema()).join();
+      } catch (CompletionException e) {
+        System.err.println("Nothing was imported: " + e.getCause());
+        return 1;
       }
       return load(database, file, System.out, System.err);
     }
@@ -62,7 +59,9 @@ final class ImportCommand {
                 + " Import the same file again: that's safe either way. " + e.getCause());
         return 3;
       }
-      err.println("The import failed; nothing was changed: " + e.getCause());
+      Object why =
+          e.getCause() instanceof ToolStore.RejectedImportException rejected ? rejected.getMessage() : e.getCause();
+      err.println("The import failed; nothing was changed: " + why);
       return 1;
     }
   }
