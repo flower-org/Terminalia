@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -31,7 +32,9 @@ class ArgumentsTest {
 
   private static final String FILE =
       """
-      roles: { limited: {}, free: {} }
+      roles:
+        limited: { access: [{ tool: t, launch: allow, limits: { fix: [true], ratio: [0.50, 1], enabled: [false] } }] }
+        free: { access: [{ tool: t, launch: allow, limits: { package: [nginx] } }] }
       tools:
         - id: t
           runAs: nobody
@@ -58,9 +61,6 @@ class ArgumentsTest {
             comment: { type: string, optional: true }
             token: { type: string, sensitive: true, optional: true }
             service: { type: enum, values: [billing, orders], default: billing }
-      permissions:
-        - { role: limited, tool: t, constraints: { fix: [true], ratio: [0.50, 1], enabled: [false] } }
-        - { role: free, tool: t, constraints: { package: [nginx] } }
       """;
 
   @TempDir static Path directory;
@@ -75,7 +75,7 @@ class ArgumentsTest {
   /** With the permission of that number, or all. */
   private static ToolAccess access(String yaml, int... permissions) {
     ImportFile file = ImportFile.parse(yaml);
-    var limits = file.permissions().stream().map(ImportFile.Permission::constraints).toList();
+    var limits = file.permissions().stream().map(p -> Objects.requireNonNull(p.launch().limits())).toList();
     return new ToolAccess(
         file.tools().get(0), 1, PATH, true,
         permissions.length == 0 ? limits : Arrays.stream(permissions).mapToObj(limits::get).toList());
@@ -184,8 +184,8 @@ class ArgumentsTest {
     String stored = Json.write(tool).replace("\"name\":\"comment\"", "\"name\":\"secret:api-key\"")
         .replace("\"param\":\"comment\"", "\"param\":\"secret:api-key\"");
     ToolAccess access = new ToolAccess(ToolStore.tool(stored), 1, PATH, true, List.of(Map.of()));
-    assertTrue(access.problems().toString().contains("secret:api-key: the name isn't valid"));
-    assertTrue(access(FILE).problems().isEmpty());
+    assertTrue(ToolAccess.problems(access.tool(), true).toString().contains("secret:api-key: the name isn't valid"));
+    assertTrue(ToolAccess.problems(access(FILE).tool(), true).isEmpty());
     var args = CommandResolver.resolve(access, given(), secrets).args();
     assertFalse(args.contains("--comment"), args.toString());
   }
@@ -199,7 +199,6 @@ class ArgumentsTest {
             Map.of("renamed", new Limit(List.of("x"), null, null)),
             Map.of("comment", new Limit(null, null, BigDecimal.TEN)))) {
       ToolAccess access = new ToolAccess(tool, 1, PATH, true, List.of(limits));
-      assertEquals(1, access.problems().size(), access.problems().toString());
       Map<String, ?> params = given("comment", "x");
       for (Executable use :
           List.<Executable>of(

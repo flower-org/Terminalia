@@ -179,19 +179,39 @@ Points that need care:
 
 ## Access control
 
-Access is denied unless a permission allows it.
+Access is denied unless one of the user's roles allows it.
 
 - A **tool** is a program users may be allowed to run: its executable, arguments, parameters and where it runs.
-- A **permission** lets a role run one tool, optionally with limits on the parameter values.
 - A **terminal** is one running instance of a tool, started by one user.
+- A **role** has an `access` list. Each entry is for a [zone, a system in one](#zones-and-systems), or a tool, and says `launch: allow` or `launch: none`. For a tool, `allow` can have `limits` on the parameter values.
 
-Users get permissions through their roles. If several of a user's roles permit the same tool, the launch must fit at least one of those permissions in full; limits from different roles are not combined.
+What a role allows is decided for each role on its own:
 
-Tools and permissions are stored in the database. In the first version an administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction. Admin screens can come later. The format:
+- **The nearest entry counts**: the tool's, or else its system's, or else its zone's. Without an entry the role allows nothing. An entry for a zone or system also applies to tools added later.
+- **`none` only takes away what the same role would inherit.** It isn't a ban: another role can still allow the tool.
+- **One role must allow the whole launch.** Limits from different roles are not combined, and a role without limits makes those of another one pointless.
+- **`explicitLaunch: true` on a tool** means that only an entry for the tool itself allows it, not one for its zone or system. For Podman it is always so.
+
+The start page, the preview and the launch all use the same code for this, `Access`.
+
+Tools and roles are stored in the database. In the first version an administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction. Admin screens can come later. The format:
 
 ```yaml
+zones:
+  applications: { name: Applications }
+
+roles:
+  support:
+    access:
+      - { zone: applications, launch: allow }
+      - { tool: tail-app-log, launch: allow, limits: { service: [billing, orders] } }
+  dba:
+    access:
+      - { tool: db-console, launch: allow }
+
 tools:
   - id: tail-app-log
+    zone: applications
     backend: local
     runAs: logs-reader
     executable: /usr/bin/tail
@@ -210,20 +230,11 @@ tools:
       database: { type: enum, values: [orders, reporting] }
 
   - id: queue-status
+    zone: applications
     name: Queue status
     runAs: queue-reader
     executable: /usr/local/bin/queue-status
     env: { QUEUE_TOKEN: "{secret:queue-token}" }
-
-permissions:
-  - role: support
-    tool: tail-app-log
-    constraints:
-      service: [billing, orders]
-  - role: dba
-    tool: db-console
-  - role: support
-    tool: queue-status
 ```
 
 Launch rules:
@@ -231,11 +242,11 @@ Launch rules:
 - The executable is an absolute path, and arguments are passed as an array. No shell is involved locally.
 - Every parameter is typed. Free text must match a full-string pattern, and cannot start with `-` unless the tool allows it; otherwise a value could become an option.
 - A placeholder expands within one argument and never splits into several.
-- A limit that does not suit the tool, on a parameter it no longer has or a range for text, allows nothing. The import refuses it, and a tool with one in the database cannot be used.
-- What a permission limits can't be left out: the program's own default might be more than the permission allows.
+- A limit that does not suit the tool, such as one on a parameter it no longer has, allows nothing. The import refuses it. If the database has one, that role does not allow the tool at all, not even through its zone. Other roles still do, and the gateway's log says why.
+- What a role limits can't be left out: the program's own default might be more than the role allows.
 - The environment is built from an allowlist. The gateway's own environment is not inherited.
-- Permissions are checked at launch. The resolved command and tool version are stored with the terminal.
-- Changing a tool or permission affects new launches only. Running terminals continue unless an administrator ends them.
+- Access is checked at launch. The resolved command and tool version are stored with the terminal.
+- Changing a tool or a role affects new launches only. Running terminals continue, also without the right to start them, unless an administrator ends them or the user is disabled.
 
 **The allowlist controls what starts, not what the tool does next.** Many interactive programs can open a shell: `vim`, `less`, `psql` (`\!`) and others. In the example above, `db-console` effectively grants a shell as `dbread`. The real boundary is the operating-system account the tool runs as, so each tool needs a low-privilege `runAs` user and, where practical, a sandbox. Adding a tool should include a check for shell escapes.
 
@@ -245,13 +256,14 @@ Launch rules:
 
 A **zone**, such as ClickHouse, is a team's area, and a **system** in it, such as Recovery, groups tools. A tool names its zone and system by ID, and both are defined under `zones` in the import file. Without a zone, a tool is in `general`, which always exists. The start page has a tab for each zone, with its systems as sections that open, and below them the tools that have no system, like folders and files. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. If all of a user's tools are directly in `general`, they get a plain list.
 
-- **Permissions don't use them yet**: they are still given per tool. A tool's ID is unique everywhere.
+- **Roles can allow a whole zone or system**, see [Access control](#access-control). A tool's ID is unique everywhere.
 - **IDs stay, names can change.** Zones, and the systems in one, must have different names, because users only see those.
 - **A tool can move within its zone, but not to another one.** The import refuses that, also for a tool that is retired. To transfer a tool, give it a new ID there and leave the old one out.
 - **All tools in a zone must have `recording: required`**, unless the zone has `recordingOptional: true`. This is checked at launch too: a tool that breaks the rule in the database cannot be used.
 - **The page makes the groups** from the tools the user may run, so its tabs and sections have only groups the user has something in.
 - **Terminals and recordings keep the path of their launch**, as `ClickHouse → Recovery → Verify backup`, with the names of that time. It stays the same if the tool moves, is renamed or is retired. The arrow beside it goes to the tool where it is now, and is disabled if the user may not run it.
 - **What is no longer in the file is retired, not deleted**: zones, systems and tools. If the same ID comes back, it is the same zone, system or tool again, and a tool's versions continue. The import's summary says what was retired and what came back.
+- **Roles keep their entries for what is retired.** If it comes back, the file's entries count again. The import names each kept entry that the file no longer has, as it is then inherited. Its summary goes to the audit log too, cut off after 60,000 characters. A role that is not in the file is deleted, with everything it had: another one with the same ID starts with only what the file says.
 - **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 
 ## Arguments
@@ -284,7 +296,7 @@ Only options can be optional. An argument without a name, `{ param: package }`, 
 
 `included` says whether the form starts with the checkbox checked. It is false unless set, whether or not there is a default.
 
-**Permissions.** If a permission limits an optional parameter, a launch under it must include that parameter. Limits work on flags too: `dryRun: [true]` allows only launches with `--dry-run`. As always, one permission must allow the whole launch.
+**Limits.** If a role limits an optional parameter, a launch under it must include that parameter. Limits work on flags too: `dryRun: [true]` allows only launches with `--dry-run`. As always, one role must allow the whole launch.
 
 **The form** is folded under each tool. The line that's left shows the chosen values, but never sensitive ones. It opens by itself if something in it is missing or refused.
 
@@ -312,7 +324,7 @@ A tool that gets a secret is therefore trusted not to reveal it. Give one only t
 These rules avoid leaks through the masking itself:
 
 - **Sensitive values need at least 8 characters**, both secrets and what users type into `sensitive` parameters. Shorter ones are refused: they would turn up in ordinary output, and masking them there would tell what they are.
-- **A `sensitive` parameter is a string without a default, and permissions cannot list its values.** The browser gets defaults and lists of values, to build the form. The import refuses such tools, and one that is already in the database is not offered or run until it is corrected; the gateway's log says why. For permissions, only those of the user's own roles count: a bad one hides the tool from the users who have it, not from others.
+- **A `sensitive` parameter is a string without a default, and limits cannot list its values.** The browser gets defaults and lists of values, to build the form. The import refuses such tools, and one that is already in the database is not offered or run until it is corrected; the gateway's log says why. A role with such a limit does not allow the tool, but others still do.
 - **What is held back never depends on the output**, so timing does not reveal whether the start of a secret was typed.
 
 Passing `env` on needs support from what runs the tool:
@@ -436,21 +448,21 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 
 ## Audit
 
-The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recordings that could not start, recording views and downloads, also refused ones, and tool and permission changes. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
+The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recordings that could not start, recording views and downloads, also refused ones, and imports of tools and roles. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
 
 ## Data model
 
-The database holds users, roles, tools, permissions, terminals, recording metadata and the audit log, and which gateway is using it. Recording contents stay on disk.
+The database holds users, roles and what they allow, zones, systems, tools, terminals, recording metadata and the audit log, and which gateway is using it. Recording contents stay on disk.
 
 ```mermaid
 erDiagram
     users ||--o{ user_roles : has
     roles ||--o{ user_roles : "given to"
-    roles ||--o{ tool_permissions : grants
+    roles ||--o{ role_permissions : allows
     scopes |o--o{ scopes : contains
     scopes ||--o| tools : "is"
     scopes ||--o{ terminals : "launched from"
-    tools ||--o{ tool_permissions : "permitted by"
+    scopes ||--o{ role_permissions : "allowed by"
     tools ||--o{ terminals : "launched as"
     users ||--o{ terminals : runs
     users ||--o{ recordings : "recorded from"
@@ -491,10 +503,11 @@ erDiagram
         json definition "backend, executable, arguments, parameters"
         datetime updated_at
     }
-    tool_permissions {
+    role_permissions {
         varchar role_id PK, FK
-        varchar tool_id PK, FK
-        json constraints "narrower limits, null for none"
+        varchar scope_id PK, FK
+        varchar launch "allow or none, null if inherited"
+        json limits "for a tool: narrower limits, null for none"
     }
     terminals {
         varchar id PK

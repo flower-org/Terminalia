@@ -40,7 +40,7 @@ public final class CommandResolver {
   public record Shown(String text, boolean masked) {}
 
   /**
-   * Fails with 400 for values the tool doesn't accept, and 403 for values none of the permissions allows. An
+   * Fails with 400 for values the tool doesn't accept, and 403 for values none of the user's roles allows. An
    * IOException means a secret couldn't be read.
    */
   public static Resolved resolve(ToolAccess access, Map<String, ?> given, Secrets secrets) throws IOException {
@@ -141,7 +141,7 @@ public final class CommandResolver {
     return parts;
   }
 
-  /** The values by name, without those left out, if the tool accepts them and one of the permissions allows them. */
+  /** The values by name, without those left out, if the tool accepts them and one of the user's roles allows them. */
   private static Map<String, String> values(ToolAccess access, Map<String, ?> given, boolean preview) {
     Tool tool = access.tool();
     List<Field> errors = new ArrayList<>();

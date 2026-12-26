@@ -108,7 +108,28 @@ class GatewayIT {
 
   private static final String TOOLS =
       """
-      roles: { staff: {}, admin: { viewRecordings: true, downloadRecordings: true, manageTerminals: true } }
+      roles:
+        staff:
+          access:
+            - { launch: allow, tool: cat }
+            - { launch: allow, tool: script, limits: { word: [one] } }
+            - { launch: allow, tool: flood }
+            - { launch: allow, tool: stubborn }
+            - { launch: allow, tool: leaver }
+            - { launch: allow, tool: digest }
+            - { launch: allow, tool: missing }
+            - { launch: allow, tool: leaky }
+            - { launch: allow, tool: login }
+            - { launch: allow, zone: service-a }
+            - { launch: allow, tool: arguments, limits: { fix: [true] } }
+            - { launch: allow, tool: silent }
+            - { launch: allow, tool: marker }
+        admin:
+          viewRecordings: true
+          downloadRecordings: true
+          manageTerminals: true
+          access:
+            - { launch: allow, tool: secret }
       users:
         - { certIdentity: alice@example.com, displayName: Alice, roles: [staff, admin] }
         - { certIdentity: bob@example.com, displayName: Bob, roles: [staff] }
@@ -153,21 +174,6 @@ class GatewayIT {
         - { id: silent, backend: ssh, host: "127.0.0.1:@PORT@", remoteUser: tester, executable: /bin/true }
         - { id: marker, runAs: "@ME@", executable: /usr/bin/touch, args: ["@MARKER@"] }
         - { id: secret, zone: hidden, system: vault, runAs: "@ME@", executable: /bin/true }
-      permissions:
-        - { role: staff, tool: cat }
-        - { role: staff, tool: script, constraints: { word: [one] } }
-        - { role: staff, tool: flood }
-        - { role: staff, tool: stubborn }
-        - { role: staff, tool: leaver }
-        - { role: staff, tool: digest }
-        - { role: staff, tool: missing }
-        - { role: staff, tool: leaky }
-        - { role: staff, tool: login }
-        - { role: staff, tool: casual }
-        - { role: staff, tool: arguments, constraints: { fix: [true] } }
-        - { role: staff, tool: silent }
-        - { role: staff, tool: marker }
-        - { role: admin, tool: secret }
       """
           .replace("@ME@", System.getProperty("user.name"))
           .replace("@SLEEP@", SLEEP);
@@ -576,7 +582,11 @@ class GatewayIT {
     assertFalse(without.contains("vault") || without.contains(": secret"), without);
     try {
       String summary = importTools(without);
-      assertTrue(summary.endsWith("Retired: system:hidden/vault, tool:secret, zone:hidden"), summary);
+      assertTrue(
+          summary.endsWith(
+              "Retired: system:hidden/vault, tool:secret, zone:hidden."
+                  + " Kept permissions of what's retired: admin on tool:secret (launch: allow)"),
+          summary);
       assertEquals(List.of("system:hidden/vault 1", "tool:secret 1", "zone:hidden 1"), strings(state));
       assertEquals("none", group(alice, "secret"));
       assertEquals(403, post(alice, "secret", "{}").statusCode());
@@ -944,6 +954,304 @@ class GatewayIT {
     }
   }
 
+  /** Bob's role of the design's acceptance cases, with zones a, b and c. */
+  private static final String SUPPORT =
+      """
+      roles:
+        support:
+          access:
+            - { zone: a, launch: allow }
+            - { zone: a, system: a3, launch: none }
+            - { tool: a-verify, launch: allow, limits: { database: [reporting] } }
+            - { zone: b, launch: none }
+            - { zone: b, system: b5, launch: allow }
+            - { tool: b-restore, launch: none }
+      """;
+
+  private static final String PLACES =
+      """
+      zones:
+        a: { name: Zone A, systems: { a3: { name: System A3 } } }
+        b: { name: Zone B, systems: { b5: { name: System B5 }, b6: { name: System B6 } } }
+        c: { name: Zone C, systems: { c1: { name: System C1 } } }
+      """;
+
+  private static final String TOOLS_OF_SUPPORT =
+      """
+      tools:
+        - { id: a-status, zone: a, runAs: "@ME@", executable: /bin/echo }
+        - { id: a-other, zone: a, system: a3, runAs: "@ME@", executable: /bin/echo }
+        - id: a-verify
+          zone: a
+          system: a3
+          runAs: "@ME@"
+          executable: /bin/echo
+          showCommand: true
+          args: ["{database}"]
+          params: { database: { type: enum, values: [reporting, production] } }
+        - { id: a-explicit, zone: a, explicitLaunch: true, runAs: "@ME@", executable: /bin/echo }
+        - { id: b-direct, zone: b, runAs: "@ME@", executable: /bin/echo }
+        - { id: b-report, zone: b, system: b5, runAs: "@ME@", executable: /bin/echo }
+        - { id: b-restore, zone: b, system: b5, runAs: "@ME@", executable: /bin/echo, args: ["{count}"], params: { count: { type: integer, min: 1, max: 9, default: 5 } } }
+        - { id: c-tool, zone: c, system: c1, runAs: "@ME@", executable: /bin/echo }
+      """
+          .replace("@ME@", System.getProperty("user.name"));
+
+  /** The other tools, and these. Bob has the role support as well. */
+  private static String withSupport(String support, String... more) {
+    String all = tools;
+    for (String part : List.of(support, PLACES, TOOLS_OF_SUPPORT + String.join("", more))) {
+      String start = part.substring(0, part.indexOf('\n') + 1);
+      all = all.replaceFirst("(?m)^" + start, java.util.regex.Matcher.quoteReplacement(part));
+    }
+    return all.replace("displayName: Bob, roles: [staff]", "displayName: Bob, roles: [staff, support]");
+  }
+
+  private static String offered(HttpClient user) throws Exception {
+    List<String> ids = new ArrayList<>();
+    get(user, "/tools").get("items").forEach(t -> ids.add(t.get("id").asString()));
+    return String.join(" ", ids.stream().filter(id -> id.matches("[abc]-.*")).sorted().toList());
+  }
+
+  /** In the list, the preview and the launch: {@code database} is null for tools without parameters. */
+  private static void assertMayLaunch(boolean may, String tool, @Nullable String database) throws Exception {
+    String params = database == null ? "{}" : "{\"database\":\"" + database + "\"}";
+    HttpResponse<String> launched = post(bob, tool, params);
+    assertEquals(may ? 201 : 403, launched.statusCode(), tool + " " + database + ": " + launched.body());
+    if (database != null) {
+      assertEquals(may ? 200 : 403, preview(bob, tool, params).statusCode(), tool + " " + database);
+    }
+    if (may) {
+      String id = Json.MAPPER.readTree(launched.body()).get("id").asString();
+      String ended = "SELECT 1 FROM terminals WHERE id = ? AND ended_at IS NOT NULL";
+      await("it has ended", () -> strings(ended, id).size() == 1);
+    }
+  }
+
+  @Test
+  void allowsWhatTheNearestSettingOfARoleSays() throws Exception {
+    try {
+      importTools(withSupport(SUPPORT));
+      assertEquals("a-status a-verify b-report", offered(bob));
+      assertEquals("", offered(alice));
+      String shown = get(bob, "/tools").toString();
+      for (String hidden : List.of("Zone C", "System C1", "c-tool", "a-other", "a-explicit", "b-direct", "production")) {
+        assertFalse(shown.contains(hidden), hidden);
+      }
+      assertMayLaunch(true, "a-status", null);
+      assertMayLaunch(true, "a-verify", "reporting");
+      assertMayLaunch(false, "a-verify", "production");
+      assertMayLaunch(true, "b-report", null);
+      for (String tool : List.of("a-other", "a-explicit", "b-direct", "b-restore", "c-tool")) {
+        assertMayLaunch(false, tool, null);
+      }
+
+      // Tools added later, and ones that move: a tool's own setting goes along
+      String me = System.getProperty("user.name");
+      String added = "  - { id: b-new, zone: b, system: b5, runAs: \"" + me + "\", executable: /bin/echo }\n";
+      importTools(
+          withSupport(SUPPORT, added)
+              .replace("{ id: b-report, zone: b, system: b5,", "{ id: b-report, zone: b, system: b6,")
+              .replace("{ id: b-restore, zone: b, system: b5,", "{ id: b-restore, zone: b, system: b6,")
+              .replace(
+                  "system: b5, launch: allow }",
+                  "system: b5, launch: allow }\n      - { zone: b, system: b6, launch: allow }"));
+      assertEquals("a-status a-verify b-new b-report", offered(bob));
+      assertMayLaunch(false, "b-restore", null);
+
+      // Another role adds to that, but not to what needs an entry for the tool
+      String operators = "  operators: { access: [{ zone: a, launch: allow }] }\n";
+      String both = withSupport(SUPPORT + operators).replace("[staff, support]", "[staff, support, operators]");
+      importTools(both);
+      assertEquals("a-other a-status a-verify b-report", offered(bob));
+      assertMayLaunch(true, "a-verify", "production");
+      assertMayLaunch(false, "a-explicit", null);
+      importTools(both.replace("[{ zone: a, launch: allow }]", "[{ tool: a-explicit, launch: allow }]"));
+      assertEquals("a-explicit a-status a-verify b-report", offered(bob));
+      assertMayLaunch(true, "a-explicit", null);
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** The import refuses them, but the database may still have them. */
+  @Test
+  void aBrokenLimitNeverGivesMore() throws Exception {
+    String set =
+        "UPDATE role_permissions SET launch = ?, limits = ? WHERE role_id = 'support' AND scope_id = 'tool:a-verify'";
+    try {
+      importTools(withSupport(SUPPORT));
+      // What it would inherit is broader
+      strings("UPDATE role_permissions SET launch = 'ALLOW' WHERE scope_id = 'system:a/a3'");
+      assertMayLaunch(false, "a-verify", "production");
+      for (String limits :
+          List.of(
+              "{\"gone\":{\"values\":[\"x\"]}}", "{\"database\":{\"values\":[\"reporting\",\"gone\"]}}",
+              "{\"database\":{\"max\":5}}", "{\"database\":null}", "{}", "null", "nonsense",
+              "{\"database\":{\"values\":[\"reporting\"],\"mx\":5}}",
+              "{\"database\":{\"values\":[\"production\"],\"values\":[\"reporting\"]}}")) {
+        strings(set, "ALLOW", limits);
+        assertEquals("a-other a-status b-report", offered(bob), limits);
+        assertMayLaunch(false, "a-verify", "reporting");
+      }
+      strings(set, "MAYBE", null);
+      assertMayLaunch(false, "a-verify", "reporting");
+      strings(set, null, "{\"database\":{\"values\":[\"reporting\"]}}");
+      assertMayLaunch(false, "a-verify", "reporting");
+
+      // Another role still allows it, unless the tool itself is broken
+      strings(set, "ALLOW", "nonsense");
+      strings(
+          "INSERT INTO role_permissions (role_id, scope_id, launch, limits)"
+              + " VALUES ('staff', 'tool:a-verify', 'ALLOW', ?)",
+          "{\"database\":{\"values\":[\"production\"]}}");
+      assertMayLaunch(true, "a-verify", "production");
+      assertMayLaunch(false, "a-verify", "reporting");
+      strings("UPDATE tools SET definition = REPLACE(definition, '\"REQUIRED\"', '\"OFF\"') WHERE id = 'a-verify'");
+      assertMayLaunch(false, "a-verify", "production");
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** An exception of b-restore would be missed if it were looked up by another id. */
+  @Test
+  void aToolThatsDamagedInTheDatabaseCantBeUsed() throws Exception {
+    // Of a tool that Bob has otherwise, and of one that has an exception
+    damaged(SUPPORT.replace("{ tool: b-restore, launch: none }", "{ tool: b-restore, launch: allow }"));
+    damaged(SUPPORT);
+  }
+
+  private static void damaged(String support) throws Exception {
+    List<String> changes =
+        List.of(
+            "UPDATE tools SET definition = REPLACE(definition, '\"id\":\"b-restore\"', '\"id\":\"b-other\"')"
+                + " WHERE id = 'b-restore'",
+            "UPDATE tools SET definition = REPLACE(definition, '\"id\":\"b-restore\",', '') WHERE id = 'b-restore'",
+            "UPDATE tools SET definition = REPLACE(definition, '\"id\":\"b-restore\"', '\"id\":null')"
+                + " WHERE id = 'b-restore'",
+            "UPDATE tools SET definition = '{\"id\":\"b-restore\"}' WHERE id = 'b-restore'",
+            "UPDATE tools SET definition = REPLACE(definition, '\"INTEGER\"', 'null') WHERE id = 'b-restore'",
+            "UPDATE tools SET definition = REPLACE(definition, '\"defaultValue\":\"5\"', '\"defaultValue\":\"x\"')"
+                + " WHERE id = 'b-restore'",
+            "UPDATE tools SET definition = 'nonsense' WHERE id = 'b-restore'",
+            "UPDATE tools SET definition = 'null' WHERE id = 'b-restore'",
+            "UPDATE tools SET scope_id = 'tool:b-other' WHERE id = 'b-restore'",
+            "UPDATE scopes SET parent_id = 'zone:a' WHERE id = 'system:b/b5'");
+    try {
+      for (String change : changes) {
+        importTools(withSupport(support));
+        strings(
+            "INSERT INTO scopes (id, kind, parent_id, name, retired)"
+                + " VALUES ('tool:b-other', 'TOOL', 'system:b/b5', 'x', 0)"
+                + " ON DUPLICATE KEY UPDATE retired = 0");
+        String stored = "SELECT CONCAT(t.definition, t.scope_id, s.parent_id) FROM tools t JOIN scopes s"
+            + " ON s.id = 'system:b/b5' WHERE t.id = 'b-restore'";
+        List<String> before = strings(stored);
+        strings(change);
+        assertNotEquals(before, strings(stored), change);
+        // Asked for at each start of the gateway
+        assertEquals(List.of(), new ToolStore(context.getBean(Database.class)).podmanAccounts().join());
+        assertFalse(offered(bob).contains("b-restore") || offered(bob).contains("b-other"), change);
+        assertTrue(offered(bob).startsWith("a-status a-verify"), change);
+        assertMayLaunch(false, "b-restore", null);
+        assertMayLaunch(false, "b-other", null);
+      }
+      // Importing it again is enough
+      importTools(withSupport(support));
+      String others = "a-status a-verify b-report";
+      assertEquals(support.equals(SUPPORT) ? others : others + " b-restore", offered(bob));
+
+      // Unless that can't tell which zone it was in
+      strings("UPDATE scopes SET parent_id = 'tool:b-report' WHERE id = 'tool:b-restore'");
+      assertEquals(others, offered(bob));
+      assertMayLaunch(false, "b-restore", null);
+      List<String> refused = load(context.getBean(Database.class), withSupport(support));
+      assertEquals("1", refused.get(0));
+      assertTrue(refused.get(1).contains("tool b-restore isn't in a zone or system"), refused.get(1));
+    } finally {
+      strings("UPDATE scopes SET parent_id = 'system:b/b5' WHERE id = 'tool:b-restore'");
+      importTools(tools);
+    }
+  }
+
+  @Test
+  void whatIsRunningGoesOnWithoutThePermission() throws Exception {
+    String id = launch(bob, "cat", "{}");
+    Browser browser = new Browser(bob, id);
+    String without = tools.replace("- { launch: allow, tool: cat }", "- { launch: none, tool: cat }");
+    try {
+      importTools(without);
+      assertEquals("none", group(bob, "cat"));
+      assertEquals(403, post(bob, "cat", "{}").statusCode());
+      // Longer than it takes to end those of disabled users
+      Thread.sleep(6000);
+      browser.type("still here\r");
+      browser.expect("still here\r\nstill here\r\n");
+      browser.leave();
+      await("it's detached", () -> state(id).equals("DETACHED"));
+      browser = new Browser(bob, id);
+      browser.expect("still here\r\nstill here\r\n");
+      importTools(without.replace("displayName: Bob,", "displayName: Bob, enabled: false,"));
+      assertEquals(1000, browser.closed.get(15, TimeUnit.SECONDS));
+      assertEquals("USER_DISABLED", get(alice, "/terminals/" + id).get("terminationReason").asString());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  @Test
+  void keepsPermissionsOfWhatIsRetired() throws Exception {
+    String stored =
+        "SELECT CONCAT_WS(' ', role_id, scope_id, launch, limits) FROM role_permissions"
+            + " WHERE scope_id IN ('tool:b-restore', 'tool:a-verify') ORDER BY scope_id";
+    String retired =
+        withSupport(SUPPORT).replaceAll("(?m)^.*(id|tool): b-restore.*\n", "");
+    String limits = "support tool:a-verify ALLOW {\"database\":{\"values\":[\"reporting\"],\"min\":null,\"max\":null}}";
+    try {
+      importTools(withSupport(SUPPORT));
+      List<String> before = strings(stored);
+      assertEquals(List.of(limits, "support tool:b-restore NONE"), before);
+      String kept = "Kept permissions of what's retired: support on tool:b-restore (launch: none)";
+      assertTrue(importTools(retired).endsWith(kept));
+      // Said once, and kept by later imports too
+      assertFalse(importTools(retired).contains("Kept"));
+      assertEquals(before, strings(stored));
+
+      // Back with its setting
+      String summary = importTools(withSupport(SUPPORT));
+      assertTrue(summary.endsWith("Back again: tool:b-restore"), summary);
+      assertFalse(summary.contains("Dropped"), summary);
+      assertEquals("a-status a-verify b-report", offered(bob));
+
+      // And without it: it's inherited again, which the summary and the audit log say
+      importTools(retired);
+      String dropped = "Dropped permissions of what's back, as the file doesn't have them: ";
+      summary = importTools(withSupport(SUPPORT.replaceAll("(?m)^.*b-restore.*\n", "")));
+      assertTrue(summary.contains(dropped + "support on tool:b-restore (launch: none). "), summary);
+      assertEquals("a-status a-verify b-report b-restore", offered(bob));
+      assertEquals(
+          List.of(summary),
+          strings("SELECT details FROM audit_events WHERE event_type = 'IMPORT' ORDER BY occurred_at DESC LIMIT 1"));
+
+      // The same goes for limits
+      importTools(withSupport(SUPPORT.replaceAll("(?m)^.*a-verify.*\n", "")).replace("id: a-verify", "id: a-verify-2"));
+      summary = importTools(withSupport(SUPPORT.replace(", limits: { database: [reporting] }", "")));
+      assertTrue(summary.contains(dropped + "support on tool:a-verify (limits). "), summary);
+
+      // A role that's gone takes all of it along. Another one with its name has only what the file says
+      importTools(withSupport(SUPPORT));
+      importTools(retired);
+      importTools(tools);
+      assertEquals(List.of(), strings(stored));
+      summary = importTools(withSupport("roles:\n  support: { access: [{ zone: b, system: b5, launch: allow }] }\n"));
+      assertFalse(summary.contains("Dropped"), summary);
+      assertEquals("b-report b-restore", offered(bob));
+    } finally {
+      importTools(tools);
+    }
+  }
+
   private static HttpResponse<String> preview(HttpClient client, String tool, String params) throws Exception {
     return send(client, "POST", "/api/v1/tools/" + tool + "/preview", "{\"params\":" + params + "}", true);
   }
@@ -1058,8 +1366,10 @@ class GatewayIT {
                         .compose(
                             ignored ->
                                 c.preparedQuery(
-                                        "INSERT INTO tool_permissions (role_id, tool_id, constraints) VALUES ('staff', ?, ?)")
-                                    .execute(Tuple.of(tool.getKey(), tool.getValue().get(1)))))
+                                        "INSERT INTO role_permissions (role_id, scope_id, launch, limits)"
+                                            + " VALUES ('staff', ?, 'ALLOW', NULLIF(?, '{}'))"
+                                            + " ON DUPLICATE KEY UPDATE limits = VALUES(limits)")
+                                    .execute(Tuple.of("tool:" + tool.getKey(), tool.getValue().get(1)))))
             .get(10, TimeUnit.SECONDS);
       }
       String offered = get(bob, "/tools").toString();
@@ -2156,12 +2466,12 @@ class GatewayIT {
     strings("UPDATE schema_version SET version = version + 1000");
     try {
       for (boolean create : new boolean[] {false, true}) {
-        assertTrue(refused(database, create).contains("has version 1001 of the tables"));
+        assertTrue(refused(database, create).contains("has version 1002 of the tables"));
       }
       Path output = directory.resolve("refused.log");
       assertEquals(1, runGateway(output));
       String said = Files.readString(output);
-      assertTrue(said.contains("has version 1001 of the tables"), said);
+      assertTrue(said.contains("has version 1002 of the tables"), said);
       assertEquals(claim, strings(claimed));
     } finally {
       strings("UPDATE schema_version SET version = version - 1000");

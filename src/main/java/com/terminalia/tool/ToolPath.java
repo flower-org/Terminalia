@@ -29,6 +29,17 @@ public record ToolPath(String zone, String zoneName, @Nullable String system, @N
     return system == null ? zoneId(zone) : systemId(zone, system);
   }
 
+  /** Whether that's the id of a zone or system, as {@link #of} needs. */
+  public static boolean isParentId(String id) {
+    return id.startsWith(ZONE) || (id.startsWith(SYSTEM) && id.indexOf('/') > 0);
+  }
+
+  /** Whether that's the id of the zone itself, or of a system in it. */
+  public static boolean isIn(String parentId, String zoneId) {
+    return zoneId.startsWith(ZONE)
+        && (parentId.equals(zoneId) || parentId.startsWith(systemId(zoneId.substring(ZONE.length()), "")));
+  }
+
   /** What the tool is directly in. */
   public String parentId() {
     return parentId(zone, system);

@@ -66,14 +66,18 @@ CREATE TABLE tools (
   FOREIGN KEY (scope_id) REFERENCES scopes (id)
 ) ENGINE = InnoDB;
 
-CREATE TABLE tool_permissions (
-  role_id      VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  tool_id      VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  -- Narrower limits by parameter name, as JSON
-  constraints  TEXT CHARACTER SET utf8mb4 NOT NULL,
-  PRIMARY KEY (role_id, tool_id),
+-- What roles allow. NULL is inherited: by a tool from its system or zone, and by a system from its zone.
+-- Rows for scopes that are retired stay, as their history does
+CREATE TABLE role_permissions (
+  role_id   VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  scope_id  VARCHAR(136) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- ALLOW or NONE, which only takes away what this role would inherit
+  launch    VARCHAR(8)   CHARACTER SET ascii COLLATE ascii_bin NULL,
+  -- With ALLOW for a tool: narrower limits by parameter name, as JSON. NULL if there are none
+  limits    TEXT         CHARACTER SET utf8mb4 NULL,
+  PRIMARY KEY (role_id, scope_id),
   FOREIGN KEY (role_id) REFERENCES roles (id),
-  FOREIGN KEY (tool_id) REFERENCES tools (id)
+  FOREIGN KEY (scope_id) REFERENCES scopes (id)
 ) ENGINE = InnoDB;
 
 -- The gateway that uses this database, as there may be only one: each ends the terminals it doesn't have itself
@@ -174,4 +178,4 @@ CREATE TABLE audit_events (
 ) ENGINE = InnoDB;
 
 -- As in com.terminalia.db.Database
-INSERT INTO schema_version (version) VALUES (1);
+INSERT INTO schema_version (version) VALUES (2);

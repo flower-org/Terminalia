@@ -31,7 +31,14 @@ public record Tool(
     List<Param> params,
     Recording recording,
     /* Whether users see the command: its fixed arguments in the form, and a preview */
-    boolean showCommand) {
+    boolean showCommand,
+    /* Whether only a role that names the tool can allow it, not one that allows its zone or system */
+    boolean explicitLaunch) {
+
+  /** Always so for Podman. */
+  boolean needsExplicitLaunch() {
+    return explicitLaunch || backend == Backend.PODMAN;
+  }
 
   public enum Backend { LOCAL, SSH, PODMAN }
 
@@ -130,6 +137,10 @@ public record Tool(
       suggestions = Objects.requireNonNullElse(suggestions, List.of());
     }
 
+    public boolean isNumeric() {
+      return type == Type.INTEGER || type == Type.NUMBER;
+    }
+
     /** What would show a sensitive value to users, or leave it unmasked. Empty for one that isn't sensitive. */
     List<String> sensitiveProblems() {
       List<String> problems = new ArrayList<>();
@@ -169,7 +180,4 @@ public record Tool(
   static BigDecimal decimal(BigDecimal number) {
     return new BigDecimal(number.stripTrailingZeros().toPlainString());
   }
-
-  /** The definition with its version: stored beside it, as it isn't part of what's compared to find changes. */
-  public record Versioned(Tool tool, long version) {}
 }

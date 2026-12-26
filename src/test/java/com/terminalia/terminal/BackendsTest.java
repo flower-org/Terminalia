@@ -57,7 +57,7 @@ class BackendsTest {
       Tool.Backend backend, String executable, List<String> args, @Nullable String host, Tool.@Nullable Container container) {
     Tool tool =
         new Tool("t", "t", null, backend, host, ME, executable,
-            args.stream().map(Tool.Arg::text).toList(), ENV, container, List.of(), Tool.Recording.OFF, false);
+            args.stream().map(Tool.Arg::text).toList(), ENV, container, List.of(), Tool.Recording.OFF, false, false);
     return new TerminalBackend.Launch("id-1", tool, args, ENV, 90, 30);
   }
 

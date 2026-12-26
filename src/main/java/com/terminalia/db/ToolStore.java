@@ -1,5 +1,6 @@
 package com.terminalia.db;
 
+import com.terminalia.tool.Access;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Tool;
@@ -14,8 +15,11 @@ import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -25,25 +29,46 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Tools and permissions. Only the import writes them. */
 public final class ToolStore {
   private static final Logger LOGGER = LogManager.getLogger(ToolStore.class);
   private static final TypeReference<Map<String, Limit>> LIMITS = new TypeReference<>() {};
 
-  /** Tools with their zone, and the system if they're in one: the parent is either. */
+  /** A name that isn't known or is there twice, or an empty number, could have been a limit. */
+  private static final JsonMapper STRICT =
+      Json.MAPPER
+          .rebuild()
+          .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+          .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+          .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+          .build();
+
+  /** Of the 65,535 bytes the column has. */
+  private static final int MAX_DETAILS = 60_000;
+
+  /**
+   * Tools with their zone, and the system if they're in one: the parent is either. A row for each setting that one of
+   * the user's roles has for them. All in one query, as tools never go with the settings before or after an import.
+   */
   private static final String PERMITTED =
-      "SELECT t.id, t.version, t.definition, p.constraints, parent.id, zone.name,"
-          + " IF(parent.id = zone.id, NULL, parent.name), zone.recording_optional"
-          + " FROM user_roles ur JOIN tool_permissions p ON p.role_id = ur.role_id JOIN tools t ON t.id = p.tool_id"
+      "SELECT t.id, t.version, t.definition, parent.id, zone.name, IF(parent.id = zone.id, NULL, parent.name),"
+          + " zone.recording_optional, p.role_id, p.scope_id, p.launch, p.limits, s.id, zone.id FROM tools t"
           + " JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
           + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id)"
-          + " WHERE s.retired = 0 AND ur.user_id = ?";
+          + " JOIN user_roles ur ON ur.user_id = ? JOIN role_permissions p ON p.role_id = ur.role_id"
+          + " AND p.scope_id IN (s.id, parent.id, zone.id) WHERE s.retired = 0";
 
   private final Database database;
 
@@ -54,7 +79,7 @@ public final class ToolStore {
   /** The tools the user may run, by name. */
   public CompletableFuture<List<ToolAccess>> permitted(String userId) {
     return database
-        .read(c -> c.preparedQuery(PERMITTED + " ORDER BY s.name, t.id, p.role_id").execute(Tuple.of(userId)))
+        .read(c -> c.preparedQuery(PERMITTED + " ORDER BY s.name, t.id").execute(Tuple.of(userId)))
         .thenApply(ToolStore::access);
   }
 
@@ -65,29 +90,86 @@ public final class ToolStore {
   }
 
   private static List<ToolAccess> access(RowSet<Row> rows) {
-    Map<String, ToolAccess> tools = new LinkedHashMap<>();
+    Access access = new Access();
+    Map<String, Row> tools = new LinkedHashMap<>();
     for (Row row : rows) {
-      tools
-          .computeIfAbsent(
-              row.getString(0),
-              id ->
-                  new ToolAccess(
-                      tool(row.getString(2)), row.getLong(1),
-                      ToolPath.of(row.getString(4), row.getString(5), row.getString(6)), row.getBoolean(7),
-                      new ArrayList<>()))
-          .permissions()
-          .add(Json.MAPPER.readValue(row.getString(3), LIMITS));
+      tools.putIfAbsent(row.getString(0), row);
+      Access.Launch launch = launch(row.getString(7), row.getString(8), row.getString(9), row.getString(10));
+      if (launch != null) {
+        access.setLaunch(row.getString(7), row.getString(8), launch);
+      }
     }
-    // Checked before anything can use them: not even an error message may have a value from such a tool
-    return tools.values().stream().filter(ToolStore::isUsable).toList();
+    return tools.values().stream().map(row -> usable(row, access)).flatMap(Optional::stream).toList();
   }
 
-  private static boolean isUsable(ToolAccess access) {
-    List<String> problems = access.problems();
-    if (!problems.isEmpty()) {
-      LOGGER.error("Tool {} can't be used until it's corrected and imported again: {}", access.tool().id(), problems);
+  /** Empty also if its definition can't be read, or lacks something: the other tools can still be used. */
+  private static Optional<ToolAccess> usable(Row row, Access access) {
+    try {
+      return access(row, access);
+    } catch (RuntimeException e) {
+      // Only its kind, as the message could have values in it
+      LOGGER.error(
+          "Tool {} can't be used until it's corrected and imported again: its definition isn't valid ({})",
+          row.getString(0), e.getClass().getSimpleName());
+      return Optional.empty();
     }
-    return problems.isEmpty();
+  }
+
+  /** Empty if the user may not run it, or nobody can. */
+  private static Optional<ToolAccess> access(Row row, Access access) {
+    Tool tool = tool(row.getString(2));
+    String id = row.getString(0);
+    // Otherwise the settings found for one id would be looked up by another, and an exception could be missed
+    if (!id.equals(tool.id()) || !row.getString(11).equals(ToolPath.toolId(id))
+        || !ToolPath.isIn(row.getString(3), row.getString(12))) {
+      LOGGER.error("Tool {} can't be used until it's corrected and imported again: its ids don't agree", id);
+      return Optional.empty();
+    }
+    boolean recordingOptional = row.getBoolean(6);
+    // Checked before anything can use the tool: not even an error message may have a value from such a one
+    List<String> problems = ToolAccess.problems(tool, recordingOptional);
+    if (!problems.isEmpty()) {
+      LOGGER.error("Tool {} can't be used until it's corrected and imported again: {}", tool.id(), problems);
+      return Optional.empty();
+    }
+    ToolPath path = ToolPath.of(row.getString(3), row.getString(4), row.getString(5));
+    Access.Launches launches = access.launches(tool, path);
+    if (!launches.problems().isEmpty()) {
+      LOGGER.error("Tool {} has permissions that don't count: {}", tool.id(), launches.problems());
+    }
+    return launches.permissions().isEmpty()
+        ? Optional.empty()
+        : Optional.of(new ToolAccess(tool, row.getLong(1), path, recordingOptional, launches.permissions()));
+  }
+
+  /** Null if it's inherited. What can't be understood allows nothing, rather than what would be inherited. */
+  private static Access.@Nullable Launch launch(
+      String role, String scope, @Nullable String launch, @Nullable String limits) {
+    if (launch == null && limits == null) {
+      return null;
+    }
+    if ("ALLOW".equals(launch)) {
+      try {
+        return limits == null ? Access.Launch.ALLOW : new Access.Launch(true, limits(limits));
+      } catch (JacksonException | IllegalArgumentException e) {
+        // Without the reason, which could have values in it
+        LOGGER.error("Role {} allows nothing on {}, as its limits can't be read", role, scope);
+      }
+    } else if (!"NONE".equals(launch)) {
+      LOGGER.error("Role {} allows nothing on {}, as its launch setting isn't valid", role, scope);
+    }
+    return Access.Launch.NONE;
+  }
+
+  /** Fails if they aren't just as the import writes them. */
+  static Map<String, Limit> limits(String json) {
+    Map<String, Limit> limits = STRICT.readValue(json, LIMITS);
+    if (limits == null
+        || limits.values().stream()
+            .anyMatch(l -> l == null || (l.values() != null && l.values().stream().anyMatch(Objects::isNull)))) {
+      throw new IllegalArgumentException("null");
+    }
+    return limits;
   }
 
   /** From the database, where earlier versions may have stored it: what's new since then is missing, and off. */
@@ -101,23 +183,32 @@ public final class ToolStore {
   /** The accounts Podman tools run as, retired tools included: they may have left containers. */
   public CompletableFuture<List<String>> podmanAccounts() {
     return database
-        .read(c -> c.query("SELECT definition FROM tools").execute())
+        .read(c -> c.query("SELECT id, definition FROM tools").execute())
         .thenApply(
             rows -> {
-              List<Tool> tools = new ArrayList<>();
-              rows.forEach(row -> tools.add(tool(row.getString(0))));
-              return tools.stream()
-                  .filter(t -> t.backend() == Tool.Backend.PODMAN)
-                  .map(Tool::runAs)
-                  .distinct()
-                  .toList();
+              Set<String> accounts = new LinkedHashSet<>();
+              for (Row row : rows) {
+                try {
+                  Tool tool = tool(row.getString(1));
+                  if (tool.backend() == Tool.Backend.PODMAN) {
+                    accounts.add(Objects.requireNonNull(tool.runAs()));
+                  }
+                } catch (RuntimeException e) {
+                  // The gateway starts all the same
+                  LOGGER.error(
+                      "Containers that tool {} may have left aren't looked for: its definition isn't valid ({})",
+                      row.getString(0), e.getClass().getSimpleName());
+                }
+              }
+              return List.copyOf(accounts);
             });
   }
 
   /**
-   * Makes the database match the file, in one transaction. Users that aren't in it are disabled, zones, systems and
-   * tools that aren't are retired, and roles and permissions that aren't are deleted. Returns a summary. Fails with a
-   * RejectedImportException if the file doesn't suit what the database has.
+   * Makes the database match the file, in one transaction. Users that aren't in it are disabled. Roles that aren't are
+   * deleted, with all their permissions. Zones, systems and tools that aren't are retired, and keep the permissions of
+   * roles that are still there. Returns a summary. Fails with a RejectedImportException if the file doesn't suit what's
+   * in the database.
    */
   public CompletableFuture<String> replaceAll(ImportFile file) {
     return database.transaction(
@@ -129,8 +220,14 @@ public final class ToolStore {
                         Audit.insert(
                                 conn,
                                 new Audit.Event(
-                                    Audit.Type.IMPORT, Audit.Outcome.ALLOWED, Audit.Actor.GATEWAY, null, null, summary))
+                                    Audit.Type.IMPORT, Audit.Outcome.ALLOWED, Audit.Actor.GATEWAY, null, null,
+                                    limited(summary)))
                             .map(summary)));
+  }
+
+  /** What there's room for in the audit log. The summary starts with what matters most. */
+  private static String limited(String summary) {
+    return summary.length() > MAX_DETAILS ? summary.substring(0, MAX_DETAILS) + "…" : summary;
   }
 
   /** The file is valid, but it can't follow what's in the database. Nothing was changed. */
@@ -146,9 +243,36 @@ public final class ToolStore {
 
   private record StoredScope(@Nullable String parent, boolean retired) {}
 
-  private static final class Import {
-    private static final int MAX_NAMED = 100;
+  /** A row of role_permissions, as it's stored: it may not be valid. */
+  private record Permission(String role, String scope, @Nullable String launch, @Nullable String limits) {
+    static Permission of(ImportFile.Permission permission) {
+      Map<String, Limit> limits = permission.launch().limits();
+      return new Permission(
+          permission.role(), permission.scope(), permission.launch().allowed() ? "ALLOW" : "NONE",
+          limits == null ? null : Json.write(limits));
+    }
 
+    String named(String setting) {
+      return role + " on " + scope + " (" + setting + ")";
+    }
+
+    String named() {
+      String limited = limits == null ? "" : ", with limits";
+      return named("launch: " + String.valueOf(launch).toLowerCase(Locale.ROOT) + limited);
+    }
+
+    /** What would be inherited, or not limited any more, with {@code now} instead of this. */
+    List<String> dropped(@Nullable Permission now) {
+      if (launch != null && (now == null || now.launch() == null)) {
+        return List.of(named());
+      }
+      return limits != null && now != null && now.limits() == null && "ALLOW".equals(now.launch())
+          ? List.of(named("limits"))
+          : List.of();
+    }
+  }
+
+  private static final class Import {
     private final SqlClient db;
     private final ImportFile file;
     private int changedTools;
@@ -184,8 +308,26 @@ public final class ToolStore {
       if (!problems.isEmpty()) {
         return Future.failedFuture(new RejectedImportException(problems));
       }
+      return run("SELECT role_id, scope_id, launch, limits FROM role_permissions ORDER BY scope_id, role_id FOR UPDATE")
+          .compose(
+              found -> {
+                List<Permission> permissions = new ArrayList<>();
+                found.forEach(
+                    row ->
+                        permissions.add(
+                            new Permission(row.getString(0), row.getString(1), row.getString(2), row.getString(3))));
+                return replace(stored, permissions);
+              });
+    }
+
+    private Future<String> replace(Map<String, StoredScope> stored, List<Permission> before) {
       List<Scope> scopes = scopes();
-      return run("DELETE FROM tool_permissions")
+      Set<String> active = scopes.stream().map(Scope::id).collect(Collectors.toSet());
+      Set<String> roles = file.roles().stream().map(ImportFile.Role::id).collect(Collectors.toSet());
+      List<Permission> now = file.permissions().stream().map(Permission::of).toList();
+      List<Permission> kept =
+          before.stream().filter(p -> roles.contains(p.role()) && !active.contains(p.scope())).toList();
+      return run("DELETE FROM role_permissions")
           .compose(x -> run("DELETE FROM user_roles"))
           .compose(x -> run("DELETE FROM roles"))
           .compose(x -> each(file.roles(), r -> run(
@@ -200,10 +342,23 @@ public final class ToolStore {
                   + " recording_optional = VALUES(recording_optional), retired = 0",
               s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional())))
           .compose(x -> tools())
-          .compose(x -> each(file.permissions(), p -> run(
-              "INSERT INTO tool_permissions (role_id, tool_id, constraints) VALUES (?, ?, ?)",
-              p.role(), p.tool(), Json.write(p.constraints()))))
-          .map(x -> summary(stored, scopes));
+          .compose(x -> each(Stream.concat(now.stream(), kept.stream()).toList(), p -> run(
+              "INSERT INTO role_permissions (role_id, scope_id, launch, limits) VALUES (?, ?, ?, ?)",
+              p.role(), p.scope(), p.launch(), p.limits())))
+          .map(x -> summary(stored, active, dropped(stored, before, now, active, roles), kept));
+    }
+
+    /** What roles had for scopes that are back, but the file doesn't have: it's inherited again. */
+    private static List<String> dropped(
+        Map<String, StoredScope> stored, List<Permission> before, List<Permission> now, Set<String> active,
+        Set<String> roles) {
+      Map<List<String>, Permission> byKey =
+          now.stream().collect(Collectors.toMap(p -> List.of(p.role(), p.scope()), Function.identity()));
+      return before.stream()
+          .filter(p -> roles.contains(p.role()) && active.contains(p.scope()))
+          .filter(p -> Objects.requireNonNull(stored.get(p.scope())).retired())
+          .flatMap(p -> p.dropped(byKey.get(List.of(p.role(), p.scope()))).stream())
+          .toList();
     }
 
     /** Its recordings would then belong to two zones, whose users have different rights. */
@@ -213,7 +368,11 @@ public final class ToolStore {
           .forEach(
               (tool, path) -> {
                 StoredScope before = stored.get(ToolPath.toolId(tool));
-                if (before != null && before.parent() != null) {
+                if (before != null && (before.parent() == null || !ToolPath.isParentId(before.parent()))) {
+                  problems.add(
+                      "tool " + tool + " isn't in a zone or system in the database, so its zone isn't known. Correct"
+                          + " parent_id of " + ToolPath.toolId(tool) + " in scopes first");
+                } else if (before != null && before.parent() != null) {
                   String zone = ToolPath.of(before.parent(), "", "").zone();
                   if (!zone.equals(path.zone())) {
                     String also = before.retired() ? ", also while it's retired" : "";
@@ -243,33 +402,33 @@ public final class ToolStore {
       return scopes;
     }
 
-    private String summary(Map<String, StoredScope> stored, List<Scope> scopes) {
-      Set<String> now = scopes.stream().map(Scope::id).collect(Collectors.toSet());
+    private String summary(
+        Map<String, StoredScope> stored, Set<String> active, List<String> dropped, List<Permission> kept) {
       List<String> retired = new ArrayList<>();
       List<String> back = new ArrayList<>();
       stored.forEach(
           (id, before) -> {
-            if (before.retired() && now.contains(id)) {
+            if (before.retired() && active.contains(id)) {
               back.add(id);
-            } else if (!before.retired() && !now.contains(id)) {
+            } else if (!before.retired() && !active.contains(id)) {
               retired.add(id);
             }
           });
+      // Of those retired earlier, it was said then
+      List<String> keptNow =
+          kept.stream().filter(p -> retired.contains(p.scope())).map(Permission::named).toList();
       return String.format(
               "%d roles, %d users, %d zones, %d tools (%d new or changed), %d permissions",
               file.roles().size(), file.users().size(), file.zones().size(), file.tools().size(), changedTools,
               file.permissions().size())
+          + named("Dropped permissions of what's back, as the file doesn't have them", dropped)
           + named("Retired", retired)
-          + named("Back again", back);
+          + named("Back again", back)
+          + named("Kept permissions of what's retired", keptNow);
     }
 
-    /** Not all of them if there are many, as the audit log's entries are limited. */
     private static String named(String what, List<String> ids) {
-      if (ids.isEmpty()) {
-        return "";
-      }
-      String more = ids.size() > MAX_NAMED ? " and " + (ids.size() - MAX_NAMED) + " more" : "";
-      return ". " + what + ": " + String.join(", ", ids.subList(0, Math.min(ids.size(), MAX_NAMED))) + more;
+      return ids.isEmpty() ? "" : ". " + what + ": " + String.join(", ", ids);
     }
 
     private Future<Void> users() {
@@ -297,17 +456,34 @@ public final class ToolStore {
               });
     }
 
+    /** No if the stored one can't be read: it's replaced then. */
+    private static boolean isSame(@Nullable String stored, Tool tool) {
+      try {
+        return stored != null && tool.equals(tool(stored));
+      } catch (JacksonException e) {
+        return false;
+      }
+    }
+
     private Future<Void> tools() {
-      return run("SELECT id, version, definition FROM tools FOR UPDATE")
+      return run("SELECT id, version, definition, scope_id FROM tools FOR UPDATE")
           .compose(
               rows -> {
                 changedTools = 0;
-                Map<String, Tool.Versioned> old = new HashMap<>();
+                Map<String, Long> versions = new HashMap<>();
+                Map<String, String> definitions = new HashMap<>();
+                Set<String> linked = new HashSet<>();
                 rows.forEach(
-                    row -> old.put(row.getString(0), new Tool.Versioned(tool(row.getString(2)), row.getLong(1))));
+                    row -> {
+                      versions.put(row.getString(0), row.getLong(1));
+                      definitions.put(row.getString(0), row.getString(2));
+                      if (row.getString(3).equals(ToolPath.toolId(row.getString(0)))) {
+                        linked.add(row.getString(0));
+                      }
+                    });
                 return each(file.tools(), tool -> {
-                  Tool.Versioned before = old.get(tool.id());
-                  if (before != null && before.tool().equals(tool)) {
+                  Long before = versions.get(tool.id());
+                  if (before != null && linked.contains(tool.id()) && isSame(definitions.get(tool.id()), tool)) {
                     return Future.succeededFuture();
                   }
                   changedTools++;
@@ -315,7 +491,7 @@ public final class ToolStore {
                       before == null
                           ? "INSERT INTO tools (scope_id, version, definition, updated_at, id) VALUES (?, ?, ?, ?, ?)"
                           : "UPDATE tools SET scope_id = ?, version = ?, definition = ?, updated_at = ? WHERE id = ?",
-                      ToolPath.toolId(tool.id()), before == null ? 1L : before.version() + 1, Json.write(tool),
+                      ToolPath.toolId(tool.id()), before == null ? 1L : before + 1, Json.write(tool),
                       Database.utc(Instant.now()), tool.id());
                 });
               });

@@ -31,7 +31,7 @@ import tools.jackson.databind.ValueDeserializer;
 import tools.jackson.databind.annotation.JsonDeserialize;
 import tools.jackson.dataformat.yaml.YAMLMapper;
 
-/** The YAML file administrators define users, roles, zones, tools and permissions in, validated as a whole. */
+/** The YAML file administrators define users, roles, zones and tools in, validated as a whole. */
 public record ImportFile(
     List<Role> roles,
     List<User> users,
@@ -50,7 +50,8 @@ public record ImportFile(
 
   public record User(String certIdentity, String displayName, List<String> roles, boolean enabled) {}
 
-  public record Permission(String role, String tool, Map<String, Limit> constraints) {}
+  /** What a role allows for a zone, system or tool, by its id in {@link ToolPath}. */
+  public record Permission(String role, String scope, Access.Launch launch) {}
 
   /** {@code recordingOptional}: whether its tools may do without a recording. */
   public record Zone(String id, String name, boolean recordingOptional, List<SystemGroup> systems) {}
@@ -69,14 +70,22 @@ public record ImportFile(
       @Nullable Map<String, RawRole> roles,
       @Nullable List<RawUser> users,
       @Nullable Map<String, RawZone> zones,
-      @Nullable List<RawTool> tools,
-      @Nullable List<RawPermission> permissions) {}
+      @Nullable List<RawTool> tools) {}
 
   private record RawRole(
       @Nullable String description,
       @Nullable Boolean viewRecordings,
       @Nullable Boolean downloadRecordings,
-      @Nullable Boolean manageTerminals) {}
+      @Nullable Boolean manageTerminals,
+      @Nullable List<@Nullable RawAccess> access) {}
+
+  // As nodes, which tell a key without a value from one that isn't there: that could be a mistake, and allow more
+  private record RawAccess(
+      @Nullable JsonNode zone,
+      @Nullable JsonNode system,
+      @Nullable JsonNode tool,
+      @Nullable String launch,
+      @Nullable JsonNode limits) {}
 
   private record RawUser(
       @Nullable String certIdentity, @Nullable String displayName, @Nullable List<String> roles, @Nullable Boolean enabled) {}
@@ -149,10 +158,9 @@ public record ImportFile(
       @Nullable Map<String, RawParam> params,
       Tool.@Nullable Recording recording,
       @Nullable Boolean showCommand,
-      @Nullable String zone,
-      @Nullable String system) {}
-
-  private record RawPermission(@Nullable String role, @Nullable String tool, @Nullable Map<String, JsonNode> constraints) {}
+      @Nullable JsonNode explicitLaunch,
+      @Nullable JsonNode zone,
+      @Nullable JsonNode system) {}
 
   private static final YAMLMapper YAML =
       YAMLMapper.builder()
@@ -233,33 +241,79 @@ public record ImportFile(
         }
       }
       unique(tools, Tool::id, "tool");
-      Map<String, Tool> byId = new LinkedHashMap<>();
-      tools.forEach(t -> byId.put(t.id(), t));
-
       List<Permission> permissions = new ArrayList<>();
-      for (RawPermission permission : or(raw.permissions(), List.<RawPermission>of())) {
-        String role = or(permission.role(), "");
-        Tool tool = byId.get(or(permission.tool(), ""));
-        String where = "permission of " + role + " for " + permission.tool();
-        require(roleIds.contains(role), where + ": no such role");
-        if (tool == null) {
-          errors.add(where + ": no such tool");
-          continue;
-        }
-        Map<String, Limit> limits = new LinkedHashMap<>();
-        or(permission.constraints(), Map.<String, JsonNode>of()).forEach((name, node) -> {
-          Limit limit = limit(tool, name, node, where + ", constraint " + name);
-          if (limit != null) {
-            limits.put(name, limit);
-          }
-        });
-        permissions.add(new Permission(role, tool.id(), limits));
-      }
-      unique(permissions, p -> p.role() + " for " + p.tool(), "permission of");
+      or(raw.roles(), Map.<String, RawRole>of())
+          .forEach(
+              (role, settings) -> {
+                if (settings != null) {
+                  or(settings.access(), List.<@Nullable RawAccess>of())
+                      .forEach(access -> add(permissions, role, access, zones, tools));
+                }
+              });
+      unique(permissions, p -> p.role() + " for " + p.scope(), "access of role");
       if (!errors.isEmpty()) {
         throw new InvalidFileException(errors);
       }
       return new ImportFile(roles, users, zones, tools, paths, permissions);
+    }
+
+    /** Null only if the key isn't there. */
+    private @Nullable String given(@Nullable JsonNode node, String what) {
+      if (node == null) {
+        return null;
+      }
+      require(isScalar(node) && !node.asString().isBlank(), what + " has no value. Leave it out if it isn't needed");
+      return isScalar(node) ? node.asString() : "";
+    }
+
+    private static boolean isScalar(JsonNode node) {
+      return node.isValueNode() && !node.isNull();
+    }
+
+    private void add(
+        List<Permission> permissions, String role, @Nullable RawAccess raw, List<Zone> zones, List<Tool> tools) {
+      if (raw == null) {
+        errors.add("role " + role + ": an entry of access is empty");
+        return;
+      }
+      String toolId = given(raw.tool(), "role " + role + ": tool in access");
+      String zoneId = given(raw.zone(), "role " + role + ": zone in access");
+      String systemId = given(raw.system(), "role " + role + ": system in access");
+      String place = toolId != null ? "tool " + toolId : "zone " + zoneId;
+      String where = "role " + role + ": access to " + place + (systemId == null ? "" : ", system " + systemId);
+      Tool tool = tools.stream().filter(t -> t.id().equals(toolId)).findFirst().orElse(null);
+      Zone zone = zones.stream().filter(z -> z.id().equals(zoneId)).findFirst().orElse(null);
+      if ((toolId == null) == (zoneId == null) || (toolId != null && systemId != null)) {
+        errors.add(where + ": must name a tool, or a zone, or a zone and a system in it");
+      } else if (toolId == null ? zone == null : tool == null) {
+        errors.add(where + ": there's no such " + (toolId == null ? "zone" : "tool"));
+      } else if (zone != null && systemId != null && zone.systems().stream().noneMatch(s -> s.id().equals(systemId))) {
+        errors.add(where + ": there's no such system");
+      } else if (raw.launch() == null || !(raw.launch().equals("allow") || raw.launch().equals("none"))) {
+        errors.add(where + ": launch must be allow or none. Leave the entry out to inherit it");
+      } else {
+        String scope = tool != null ? ToolPath.toolId(tool.id()) : ToolPath.parentId(or(zoneId, ""), systemId);
+        boolean allowed = raw.launch().equals("allow");
+        require(
+            raw.limits() == null || (allowed && tool != null),
+            where + ": limits are only for a tool, with launch: allow");
+        Map<String, Limit> limits = raw.limits() == null || tool == null ? null : limits(tool, raw.limits(), where);
+        permissions.add(new Permission(role, scope, new Access.Launch(allowed, limits)));
+      }
+    }
+
+    private Map<String, Limit> limits(Tool tool, JsonNode raw, String where) {
+      Map<String, Limit> limits = new LinkedHashMap<>();
+      require(raw.isObject() && !raw.isEmpty(), where + ": limits must have parameters. Leave them out for no limits");
+      raw.properties()
+          .forEach(
+              entry -> {
+                Limit limit = limit(tool, entry.getKey(), entry.getValue(), where + ", limit " + entry.getKey());
+                if (limit != null) {
+                  limits.put(entry.getKey(), limit);
+                }
+              });
+      return limits;
     }
 
     private Tool tool(RawTool raw) {
@@ -277,6 +331,10 @@ public record ImportFile(
         matching(raw.host(), HOST, where + "host");
       }
       require(podman == (raw.container() != null), where + "container is for podman, which needs it");
+      JsonNode explicit = raw.explicitLaunch();
+      require(explicit == null || explicit.isBoolean(), where + "explicitLaunch must be true or false");
+      boolean explicitLaunch = explicit == null ? podman : explicit.isBoolean() && explicit.booleanValue();
+      require(!podman || explicitLaunch, where + "explicitLaunch is always on for podman");
       String executable = raw.executable();
       require(executable == null ? podman : executable.startsWith("/"), where + "executable must be an absolute path");
 
@@ -313,7 +371,8 @@ public record ImportFile(
           raw.container() == null ? null : container(where, raw.container()),
           params,
           or(raw.recording(), Tool.Recording.REQUIRED),
-          or(raw.showCommand(), false));
+          or(raw.showCommand(), false),
+          explicitLaunch);
     }
 
     /** Words with a space between them, without other spaces, control characters or ones without a width. */
@@ -359,7 +418,8 @@ public record ImportFile(
     /** Null if there's no such place. */
     private @Nullable ToolPath path(Tool tool, RawTool raw, List<Zone> zones) {
       String where = "tool " + tool.id() + ": ";
-      String zoneId = or(raw.zone(), ToolPath.GENERAL);
+      String zoneId = or(given(raw.zone(), where + "zone"), ToolPath.GENERAL);
+      String systemId = given(raw.system(), where + "system");
       Zone zone = zones.stream().filter(z -> z.id().equals(zoneId)).findFirst().orElse(null);
       if (zone == null) {
         errors.add(where + "there's no zone " + zoneId + " in zones");
@@ -368,13 +428,13 @@ public record ImportFile(
       require(
           tool.recording() == Tool.Recording.REQUIRED || zone.recordingOptional(),
           where + "it has to be recorded, unless zone " + zoneId + " has recordingOptional: true");
-      if (raw.system() == null) {
+      if (systemId == null) {
         return new ToolPath(zone.id(), zone.name(), null, null);
       }
       SystemGroup system =
-          zone.systems().stream().filter(s -> s.id().equals(raw.system())).findFirst().orElse(null);
+          zone.systems().stream().filter(s -> s.id().equals(systemId)).findFirst().orElse(null);
       if (system == null) {
-        errors.add(where + "zone " + zoneId + " has no system " + raw.system());
+        errors.add(where + "zone " + zoneId + " has no system " + systemId);
         return null;
       }
       return new ToolPath(zone.id(), zone.name(), system.id(), system.name());
@@ -510,12 +570,12 @@ public record ImportFile(
               optional && !or(raw.included(), false),
               or(raw.suggestions(), List.<JsonNode>of()).stream().map(node -> text(raw.type(), node)).toList());
       require((param.type() == Tool.Type.ENUM) == !param.values().isEmpty(), where + "values are for enum, which needs them");
-      if (isNumeric(param)) {
+      if (param.isNumeric()) {
         require(param.min() != null && param.max() != null, where + "a number needs min and max");
-        require(!isInverted(param.min(), param.max()), where + "min is more than max");
+        require(!Limit.isInverted(param.min(), param.max()), where + "min is more than max");
       }
       require(
-          param.suggestions().isEmpty() || param.type() == Tool.Type.STRING || isNumeric(param),
+          param.suggestions().isEmpty() || param.type() == Tool.Type.STRING || param.isNumeric(),
           where + "suggestions are for strings and numbers");
       param.sensitiveProblems().forEach(problem -> errors.add(where + problem));
       try {
@@ -532,10 +592,6 @@ public record ImportFile(
         errors.add(where + "the pattern isn't valid: " + e.getDescription());
       }
       return param;
-    }
-
-    private static boolean isNumeric(Param param) {
-      return param.type() == Tool.Type.INTEGER || param.type() == Tool.Type.NUMBER;
     }
 
     private @Nullable BigDecimal bound(String where, Tool.Type type, @Nullable BigDecimal bound) {
@@ -555,10 +611,6 @@ public record ImportFile(
         return null;
       }
       return Tool.decimal(bound);
-    }
-
-    private static boolean isInverted(@Nullable BigDecimal min, @Nullable BigDecimal max) {
-      return min != null && max != null && min.compareTo(max) > 0;
     }
 
     /** As users' values are written, so that they can be compared. */
@@ -583,34 +635,32 @@ public record ImportFile(
         errors.add(where + ": the tool has no such parameter");
         return null;
       }
-      if (param.sensitive()) {
-        errors.add(where + ": the values of a sensitive parameter can't be listed, as users would see them");
-        return null;
-      }
-      if (node.isArray() && !node.isEmpty()) {
-        List<String> values = new ArrayList<>();
-        for (JsonNode value : node) {
-          String text = text(param.type(), value);
-          String error = CommandResolver.check(param, text);
-          require(error == null, where + ": " + text + " " + error);
-          values.add(text);
-        }
-        return new Limit(values, null, null);
-      }
       boolean integer = param.type() == Tool.Type.INTEGER;
-      if (node.isObject() && isNumeric(param) && !node.isEmpty()
+      Limit limit;
+      if (node.isArray()) {
+        // An empty text is a value too, but only if it's written as one
+        if (!node.valueStream().allMatch(Validator::isScalar)) {
+          errors.add(where + ": one of the values is empty; write \"\" for an empty string");
+          return null;
+        }
+        limit = new Limit(node.valueStream().map(value -> text(param.type(), value)).toList(), null, null);
+      } else if (node.isObject() && param.isNumeric() && !node.isEmpty()
           && node.properties().stream().allMatch(
               e -> (e.getKey().equals("min") || e.getKey().equals("max"))
                   && (integer ? e.getValue().isIntegralNumber() : isExact(e.getValue())))) {
         BigDecimal min = node.has("min") ? bound(where + ": ", param.type(), node.get("min").decimalValue()) : null;
         BigDecimal max = node.has("max") ? bound(where + ": ", param.type(), node.get("max").decimalValue()) : null;
-        require(!isInverted(min, max), where + ": min is more than max");
-        require(
-            !isInverted(min, param.max()) && !isInverted(param.min(), max), where + ": allows none of the tool's values");
-        return new Limit(null, min, max);
+        limit = new Limit(null, min, max);
+      } else {
+        errors.add(where + ": must be a list of values" + (param.isNumeric() ? ", or min and max" : ""));
+        return null;
       }
-      errors.add(where + ": must be a list of values" + (isNumeric(param) ? ", or min and max" : ""));
-      return null;
+      String problem = limit.problem(param);
+      if (problem != null) {
+        errors.add(where + ": " + problem);
+        return null;
+      }
+      return limit;
     }
 
     private <T> void unique(List<T> items, Function<T, String> key, String what) {

@@ -1,8 +1,27 @@
-# The complete list of users, roles, zones, tools and permissions. Import it with: java -jar Terminalia.jar import tools.yaml
-# Users that aren't in the file are disabled, and zones, systems and tools are retired: their history stays.
+# The complete list of users, roles, zones and tools. Import it with: java -jar Terminalia.jar import tools.yaml
+# Users that aren't in the file are disabled, and zones, systems and tools are retired: their history stays, and so do
+# the roles' permissions for them, until they're back. Roles that aren't in the file are deleted.
 roles:
-  support: { description: First-line support }
-  dba: { description: Database administrators }
+  # What a role allows for a zone applies to everything in it, also to tools added later. An entry for a system or a tool
+  # takes its place there. With several roles, it's enough if one of them allows a launch
+  support:
+    description: First-line support
+    access:
+      - { zone: applications, launch: allow }
+      # Limits are only for tools. A launch must fit all those of one role
+      - { tool: tail-app-log, launch: allow, limits: { service: [billing, orders], lines: { max: 1000 } } }
+      # Takes away what this role has for the zone, but not what other roles have
+      - { tool: restart-app, launch: none }
+      - { tool: queue-status, launch: allow }
+      # Limited, so support can't leave depth out
+      - { tool: disk-usage, launch: allow, limits: { depth: { max: 2 } } }
+  dba:
+    description: Database administrators
+    access:
+      - { zone: applications, system: logs, launch: allow }
+      - { zone: databases, launch: allow }
+      - { tool: purge-reports, launch: allow }
+      - { tool: python, launch: allow }
   # Sees everyone's recordings, and may keep copies: files that aren't encrypted, don't expire, and anyone can play
   auditor: { viewRecordings: true, downloadRecordings: true }
 
@@ -38,6 +57,15 @@ tools:
       lines: { type: integer, min: 1, max: 10000, default: 100 }
       service: { type: enum, values: [billing, orders, auth] }
 
+  - id: restart-app
+    zone: applications
+    name: Restart an application
+    runAs: app-operator
+    executable: /usr/local/bin/restart-app
+    args: ["{service}"]
+    params:
+      service: { type: enum, values: [billing, orders, auth] }
+
   - id: db-console
     zone: databases
     system: reporting
@@ -51,6 +79,14 @@ tools:
     params:
       database: { type: enum, values: [orders, reporting] }
     recording: required # the default; or best_effort or off, if the zone has recordingOptional: true
+
+  - id: purge-reports
+    zone: databases
+    system: reporting
+    name: Purge old reports
+    runAs: reporting
+    executable: /usr/local/bin/purge-reports
+    explicitLaunch: true # only a role with an entry for this tool can allow it; the default is false, but podman's always so
 
   # The image must already be installed for the account in runAs: Terminalia never pulls images
   - id: python
@@ -92,16 +128,3 @@ tools:
       # The user can leave these out. The form starts without them, unless there's included: true
       depth: { type: integer, min: 0, max: 5, default: 1, optional: true, included: true }
       threshold: { type: integer, min: 0, max: 1000000000, optional: true, suggestions: [1000000, 100000000] } # or any other
-
-permissions:
-  - role: support
-    tool: tail-app-log
-    constraints:
-      service: [billing, orders]
-      lines: { max: 1000 }
-  - { role: dba, tool: tail-app-log }
-  - { role: dba, tool: db-console }
-  - { role: dba, tool: python }
-  - { role: support, tool: queue-status }
-  # Limited, so support can't leave depth out
-  - { role: support, tool: disk-usage, constraints: { depth: { max: 2 } } }

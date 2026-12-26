@@ -212,7 +212,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     BigDecimal max = param.max();
     List<String> values = param.values();
     if (!unlimited && !limits.isEmpty()) {
-      if (isNumeric(param) && min != null && max != null) {
+      if (param.isNumeric() && min != null && max != null) {
         BigDecimal lowest = max;
         BigDecimal highest = min;
         for (Limit limit : limits) {
@@ -253,10 +253,6 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
       }
     }
     return result;
-  }
-
-  private static boolean isNumeric(Param param) {
-    return param.type() == com.terminalia.tool.Tool.Type.INTEGER || param.type() == com.terminalia.tool.Tool.Type.NUMBER;
   }
 
   @Override

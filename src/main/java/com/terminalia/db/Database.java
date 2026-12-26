@@ -52,7 +52,7 @@ public final class Database implements AutoCloseable {
   private static final int RETRIES = 4;
 
   /** Of the tables. Increased with every change to terminalia-schema.sql, which has it as well. */
-  private static final int SCHEMA_VERSION = 1;
+  private static final int SCHEMA_VERSION = 2;
 
   private static final String TABLES =
       "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()";

@@ -9,6 +9,7 @@ import com.terminalia.web.ApiException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +25,9 @@ class ToolsTest {
 
   private static final String FILE =
       """
-      roles: { support: {}, dba: {} }
+      roles:
+        support: { access: [{ tool: t, launch: allow, limits: { service: [billing], lines: { max: 20 } } }] }
+        dba: { access: [{ tool: t, launch: allow, limits: { service: [orders] } }] }
       tools:
         - id: t
           runAs: nobody
@@ -35,14 +38,13 @@ class ToolsTest {
             service: { type: enum, values: [billing, orders, auth] }
             text: { type: string, pattern: "[^;]*", default: "" }
             secret: { type: string, sensitive: true }
-      permissions:
-        - { role: support, tool: t, constraints: { service: [billing], lines: { max: 20 } } }
-        - { role: dba, tool: t, constraints: { service: [orders] } }
       """;
 
   private static ToolAccess access(String yaml) {
     ImportFile file = ImportFile.parse(yaml);
-    return new ToolAccess(file.tools().get(0), 1, PATH, true, file.permissions().stream().map(p -> p.constraints()).toList());
+    List<Map<String, Limit>> limits = new ArrayList<>();
+    file.permissions().forEach(p -> limits.add(p.launch().limits() == null ? Map.of() : p.launch().limits()));
+    return new ToolAccess(file.tools().get(0), 1, PATH, true, limits);
   }
 
   private static CommandResolver.Resolved resolve(Object... params) throws IOException {
@@ -71,7 +73,7 @@ class ToolsTest {
     ToolAccess access =
         access(
             """
-            roles: { r: {} }
+            roles: { r: { access: [{ tool: t, launch: allow }] } }
             tools:
               - id: t
                 runAs: nobody
@@ -79,7 +81,6 @@ class ToolsTest {
                 args: ["--password={secret:db-password}", "{text}"]
                 env: { TOKEN: "Bearer {secret:db-password}", MODE: fast }
                 params: { text: { type: string } }
-            permissions: [{ role: r, tool: t }]
             """);
     Secrets secrets = new Secrets(directory);
     var resolved = CommandResolver.resolve(access, Map.of("text", "{secret:db-password}"), secrets);
@@ -156,8 +157,8 @@ class ToolsTest {
   @Test
   void readsTheExamples() throws Exception {
     ImportFile file = ImportFile.parse(Files.readString(Path.of("examples/tools.yaml")));
-    assertEquals(5, file.tools().size());
-    assertEquals("dbread", file.tools().get(1).runAs());
+    assertEquals(7, file.tools().size());
+    assertEquals("dbread", file.tools().get(2).runAs());
     assertEquals("system:databases/reporting", file.paths().get("db-console").parentId());
     assertEquals("zone:general", file.paths().get("python").parentId());
     ImportFile.parse(Files.readString(Path.of("examples/dev-tools.yaml")).replace("@ACCOUNT@", "dev"));
@@ -172,7 +173,7 @@ class ToolsTest {
         "max: 100,=>maks: 100,",
         ", default: 10 }=>, default: 1000 }",
         "[billing]=>[billling]",
-        "role: dba,=>role: nobody,",
+        "dba: {=>dba2: { access: [{ tool: nobody, launch: allow }] }\n  dba: {",
         "text: { type: string, pattern: \"[^;]*\", default=>text: { type: string, required: false, description",
         "runAs: nobody=>runAs: nobody\n    host: example.com",
       })

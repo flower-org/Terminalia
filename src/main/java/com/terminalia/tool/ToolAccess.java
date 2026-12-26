@@ -1,10 +1,16 @@
 package com.terminalia.tool;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+import java.util.stream.Stream;
+import org.jspecify.annotations.Nullable;
 
-/** A tool a user may run, with the limits of each of their roles' permissions: a launch must fit one of them in full. */
+/** A tool a user may run, with the limits of each role that allows it: a launch must fit one of them in full. */
 public record ToolAccess(
     Tool tool,
     long version,
@@ -14,10 +20,13 @@ public record ToolAccess(
     List<Map<String, Limit>> permissions) {
 
   /**
-   * Why the tool can't be used without the risk of showing sensitive values, or of allowing more than its permissions
-   * mean to. The import refuses all of this, but the database may still have it.
+   * Why nobody can use the tool, whatever their roles allow. The import refuses all of this, but the database may still
+   * have it.
    */
-  public List<String> problems() {
+  public static List<String> problems(Tool tool, boolean recordingOptional) {
+    if (isIncomplete(tool)) {
+      return List.of("parts of its definition are missing");
+    }
     List<String> problems = new ArrayList<>();
     if (tool.recording() != Tool.Recording.REQUIRED && !recordingOptional) {
       problems.add("its zone needs its tools to be recorded, but this one doesn't have to be");
@@ -27,22 +36,35 @@ public record ToolAccess(
         problems.add("parameter " + param.name() + ": the name isn't valid");
       }
       param.sensitiveProblems().forEach(problem -> problems.add("parameter " + param.name() + ": " + problem));
-      if (param.sensitive() && permissions.stream().anyMatch(limits -> limits.containsKey(param.name()))) {
-        problems.add("parameter " + param.name() + ": a permission lists the values of a sensitive parameter");
+      try {
+        Pattern.compile(param.pattern() == null ? "" : param.pattern());
+      } catch (PatternSyntaxException e) {
+        problems.add("parameter " + param.name() + ": the pattern isn't valid");
+        continue;
+      }
+      // Without the values, and not of a sensitive one, which can't have any
+      if (!param.sensitive()
+          && Stream.concat(Stream.ofNullable(param.defaultValue()), param.suggestions().stream())
+              .anyMatch(value -> CommandResolver.check(param, value) != null)) {
+        problems.add("parameter " + param.name() + ": the default or a suggestion isn't valid");
       }
     }
-    for (Map<String, Limit> limits : permissions) {
-      limits.forEach(
-          (name, limit) -> {
-            Tool.Param param = tool.params().stream().filter(p -> p.name().equals(name)).findFirst().orElse(null);
-            if (param == null) {
-              problems.add("a permission limits " + name + ", which isn't a parameter");
-            } else if ((limit.min() != null || limit.max() != null)
-                && param.type() != Tool.Type.INTEGER && param.type() != Tool.Type.NUMBER) {
-              problems.add("a permission limits " + name + " to a range, but it isn't a number");
-            }
-          });
-    }
     return problems;
+  }
+
+  /** Whether something is null that never is in what the import writes. */
+  private static boolean isIncomplete(Tool tool) {
+    return hasNull(tool.id(), tool.name(), tool.backend(), tool.runAs(), tool.env(), tool.recording())
+        || hasNull(tool.args(), tool.params())
+        || hasNull(tool.args().toArray())
+        || tool.params().stream()
+            .anyMatch(
+                p ->
+                    p == null || hasNull(p.name(), p.type(), p.values()) || hasNull(p.values().toArray())
+                        || hasNull(p.suggestions().toArray()));
+  }
+
+  private static boolean hasNull(@Nullable Object... parts) {
+    return Arrays.stream(parts).anyMatch(Objects::isNull);
   }
 }

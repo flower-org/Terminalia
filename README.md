@@ -46,11 +46,11 @@ java -jar build/libs/Terminalia-0.1.0.jar
 
 In your browser, import `dev/alice.p12` (password `terminalia`) as your certificate and `dev/server-ca.crt` as an authority. Then open <https://localhost:8443>. Remove both when you're done.
 
-## Tools and permissions
+## Tools and roles
 
-Users, roles, zones, tools and permissions are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. A role needs `downloadRecordings` to save recordings as files, which aren't encrypted and don't expire. Importing the file makes the database match: users that aren't in the file are disabled, and zones, systems and tools are retired. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
+Users, roles, zones and tools are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. A role needs `downloadRecordings` to save recordings as files, which aren't encrypted and don't expire. Importing the file makes the database match: users that aren't in the file are disabled, zones, systems and tools are retired, and roles are deleted. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
 
-Define teams' areas under `zones`, with `systems` in them if you like, and give tools their `zone` and `system`: the start page then has a tab for each zone. All tools must be recorded, unless their zone has `recordingOptional: true`. Zones don't change who may run a tool: see [Zones and systems](docs/DESIGN.md#zones-and-systems).
+Define teams' areas under `zones`, with `systems` in them if you like, and give tools their `zone` and `system`: the start page then has a tab for each zone. All tools must be recorded, unless their zone has `recordingOptional: true`. Roles allow launches for a whole zone or system, or for single tools: see [Access control](docs/DESIGN.md#access-control).
 
 Arguments can be constant, optional, flags or options with a value, and users can be shown the command: see [Arguments](docs/DESIGN.md#arguments).
 
@@ -66,7 +66,7 @@ Linux is the supported platform for production, with cgroups v2 and a kernel fro
 
 All settings, with their defaults, are in [TerminaliaProperties](src/main/java/com/terminalia/TerminaliaProperties.java). In production:
 
-- Give the import its own database account. The gateway's needs no write access to `schema_version`, `users`, `roles`, `user_roles`, `scopes`, `tools` or `tool_permissions`, and only `SELECT` and `INSERT` on `audit_events`.
+- Give the import its own database account. The gateway's needs no write access to `schema_version`, `users`, `roles`, `user_roles`, `scopes`, `tools` or `role_permissions`, and only `SELECT` and `INSERT` on `audit_events`.
 - With systemd, set `Delegate=yes` in the gateway's unit, and `TERMINALIA_LOCAL_REQUIRECGROUPS=true`. Otherwise some of what a tool starts can keep running after its terminal has ended: see [Terminals](docs/DESIGN.md#terminal-lifecycle).
 - Leave `TERMINALIA_LOCAL_ALLOWGATEWAYACCOUNT` off, and allow the tools' accounts in `sudoers`.
 - On a Galera cluster, list its members in `TERMINALIA_DATABASE_HOSTS` and set `TERMINALIA_DATABASE_GALERA=true`.

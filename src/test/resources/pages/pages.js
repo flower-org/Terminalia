@@ -970,6 +970,28 @@ export const checks = {
     }
   },
 
+  async 'list: shows only what a role allows, and says so if that has changed'(page) {
+    const tool = (id, zone, system, parameters = []) => ({ id, name: id, recorded: true, zone: place(zone), system: place(system), parameters });
+    const database = { name: 'database', type: 'ENUM', required: true, sensitive: false, allowedValues: ['reporting'] };
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Bob' });
+    (await page.request('GET', '/tools')).answer(200, { items: [tool('status', 'A'), tool('verify', 'A', 'A3', [database]), tool('report', 'B', 'B5')] });
+    await answer(page, await list(page), []);
+    const texts = (selector) => [...document.querySelectorAll(selector)].map((e) => e.textContent).join();
+    page.equal(texts('[role=tab]'), 'A,B');
+    page.equal(texts('.system h3'), 'A3,B5');
+    page.equal([...document.querySelectorAll('#tools form')].map((form) => form.id).join(), 'form-verify,form-status,form-report');
+    const form = document.getElementById('form-verify');
+    page.equal([...form.querySelectorAll('option')].map((option) => option.value).filter(Boolean).join(), 'reporting');
+    document.querySelector('.system > summary').click();
+    form.querySelector('[data-parameter=database]').value = 'reporting';
+    window.open = () => null;
+    form.requestSubmit();
+    const launched = await page.request('POST', '/terminals');
+    page.equal(`${launched.body.toolId} ${launched.body.params.database}`, 'verify reporting');
+    launched.answer(403, { detail: 'You may not run this tool' });
+    await page.until('the problem', () => document.body.textContent.includes('You may not run this tool'));
+  },
+
   async 'list: a zone has tools of its own, after its systems'(page) {
     const tool = (id, zone, system) => ({ id, name: id, recorded: true, zone: place(zone), system: place(system), parameters: [] });
     (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
