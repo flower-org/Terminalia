@@ -6,6 +6,7 @@ import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
+import com.terminalia.recording.RecordingReads;
 import com.terminalia.recording.Recordings;
 import com.terminalia.terminal.TerminalManager;
 import java.io.IOException;
@@ -78,6 +79,11 @@ public class GatewayConfig {
   @Bean
   Recordings recordings(TerminaliaProperties config) throws IOException {
     return new Recordings(config.recordings());
+  }
+
+  @Bean
+  RecordingReads recordingReads(Recordings recordings) {
+    return new RecordingReads(recordings);
   }
 
   /**

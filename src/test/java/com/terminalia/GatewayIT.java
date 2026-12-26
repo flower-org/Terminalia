@@ -16,7 +16,9 @@ import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
 import com.terminalia.recording.FailingFile;
 import com.terminalia.recording.RecordingFile;
+import com.terminalia.recording.RecordingReads;
 import com.terminalia.recording.Recordings;
+import com.terminalia.recording.TestReads;
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.terminal.TestBackends;
 import com.terminalia.tool.ImportFile;
@@ -34,6 +36,7 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,6 +50,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
@@ -1199,6 +1204,124 @@ class GatewayIT {
           manager.terminate(user, waiting).get(10, TimeUnit.SECONDS);
           awaitRecording(waiting, "COMPLETE");
         });
+  }
+
+  /** Copies of a recording whose files are pipes: whoever opens or reads one waits until it's written to. */
+  private static List<String> stalledCopies(String recording, int count) throws Exception {
+    Path directory = context.getBean(TerminaliaProperties.class).recordings().directory();
+    List<String> copies = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      String id = UUID.randomUUID().toString();
+      strings(
+          "INSERT INTO terminals (id, user_id, tool_id, tool_name, tool_version, backend, command, state, created_at,"
+              + " ended_at) SELECT ?, t.user_id, t.tool_id, t.tool_name, t.tool_version, t.backend, t.command, t.state,"
+              + " t.created_at, t.ended_at FROM terminals t JOIN recordings r ON r.terminal_id = t.id WHERE r.id = ?",
+          id, recording);
+      strings(
+          "INSERT INTO recordings (id, user_id, terminal_id, input_recorded, state, size_bytes, duration_millis,"
+              + " started_at, expires_at) SELECT ?, user_id, ?, input_recorded, state, size_bytes, duration_millis,"
+              + " started_at, expires_at FROM recordings WHERE id = ?",
+          id, id, recording);
+      Path pipe = directory.resolve(id + ".cast.enc");
+      assertEquals(0, new ProcessBuilder("mkfifo", pipe.toString()).start().waitFor());
+      copies.add(id);
+    }
+    return copies;
+  }
+
+  private static CompletableFuture<HttpResponse<String>> read(HttpClient client, String recording, String how) {
+    URI uri = URI.create("https://" + authority + "/api/v1/recordings/" + recording + how);
+    return client.sendAsync(HttpRequest.newBuilder(uri).build(), BodyHandlers.ofString());
+  }
+
+  /** While as many recordings as possible wait for the disk. */
+  private static void everythingElseWorks(String recording) throws Exception {
+    for (String how : List.of("/content", "/download")) {
+      HttpResponse<String> refused = read(alice, recording, how).get(5, TimeUnit.SECONDS);
+      assertEquals(503, refused.statusCode(), refused.body());
+      assertTrue(refused.body().contains("\"busy\""), refused.body());
+      assertEquals(Optional.empty(), refused.headers().firstValue("Content-Disposition"));
+    }
+    // Those who may not read it are told so, as always
+    assertEquals(403, read(bob, recording, "/download").get(5, TimeUnit.SECONDS).statusCode());
+    assertFalse(get(bob, "/recordings").get("items").isEmpty());
+
+    // This one is ended because nobody is attached, the other one is killed
+    String unrecorded = launch(bob, "flood", "{}");
+    String stubborn = launch(bob, "stubborn", "{}");
+    terminate(bob, stubborn);
+    await("it's killed", () -> state(stubborn).equals("TERMINATED"));
+    await("it's ended", () -> state(unrecorded).equals("TERMINATED"));
+    assertEquals("DETACH_TIMEOUT", get(bob, "/terminals/" + unrecorded).get("terminationReason").asString());
+  }
+
+  @Test
+  void stalledReplaysAndDownloadsHoldUpNothingElse() throws Exception {
+    RecordingReads reads = context.getBean(RecordingReads.class);
+    await("no recording is read", () -> TestReads.active(reads) == 0);
+    String terminal = launch(bob, "casual", "{}");
+    awaitRecording(terminal, "COMPLETE");
+    String recording = recordingOf(terminal);
+    String expected = read(alice, recording, "/content").get(5, TimeUnit.SECONDS).body();
+    byte[] stored = Files.readAllBytes(fileOf(terminal));
+    // The salt and the first chunk, which starts with its length
+    int first = 32 + 4 + ByteBuffer.wrap(stored).getInt(32);
+    assertTrue(first < stored.length);
+    await("no recording is read", () -> TestReads.active(reads) == 0);
+
+    List<String> copies = stalledCopies(recording, TestReads.MAX);
+    List<SeekableByteChannel> pipes = new ArrayList<>();
+    try {
+      List<CompletableFuture<HttpResponse<String>>> responses = new ArrayList<>();
+      for (String copy : copies) {
+        responses.add(read(alice, copy, responses.size() % 2 == 0 ? "/content" : "/download"));
+      }
+      await("all wait for their files to open", () -> TestReads.opening(reads) == TestReads.MAX);
+      everythingElseWorks(recording);
+      // These clients go before the file is open, and two more while they're being sent it
+      responses.get(0).cancel(true);
+      responses.get(1).cancel(true);
+
+      for (String copy : copies) {
+        // Opened for both, so this doesn't wait for the reader
+        var pipe = Files.newByteChannel(fileOf(copy), StandardOpenOption.READ, StandardOpenOption.WRITE);
+        pipes.add(pipe);
+        pipe.write(ByteBuffer.wrap(stored, 0, first));
+      }
+      await("all are open", () -> TestReads.opening(reads) == 0);
+      // Also for the clients that have gone, whose place is only free once the disk has answered
+      assertEquals(TestReads.MAX, TestReads.active(reads));
+      everythingElseWorks(recording);
+      responses.get(2).cancel(true);
+      responses.get(3).cancel(true);
+
+      for (SeekableByteChannel pipe : pipes) {
+        pipe.write(ByteBuffer.wrap(stored, first, stored.length - first));
+      }
+      for (int i = 4; i < responses.size(); i++) {
+        HttpResponse<String> response = responses.get(i).get(10, TimeUnit.SECONDS);
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(expected, response.body());
+        assertEquals(i % 2 == 1, response.headers().firstValue("Content-Disposition").isPresent());
+      }
+      await("every place is free again", () -> TestReads.active(reads) == 0);
+      assertEquals(expected, read(alice, recording, "/content").get(5, TimeUnit.SECONDS).body());
+      // The first, one for each time others were refused, and the last
+      String views = "SELECT id FROM audit_events WHERE terminal_id = ? AND event_type = 'VIEW_RECORDING'";
+      await("all are audited", () -> strings(views, terminal).size() == 4);
+    } finally {
+      for (String copy : copies) {
+        // Wakes whoever still waits, if this failed
+        try (var pipe = Files.newByteChannel(fileOf(copy), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+          pipe.write(ByteBuffer.wrap(stored));
+        }
+        Files.delete(fileOf(copy));
+        strings("DELETE FROM recordings WHERE id = ?", copy);
+      }
+      for (SeekableByteChannel pipe : pipes) {
+        pipe.close();
+      }
+    }
   }
 
   /** Between creating the recording and cleaning up: once writing to it fails, and once starting the tool does. */

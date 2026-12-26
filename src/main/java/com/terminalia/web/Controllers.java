@@ -27,7 +27,7 @@ import com.terminalia.db.TerminalStore;
 import com.terminalia.db.TerminalStore.RecordingRow;
 import com.terminalia.db.TerminalStore.TerminalRow;
 import com.terminalia.db.ToolStore;
-import com.terminalia.recording.Recordings;
+import com.terminalia.recording.RecordingReads;
 import com.terminalia.security.AppUser;
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.tool.CommandResolver;
@@ -36,7 +36,6 @@ import com.terminalia.tool.Masker;
 import com.terminalia.tool.Tool.Param;
 import com.terminalia.tool.ToolAccess;
 import jakarta.servlet.http.HttpServletRequest;
-import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.time.LocalDateTime;
@@ -60,6 +59,10 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.NativeWebRequest;
+import org.springframework.web.context.request.async.DeferredResult;
+import org.springframework.web.context.request.async.DeferredResultProcessingInterceptor;
+import org.springframework.web.context.request.async.WebAsyncUtils;
 
 /**
  * The API, as generated from api/openapi.yaml. The user and the address are read on the request's thread, before
@@ -70,7 +73,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
   private final ToolStore tools;
   private final TerminalStore store;
   private final TerminalManager manager;
-  private final Recordings recordings;
+  private final RecordingReads reads;
   private final Audit audit;
   private final HttpServletRequest request;
 
@@ -78,13 +81,13 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
       ToolStore tools,
       TerminalStore store,
       TerminalManager manager,
-      Recordings recordings,
+      RecordingReads reads,
       Audit audit,
       HttpServletRequest request) {
     this.tools = tools;
     this.store = store;
     this.manager = manager;
-    this.recordings = recordings;
+    this.reads = reads;
     this.audit = audit;
     this.request = request;
   }
@@ -367,13 +370,29 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     return content(recordingId, Audit.Type.DOWNLOAD_RECORDING);
   }
 
+  /** Closed however the request ends: also if it times out, or its client goes, before the recording is open. */
+  private RecordingReads.Read readForRequest() {
+    RecordingReads.Read read = reads.forRequest();
+    WebAsyncUtils.getAsyncManager(request)
+        .registerDeferredResultInterceptor(
+            read,
+            new DeferredResultProcessingInterceptor() {
+              @Override
+              public <T> void afterCompletion(NativeWebRequest over, DeferredResult<T> result) {
+                read.close();
+              }
+            });
+    return read;
+  }
+
   private CompletableFuture<ResponseEntity<Resource>> content(UUID recordingId, Audit.Type purpose) {
     AppUser user = user();
     Audit.Actor actor = user.actor(request.getRemoteAddr());
     String id = recordingId.toString();
+    RecordingReads.Read read = readForRequest();
     return store
         .recording(id)
-        .thenApply(
+        .thenCompose(
             found -> {
               RecordingRow row = found.orElse(null);
               if (row == null || !mayView(user, row)) {
@@ -402,17 +421,12 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
               }
               audit.record(
                   new Audit.Event(purpose, Audit.Outcome.ALLOWED, actor, row.terminalId(), row.toolId(), id));
-              try {
-                ResponseEntity.BodyBuilder response = ResponseEntity.ok();
-                if (download) {
-                  response.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"recording-" + id + ".cast\"");
-                }
-                return response
-                    .contentType(MediaType.parseMediaType("application/x-asciicast"))
-                    .body(new InputStreamResource(recordings.read(id, size)));
-              } catch (IOException e) {
-                throw new java.io.UncheckedIOException(e);
+              ResponseEntity.BodyBuilder response =
+                  ResponseEntity.ok().contentType(MediaType.parseMediaType("application/x-asciicast"));
+              if (download) {
+                response.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"recording-" + id + ".cast\"");
               }
+              return read.open(id, size).thenApply(in -> response.body(new InputStreamResource(in)));
             });
   }
 }

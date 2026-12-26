@@ -544,6 +544,7 @@ Rules for the tables:
 - The id is checked in the same open directory that the file is then created in or deleted from, so it does not matter if the disk goes in between.
 - If a launch fails and its recording cannot be deleted, the row stays, as `FAILED`, and both expire later.
 - **A disk that stalls does not stop supervision.** Recordings are flushed and deleted on threads of their own, so limits are still enforced, disabled users' terminals are still ended, and database writes are still repeated. A tool that is being recorded is ended too, but its terminal stays unfinished until the disk answers. Launches of recorded tools wait for the disk.
+- **Replays and downloads cannot take up all threads either.** At most 32 recordings are read at a time, and their files are opened on separate threads. Further requests are refused with 503 `busy` right away, and audited like any other view or download. A request gives its place back however it ends, but if the disk stalls, only once the disk answers.
 - If the directory is lost for good, delete the row in `recording_storage` and restart the gateway: it accepts the directory it has then.
 - **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
 
