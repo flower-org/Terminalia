@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.db.Audit;
+import com.terminalia.db.Configuration;
 import com.terminalia.db.Database;
 import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.Json;
@@ -270,7 +271,9 @@ class GatewayIT {
   }
 
   private static String importTools(String yaml) {
-    return new ToolStore(context.getBean(Database.class)).replaceAll(ImportFile.parse(yaml)).join();
+    String summary =
+        new ToolStore(context.getBean(Database.class)).replaceAll(ImportFile.parse(yaml)).join().summary();
+    return summary == null ? "Already current" : summary;
   }
 
   private static HttpClient client(Path certificates, @Nullable String user) throws Exception {
@@ -598,8 +601,7 @@ class GatewayIT {
       assertEquals(403, post(alice, "secret", "{}").statusCode());
       // Again, it changes nothing
       summary = importTools(without);
-      assertFalse(summary.contains("Retired") || summary.contains("Back again"), summary);
-      assertTrue(summary.contains("(0 new or changed)"), summary);
+      assertEquals("Already current", summary);
     } finally {
       String summary = importTools(tools);
       assertTrue(summary.endsWith("Back again: system:hidden/vault, tool:secret, zone:hidden"), summary);
@@ -787,6 +789,7 @@ class GatewayIT {
     String current = "SELECT CONCAT_WS(' ', id, version, scope_id) FROM tools ORDER BY id";
     List<String> before = strings(versions);
     List<String> toolsBefore = strings(current);
+    List<String> revision = strings(REVISION);
     String changed =
         tools.replace(CAT + "name: Echo,", REPEAT)
             + "  - { id: brand-new, runAs: " + System.getProperty("user.name") + ", executable: /bin/true }\n";
@@ -798,10 +801,62 @@ class GatewayIT {
     }
     assertEquals(before, strings(versions));
     assertEquals(toolsBefore, strings(current));
+    assertEquals(revision, strings(REVISION));
+    assertEquals(List.of(), strings("SELECT revision FROM configuration_revisions r WHERE revision >"
+        + " (SELECT revision FROM configuration)"));
     assertEquals(List.of(), strings("SELECT id FROM scopes WHERE id = 'tool:brand-new'"));
     try {
       assertTrue(importTools(changed).contains("(2 new or changed)"));
       assertEquals(before.size() + 2, strings(versions).size());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  private static final String REVISION =
+      "SELECT CONCAT_WS(' ', revision, revision_id, admin_edited) FROM configuration";
+
+  /** However much it changes. What isn't configuration, or isn't a change, has none. */
+  @Test
+  void givesEachChangeARevision() throws Exception {
+    String imports = "SELECT COUNT(*) FROM audit_events WHERE event_type = 'IMPORT'";
+    String history = "SELECT COUNT(*) FROM configuration_revisions";
+    String number = "SELECT revision FROM configuration";
+    importTools(tools);
+    List<String> before = strings(REVISION);
+    long importsBefore = used(imports);
+    long historyBefore = used(history);
+    String terminal = launch(alice, "cat", "{}");
+    terminate(alice, terminal);
+    awaitRecording(terminal, "COMPLETE");
+    delete(alice, recordingOf(terminal), "A test");
+    assertEquals(
+        List.of("1"),
+        strings("SELECT COUNT(*) FROM recordings WHERE terminal_id = ? AND deleted_at IS NOT NULL", terminal));
+    assertEquals("Already current", importTools(tools));
+    assertEquals(before, strings(REVISION));
+    assertEquals(importsBefore, used(imports));
+    assertEquals(historyBefore, used(history));
+
+    long numberBefore = used(number);
+    String id = "SELECT revision_id FROM configuration";
+    List<String> idBefore = strings(id);
+    try {
+      importTools(tools.replace(CAT + "name: Echo,", REPEAT).replace("displayName: Bob,", "displayName: Robert,"));
+      assertEquals(numberBefore + 1, used(number));
+      assertNotEquals(idBefore, strings(id));
+      assertEquals(importsBefore + 1, used(imports));
+      assertEquals(
+          List.of("IMPORT"),
+          strings("SELECT r.source FROM configuration_revisions r JOIN configuration c ON c.revision = r.revision"
+              + " AND c.revision_id = r.revision_id WHERE r.user_id IS NULL"));
+      assertEquals(
+          List.of("TOOL tool:cat", "USER bob@example.com"),
+          strings("SELECT CONCAT(c.kind, ' ', COALESCE(u.cert_identity, c.item_id)) FROM configuration_changes c"
+              + " LEFT JOIN users u ON u.id = c.item_id WHERE c.revision = ? ORDER BY c.kind", numberBefore + 1));
+      assertEquals(
+          List.of("{\"displayName\":{\"before\":\"Bob\",\"after\":\"Robert\"}}"),
+          strings("SELECT details FROM configuration_changes WHERE kind = 'USER' AND revision = ?", numberBefore + 1));
     } finally {
       importTools(tools);
     }
@@ -3425,6 +3480,175 @@ class GatewayIT {
     assertNotEquals(List.of("GATEWAY_RESTART"), strings(reason, id));
   }
 
+  /** Not only what an import would write differently: also what queries don't agree on, or what says nothing. */
+  @Test
+  void anImportRepairsWhatOnlyLooksTheSame() throws Exception {
+    Map<String, String> damage = new java.util.LinkedHashMap<>();
+    damage.put("SELECT own_replay FROM scopes WHERE id = 'zone:general'",
+        "UPDATE scopes SET own_replay = 2 WHERE id = 'zone:general'");
+    damage.put("SELECT recording_optional FROM scopes WHERE id = 'zone:general'",
+        "UPDATE scopes SET recording_optional = 2 WHERE id = 'zone:general'");
+    damage.put("SELECT retired FROM scopes WHERE id = 'tool:cat'", "UPDATE scopes SET retired = 2 WHERE id = 'tool:cat'");
+    damage.put("SELECT enabled FROM users WHERE cert_identity = 'bob@example.com'",
+        "UPDATE users SET enabled = 2 WHERE cert_identity = 'bob@example.com'");
+    damage.put("SELECT manage_terminals FROM roles WHERE id = 'admin'",
+        "UPDATE roles SET manage_terminals = 2 WHERE id = 'admin'");
+    damage.put("SELECT admin FROM roles WHERE id = 'admin'", "UPDATE roles SET admin = 2 WHERE id = 'admin'");
+    damage.put("SELECT COUNT(*) FROM role_permissions",
+        "INSERT INTO role_permissions (role_id, scope_id) VALUES ('staff', 'zone:hidden')");
+    try {
+      importTools(tools);
+      for (Map.Entry<String, String> each : damage.entrySet()) {
+        List<String> before = strings(each.getKey());
+        strings(each.getValue());
+        assertNotEquals(before, strings(each.getKey()), each.getValue());
+        assertNotEquals("Already current", importTools(tools), each.getValue());
+        assertEquals(before, strings(each.getKey()), each.getValue());
+        assertEquals("Already current", importTools(tools), each.getValue());
+      }
+      // Whatever was there instead, it was off, and the summary says that it's on now
+      for (String off : List.of("0", "2", "NULL")) {
+        strings("UPDATE scopes SET own_replay = " + off + " WHERE id = 'zone:general'");
+        String summary = importTools(tools);
+        assertTrue(
+            summary.endsWith("All users may now replay their own recordings, also earlier ones, in: zone:general"),
+            off + ": " + summary);
+      }
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  private static Configuration.State state(Database database) {
+    return database.transaction(Configuration::lock).join();
+  }
+
+  private static ImportFile named(String name) {
+    return ImportFile.parse("users: [{ certIdentity: sam@example.com, displayName: " + name + " }]");
+  }
+
+  private static void assertChangedSince(Configuration.Revision expected, Throwable error) {
+    String why = String.valueOf(error);
+    assertTrue(why.contains("the configuration has changed since revision " + expected), why);
+  }
+
+  @Test
+  void onlyOneOfTwoWritersOfARevisionWins() throws Exception {
+    String name = "terminalia_race_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    try (Database a = database(name);
+        Database b = database(name)) {
+      race(a, b);
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /** Neither sees the other's lock: one of them only fails when it commits, and is then retried. */
+  @Test
+  void onlyOneOfTwoWritersOnTwoGaleraNodesWins() throws Exception {
+    String second = System.getenv("TERMINALIA_MYSQL_HOST_2");
+    assumeTrue(second != null, "Needs TERMINALIA_MYSQL_HOST_2, another node of the same Galera cluster");
+    String name = "terminalia_galera_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    TerminaliaProperties.Database db = context.getBean(TerminaliaProperties.class).database();
+    try (Database a = node(db.hosts(), name);
+        Database b = node(List.of(second), name)) {
+      race(a, b);
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  private static Database node(List<String> hosts, String name) {
+    TerminaliaProperties.Database db = context.getBean(TerminaliaProperties.class).database();
+    return new Database(
+        new TerminaliaProperties.Database(
+            hosts, name, db.user(), db.password(), 1, true, true, db.responseTimeout()),
+        Runnable::run);
+  }
+
+  private static void race(Database a, Database b) {
+    a.prepare(true).join();
+    b.prepare(false).join();
+    Configuration.Revision current = state(a).revision();
+    assertEquals(0, current.number());
+    for (int round = 1; round <= 10; round++) {
+      Configuration.Revision expected = current;
+      var writers =
+          List.of(
+              new ToolStore(a).replaceAll(named("A" + round), expected),
+              new ToolStore(b).replaceAll(named("B" + round), expected));
+      List<String> won = new ArrayList<>();
+      for (int i = 0; i < 2; i++) {
+        String writer = (i == 0 ? "A" : "B") + round;
+        try {
+          current = writers.get(i).join().revision();
+          won.add(writer);
+        } catch (CompletionException e) {
+          assertChangedSince(expected, e.getCause());
+        }
+      }
+      assertEquals(1, won.size(), won.toString());
+      assertEquals(round, current.number());
+      for (Database each : List.of(a, b)) {
+        assertEquals(current, state(each).revision());
+        assertEquals(won, rows(each, "SELECT display_name FROM users"));
+      }
+      // Whoever won may try again, as after a lost connection
+      ToolStore.Imported again = new ToolStore(b).replaceAll(named(won.get(0)), expected).join();
+      assertNull(again.summary());
+      assertEquals(current, again.revision());
+    }
+    assertEquals(List.of("10"), rows(b, "SELECT COUNT(*) FROM configuration_revisions"));
+  }
+
+  /** A retry checks again, against what it was first given. And an import doesn't forget that there was an edit. */
+  @Test
+  void aRetriedWriterIsStillTooLate() throws Exception {
+    String name = "terminalia_retry_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    try (Database a = database(name);
+        Database b = database(name)) {
+      a.prepare(true).join();
+      Configuration.Revision first = new ToolStore(a).replaceAll(named("Sam")).join().revision();
+      assertFalse(state(a).adminEdited());
+      // Its first attempt gives up before the other is done
+      rows(b, "SET SESSION innodb_lock_wait_timeout = 1");
+      Promise<Void> release = Promise.promise();
+      CountDownLatch holding = new CountDownLatch(1);
+      var edit =
+          a.transaction(
+              c ->
+                  Configuration.lock(c)
+                      .compose(
+                          locked -> {
+                            holding.countDown();
+                            return release.future().map(locked);
+                          })
+                      .compose(
+                          locked ->
+                              Configuration.commit(
+                                  c, locked, Configuration.Source.ADMIN, null,
+                                  List.of(new Configuration.Change(new Configuration.Item("ROLE", "x"), "{}")))));
+      assertTrue(holding.await(10, TimeUnit.SECONDS));
+      var late = new ToolStore(b).replaceAll(named("Samuel"), first);
+      Thread.sleep(1500);
+      assertFalse(late.isDone());
+      release.complete();
+      Configuration.Revision edited = edit.join();
+      assertChangedSince(first, assertThrows(CompletionException.class, late::join).getCause());
+      assertEquals(new Configuration.State(edited, true), state(a));
+      assertEquals(List.of("Sam"), rows(a, "SELECT display_name FROM users"));
+
+      Configuration.Revision last = new ToolStore(b).replaceAll(named("Samuel"), edited).join().revision();
+      assertEquals(edited.number() + 1, last.number());
+      assertEquals(new Configuration.State(last, true), state(a));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
   /** It must not say that nothing was changed when that isn't known. */
   @Test
   void theImportSaysWhatItKnows() throws Exception {
@@ -3448,6 +3672,7 @@ class GatewayIT {
       proxy.restore();
       List<String> again = load(database, renamed);
       assertEquals("0", again.get(0), again.get(1));
+      assertTrue(again.get(1).startsWith("Already current"), again.get(1));
       assertEquals("Robert", get(bob, "/me").get("displayName").asString());
     } finally {
       importTools(tools);

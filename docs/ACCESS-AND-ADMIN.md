@@ -53,6 +53,8 @@ Creating a recording and removing it after a failed launch both require verified
 | `role_permissions` | One row per role and scope. One nullable column per setting. SQL `NULL` means Inherit. Limits belong only to tool grants. |
 | `terminals` | Owner, tool ID and version, one launch parent ID (system or zone), display names and effective recording requirement at launch. |
 | `tool_versions` | Every definition a tool has had, by tool ID and version. Rows are only added. A tool points to its current version and a terminal to the one it launched with. |
+| `configuration` | One row: the current revision, and whether the browser has ever changed anything. Every configuration change locks and updates it. |
+| `configuration_revisions`, `configuration_changes` | When and by whom each revision was made, and what it changed for each user, role, scope and tool. Values that may be secret are left out. |
 
 Use one Java resolver across endpoints. For recordings, resolve current rights against distinct **launch paths**, then filter in SQL before paging. A replay grant covers past casts too. Show the affected count before saving. Renaming a scope preserves its identity.
 

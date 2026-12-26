@@ -21,7 +21,9 @@ The Spring interfaces are generated from `api/openapi.yaml` into `build/` on eve
 TERMINALIA_MYSQL_HOST=127.0.0.1 gradle test   # also _DATABASE, _USER, _PASSWORD: terminalia by default
 ```
 
-Two of these tests create a database of their own, named `terminalia_empty_...` and `terminalia_import_...`, and are skipped if the account may not.
+Some of these tests create a database of their own, such as `terminalia_empty_...`, and are skipped if the account may not.
+
+One needs a second node of the same Galera cluster, and is skipped without `TERMINALIA_MYSQL_HOST_2`.
 
 `PagesTest` tests the pages in Firefox, without a gateway, and is skipped if there's no `firefox`.
 

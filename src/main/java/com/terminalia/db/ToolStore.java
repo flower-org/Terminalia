@@ -1,5 +1,7 @@
 package com.terminalia.db;
 
+import com.terminalia.db.Configuration.Revision;
+import com.terminalia.db.Snapshot.Permission;
 import com.terminalia.tool.Access;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Limit;
@@ -15,23 +17,17 @@ import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.HashSet;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.TreeSet;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
@@ -61,7 +57,7 @@ public final class ToolStore {
   private static final int MAX_DETAILS = 60_000;
 
   /** Each tool with the definition that's launched now. Terminals may have had earlier ones, which stay as well. */
-  private static final String CURRENT =
+  static final String CURRENT =
       " FROM tools t JOIN tool_versions v ON v.tool_id = t.id AND v.version = t.version";
 
   /** All tools with their zone, and the system if they're in one: the parent is either. */
@@ -275,24 +271,41 @@ public final class ToolStore {
   }
 
   /**
+   * What an import has done.
+   *
+   * @param revision of the configuration, now
+   * @param summary null if there was nothing to change. Then nothing was written either
+   */
+  public record Imported(Revision revision, @Nullable String summary) {}
+
+  /** Like the other, whatever the revision is. */
+  public CompletableFuture<Imported> replaceAll(ImportFile file) {
+    return replaceAll(file, null);
+  }
+
+  /**
    * Makes the database match the file, in one transaction. Users that aren't in it are disabled. Roles that aren't are
    * deleted, with all their permissions. Zones, systems and tools that aren't are retired, and keep the permissions of
-   * roles that are still there. Returns a summary. Fails with a RejectedImportException if the file doesn't suit what's
-   * in the database.
+   * roles that are still there. Fails with a RejectedImportException if the file doesn't suit what's in the database.
+   *
+   * @param expected if it isn't null, the revision that the file was made for: it's rejected if there has been another
+   *     since, unless there's nothing to change
    */
-  public CompletableFuture<String> replaceAll(ImportFile file) {
+  public CompletableFuture<Imported> replaceAll(ImportFile file, @Nullable Revision expected) {
     return database.transaction(
         conn ->
-            new Import(conn, file)
+            new Import(conn, file, expected)
                 .run()
                 .compose(
-                    summary ->
-                        Audit.insert(
-                                conn,
-                                new Audit.Event(
-                                    Audit.Type.IMPORT, Audit.Outcome.ALLOWED, Audit.Actor.GATEWAY, null, null,
-                                    limited(summary)))
-                            .map(summary)));
+                    imported ->
+                        imported.summary() == null
+                            ? Future.succeededFuture(imported)
+                            : Audit.insert(
+                                    conn,
+                                    new Audit.Event(
+                                        Audit.Type.IMPORT, Audit.Outcome.ALLOWED, Audit.Actor.GATEWAY, null, null,
+                                        limited(imported.summary())))
+                                .map(imported)));
   }
 
   /** What there's room for in the audit log. The summary starts with what matters most. */
@@ -307,73 +320,25 @@ public final class ToolStore {
     }
   }
 
-  /** A row of the table with that name. */
-  private record Scope(
-      String id, String kind, @Nullable String parent, String name, @Nullable Boolean recordingOptional,
-      @Nullable Boolean ownReplay) {}
-
-  private record StoredScope(@Nullable String parent, boolean retired, @Nullable Boolean ownReplay) {}
-
-  /** A row of role_permissions, as it's stored: it may not be valid. */
-  private record Permission(
-      String role, String scope, @Nullable String launch, @Nullable String limits, @Nullable String own,
-      @Nullable String others) {
-    static Permission of(ImportFile.Permission permission) {
-      Access.Launch launch = permission.launch();
-      Access.Level own = permission.ownRecordings();
-      Access.Level others = permission.othersRecordings();
-      return new Permission(
-          permission.role(), permission.scope(), launch == null ? null : launch.allowed() ? "ALLOW" : "NONE",
-          launch == null || launch.limits() == null ? null : Json.write(launch.limits()),
-          own == null ? null : own.name(), others == null ? null : others.name());
-    }
-
-    /** Null if it has none of these settings. */
-    private @Nullable String named(@Nullable String... settings) {
-      String all = Arrays.stream(settings).filter(Objects::nonNull).collect(Collectors.joining(", "));
-      return all.isEmpty() ? null : role + " on " + scope + " (" + all + ")";
-    }
-
-    private static @Nullable String named(String setting, @Nullable String value) {
-      return value == null ? null : setting + ": " + value.toLowerCase(Locale.ROOT);
-    }
-
-    private @Nullable String namedLaunch() {
-      return launch == null || limits == null ? named("launch", launch) : named("launch", launch) + ", with limits";
-    }
-
-    Stream<String> named() {
-      return Stream.ofNullable(
-          named(namedLaunch(), named("ownRecordings", own), named("othersRecordings", others)));
-    }
-
-    /** What would be inherited, or not limited any more, with {@code now} instead of this. */
-    Stream<String> dropped(@Nullable Permission now) {
-      boolean unlimited = limits != null && now != null && now.limits() == null && "ALLOW".equals(now.launch());
-      return Stream.ofNullable(
-          named(
-              now == null || now.launch() == null ? namedLaunch() : unlimited ? "limits" : null,
-              now == null || now.own() == null ? named("ownRecordings", own) : null,
-              now == null || now.others() == null ? named("othersRecordings", others) : null));
-    }
-  }
-
   private static final class Import {
+    /** Parents before what's in them. */
+    private static final List<String> KINDS = List.of("ZONE", "SYSTEM", "TOOL");
+
     private final SqlClient db;
     private final ImportFile file;
-    private int changedTools;
-    private final Set<String> adminsBefore = new TreeSet<>();
+    private final @Nullable Revision expected;
 
-    Import(SqlConnection db, ImportFile file) {
+    Import(SqlConnection db, ImportFile file, @Nullable Revision expected) {
       this.db = db;
       this.file = file;
+      this.expected = expected;
     }
 
     private Future<RowSet<Row>> run(String sql, @Nullable Object... values) {
       return db.preparedQuery(sql).execute(Tuple.from(values));
     }
 
-    private static <T> Future<Void> each(List<T> items, Function<T, Future<?>> action) {
+    private static <T> Future<Void> each(Collection<T> items, Function<T, Future<?>> action) {
       Future<Void> done = Future.succeededFuture();
       for (T item : items) {
         done = done.compose(ignored -> action.apply(item).mapEmpty());
@@ -381,87 +346,114 @@ public final class ToolStore {
       return done;
     }
 
-    Future<String> run() {
-      // One import at a time. A lock on the scopes isn't enough: the first import finds none to lock
-      return run("SELECT version FROM schema_version FOR UPDATE")
-          .compose(x -> run("SELECT id FROM roles WHERE admin = 1"))
-          .onSuccess(rows -> rows.forEach(row -> adminsBefore.add(row.getString(0))))
-          .compose(x -> run("SELECT id, parent_id, retired, own_replay FROM scopes FOR UPDATE"))
-          .compose(this::replace);
+    Future<Imported> run() {
+      return Configuration.lock(db)
+          .compose(current -> Snapshot.read(db).compose(before -> replace(current, before)));
     }
 
-    private Future<String> replace(RowSet<Row> rows) {
-      Map<String, StoredScope> stored = new TreeMap<>();
-      rows.forEach(row -> stored.put(row.getString(0), new StoredScope(row.getString(1), row.getBoolean(2), row.getBoolean(3))));
-      List<String> problems = movedToOtherZones(stored);
+    private Future<Imported> replace(Configuration.State current, Snapshot before) {
+      List<String> problems = movedToOtherZones(before.scopes());
       if (!problems.isEmpty()) {
         return Future.failedFuture(new RejectedImportException(problems));
       }
-      return run(
-              "SELECT role_id, scope_id, launch, limits, own_recordings, others_recordings FROM role_permissions"
-                  + " ORDER BY scope_id, role_id FOR UPDATE")
-          .compose(
-              found -> {
-                List<Permission> permissions = new ArrayList<>();
-                found.forEach(
-                    row ->
-                        permissions.add(
-                            new Permission(
-                                row.getString(0), row.getString(1), row.getString(2), row.getString(3),
-                                row.getString(4), row.getString(5))));
-                return replace(stored, permissions);
-              });
+      Snapshot after = before.replacedBy(file);
+      List<Configuration.Change> changes = Configuration.changes(before.items(), after.items());
+      if (changes.isEmpty()) {
+        return Future.succeededFuture(new Imported(current.revision(), null));
+      }
+      if (expected != null && !expected.equals(current.revision())) {
+        return Future.failedFuture(
+            new RejectedImportException(
+                List.of(
+                    "the configuration has changed since revision " + expected + ". It's now " + current.revision())));
+      }
+      return write(before, after)
+          .compose(x -> Configuration.commit(db, current, Configuration.Source.IMPORT, null, changes))
+          .map(revision -> new Imported(revision, summary(before, after)));
     }
 
-    private Future<String> replace(Map<String, StoredScope> stored, List<Permission> before) {
-      List<Scope> scopes = scopes();
-      Set<String> active = scopes.stream().map(Scope::id).collect(Collectors.toSet());
-      Set<String> roles = file.roles().stream().map(ImportFile.Role::id).collect(Collectors.toSet());
-      List<Permission> now = file.permissions().stream().map(Permission::of).toList();
-      List<Permission> kept =
-          before.stream().filter(p -> roles.contains(p.role()) && !active.contains(p.scope())).toList();
+    /** Only what's different, but for roles, memberships and permissions: they're few, and refer to each other. */
+    private Future<Void> write(Snapshot before, Snapshot after) {
+      List<Snapshot.Scope> scopes =
+          after.scopes().values().stream()
+              .filter(scope -> !scope.equals(before.scopes().get(scope.id())))
+              .sorted(Comparator.comparingInt(scope -> KINDS.indexOf(scope.kind())))
+              .toList();
       return run("DELETE FROM role_permissions")
           .compose(x -> run("DELETE FROM user_roles"))
           .compose(x -> run("DELETE FROM roles"))
-          .compose(x -> each(file.roles(), r -> run(
+          .compose(x -> each(after.roles().values(), r -> run(
               "INSERT INTO roles (id, description, manage_terminals, admin) VALUES (?, ?, ?, ?)",
               r.id(), r.description(), r.manageTerminals(), r.admin())))
-          .compose(x -> users())
-          .compose(x -> run("UPDATE scopes SET retired = 1"))
+          .compose(x -> each(after.users().values(), user -> write(before.users().get(user.certIdentity()), user)))
           .compose(x -> each(scopes, s -> run(
               "INSERT INTO scopes (id, kind, parent_id, name, recording_optional, own_replay, retired)"
-                  + " VALUES (?, ?, ?, ?, ?, ?, 0)"
-                  + " ON DUPLICATE KEY UPDATE parent_id = VALUES(parent_id), name = VALUES(name),"
-                  + " recording_optional = VALUES(recording_optional), own_replay = VALUES(own_replay), retired = 0",
-              s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional(), s.ownReplay())))
-          .compose(x -> tools())
-          .compose(x -> each(Stream.concat(now.stream(), kept.stream()).toList(), p -> run(
+                  + " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                  + " ON DUPLICATE KEY UPDATE kind = VALUES(kind), parent_id = VALUES(parent_id), name = VALUES(name),"
+                  + " recording_optional = VALUES(recording_optional), own_replay = VALUES(own_replay),"
+                  + " retired = VALUES(retired)",
+              s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional(), s.ownReplay(), s.retired())))
+          .compose(x -> each(after.tools().values(), tool -> write(before.tools().get(tool.id()), tool)))
+          .compose(x -> each(after.permissions(), p -> run(
               "INSERT INTO role_permissions (role_id, scope_id, launch, limits, own_recordings, others_recordings)"
                   + " VALUES (?, ?, ?, ?, ?, ?)",
-              p.role(), p.scope(), p.launch(), p.limits(), p.own(), p.others())))
-          .map(x -> summary(stored, active, dropped(stored, before, now, active, roles), kept));
+              p.role(), p.scope(), p.launch(), p.limits(), p.own(), p.others())));
+    }
+
+    private Future<Void> write(Snapshot.@Nullable User before, Snapshot.User user) {
+      Future<?> saved = Future.succeededFuture();
+      if (before == null) {
+        saved =
+            run(
+                "INSERT INTO users (id, cert_identity, display_name, enabled, created_at) VALUES (?, ?, ?, ?, ?)",
+                user.id(), user.certIdentity(), user.displayName(), user.enabled(), Database.utc(Instant.now()));
+      } else if (!before.equals(user)) {
+        saved =
+            run(
+                "UPDATE users SET display_name = ?, enabled = ? WHERE id = ?",
+                user.displayName(), user.enabled(), user.id());
+      }
+      return saved.compose(x -> each(user.roles(), role ->
+          run("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", user.id(), role)));
+    }
+
+    /** A tool that's only linked to the wrong scope keeps its version. */
+    private Future<Void> write(Snapshot.@Nullable StoredTool before, Snapshot.StoredTool tool) {
+      if (tool.equals(before)) {
+        return Future.succeededFuture();
+      }
+      if (before != null && before.version() == tool.version()) {
+        return run("UPDATE tools SET scope_id = ? WHERE id = ?", tool.scope(), tool.id()).mapEmpty();
+      }
+      LocalDateTime now = Database.utc(Instant.now());
+      return run(
+              "INSERT INTO tool_versions (tool_id, version, definition, created_at) VALUES (?, ?, ?, ?)",
+              tool.id(), tool.version(), tool.definition(), now)
+          .compose(x -> run(
+              before == null
+                  ? "INSERT INTO tools (scope_id, version, updated_at, id) VALUES (?, ?, ?, ?)"
+                  : "UPDATE tools SET scope_id = ?, version = ?, updated_at = ? WHERE id = ?",
+              tool.scope(), tool.version(), now, tool.id()))
+          .mapEmpty();
     }
 
     /** What roles had for scopes that are back, but the file doesn't have: it's inherited again. */
     private static List<String> dropped(
-        Map<String, StoredScope> stored, List<Permission> before, List<Permission> now, Set<String> active,
-        Set<String> roles) {
-      Map<List<String>, Permission> byKey =
-          now.stream().collect(Collectors.toMap(p -> List.of(p.role(), p.scope()), Function.identity()));
-      return before.stream()
+        Snapshot before, Set<String> active, Map<List<String>, Permission> now, Set<String> roles) {
+      return before.permissions().stream()
           .filter(p -> roles.contains(p.role()) && active.contains(p.scope()))
-          .filter(p -> Objects.requireNonNull(stored.get(p.scope())).retired())
-          .flatMap(p -> p.dropped(byKey.get(List.of(p.role(), p.scope()))))
+          .filter(p -> Objects.requireNonNull(before.scopes().get(p.scope())).isRetired())
+          .flatMap(p -> p.dropped(now.get(List.of(p.role(), p.scope()))))
           .toList();
     }
 
     /** Its recordings would then belong to two zones, whose users have different rights. */
-    private List<String> movedToOtherZones(Map<String, StoredScope> stored) {
+    private List<String> movedToOtherZones(Map<String, Snapshot.Scope> stored) {
       List<String> problems = new ArrayList<>();
       file.paths()
           .forEach(
               (tool, path) -> {
-                StoredScope before = stored.get(ToolPath.toolId(tool));
+                Snapshot.Scope before = stored.get(ToolPath.toolId(tool));
                 if (before != null && (before.parent() == null || !ToolPath.isParentId(before.parent()))) {
                   problems.add(
                       "tool " + tool + " isn't in a zone or system in the database, so its zone isn't known. Correct"
@@ -469,7 +461,7 @@ public final class ToolStore {
                 } else if (before != null && before.parent() != null) {
                   String zone = ToolPath.of(before.parent(), "", "").zone();
                   if (!zone.equals(path.zone())) {
-                    String also = before.retired() ? ", also while it's retired" : "";
+                    String also = before.isRetired() ? ", also while it's retired" : "";
                     problems.add(
                         "tool " + tool + " belongs to zone " + zone + also + ". Give the one in zone " + path.zone()
                             + " another id");
@@ -479,34 +471,27 @@ public final class ToolStore {
       return problems;
     }
 
-    /** All that the file has, with parents before what's in them. */
-    private List<Scope> scopes() {
-      List<Scope> scopes = new ArrayList<>();
-      for (ImportFile.Zone zone : file.zones()) {
-        String zoneId = ToolPath.zoneId(zone.id());
-        scopes.add(new Scope(zoneId, "ZONE", null, zone.name(), zone.recordingOptional(), zone.ownReplay()));
-        zone.systems()
-            .forEach(
-                s -> scopes.add(new Scope(ToolPath.systemId(zone.id(), s.id()), "SYSTEM", zoneId, s.name(), null, null)));
-      }
-      for (Tool tool : file.tools()) {
-        String parent = Objects.requireNonNull(file.paths().get(tool.id())).parentId();
-        scopes.add(new Scope(ToolPath.toolId(tool.id()), "TOOL", parent, tool.name(), null, null));
-      }
-      return scopes;
-    }
-
-    private String summary(
-        Map<String, StoredScope> stored, Set<String> active, List<String> dropped, List<Permission> kept) {
-      Set<String> admins =
-          file.roles().stream().filter(ImportFile.Role::admin).map(ImportFile.Role::id).collect(Collectors.toSet());
+    private String summary(Snapshot before, Snapshot after) {
+      Set<String> active =
+          after.scopes().values().stream()
+              .filter(scope -> !scope.isRetired())
+              .map(Snapshot.Scope::id)
+              .collect(Collectors.toSet());
+      Map<List<String>, Permission> now =
+          after.permissions().stream()
+              .collect(Collectors.toMap(p -> List.of(p.role(), p.scope()), Function.identity()));
+      List<String> dropped = dropped(before, active, now, after.roles().keySet());
+      long changedTools =
+          after.tools().values().stream().filter(tool -> !tool.equals(before.tools().get(tool.id()))).count();
+      Set<String> admins = admins(after);
+      Set<String> adminsBefore = admins(before);
       List<String> retired = new ArrayList<>();
       List<String> back = new ArrayList<>();
-      stored.forEach(
-          (id, before) -> {
-            if (before.retired() && active.contains(id)) {
+      before.scopes().forEach(
+          (id, scope) -> {
+            if (scope.isRetired() && active.contains(id)) {
               back.add(id);
-            } else if (!before.retired() && !active.contains(id)) {
+            } else if (!scope.isRetired() && !active.contains(id)) {
               retired.add(id);
             }
           });
@@ -516,13 +501,14 @@ public final class ToolStore {
               .map(zone -> ToolPath.zoneId(zone.id()))
               .filter(
                   id -> {
-                    StoredScope before = stored.get(id);
-                    return before != null && Boolean.FALSE.equals(before.ownReplay());
+                    Snapshot.Scope scope = before.scopes().get(id);
+                    // As recordingAccess() has it: anything else is off, also NULL
+                    return scope != null && !Integer.valueOf(1).equals(scope.ownReplay());
                   })
               .toList();
       // Of those retired earlier, it was said then
       List<String> keptNow =
-          kept.stream().filter(p -> retired.contains(p.scope())).flatMap(Permission::named).toList();
+          after.permissions().stream().filter(p -> retired.contains(p.scope())).flatMap(Permission::named).toList();
       return String.format(
               "%d roles, %d users, %d zones, %d tools (%d new or changed), %d permissions",
               file.roles().size(), file.users().size(), file.zones().size(), file.tools().size(), changedTools,
@@ -536,92 +522,19 @@ public final class ToolStore {
           + named("Kept permissions of what's retired", keptNow);
     }
 
+    private static Set<String> admins(Snapshot snapshot) {
+      return snapshot.roles().values().stream()
+          .filter(Snapshot.Role::isAdmin)
+          .map(Snapshot.Role::id)
+          .collect(Collectors.toSet());
+    }
+
     private static List<String> without(Set<String> ids, Set<String> others) {
       return ids.stream().filter(id -> !others.contains(id)).sorted().toList();
     }
 
     private static String named(String what, List<String> ids) {
       return ids.isEmpty() ? "" : ". " + what + ": " + String.join(", ", ids);
-    }
-
-    private Future<Void> users() {
-      return run("SELECT id, cert_identity FROM users FOR UPDATE")
-          .compose(
-              rows -> {
-                Map<String, String> ids = new HashMap<>();
-                rows.forEach(row -> ids.put(row.getString(1), row.getString(0)));
-                return run("UPDATE users SET enabled = 0")
-                    .compose(x -> each(file.users(), user -> {
-                      String existing = ids.get(user.certIdentity());
-                      String id = existing == null ? UUID.randomUUID().toString() : existing;
-                      Future<RowSet<Row>> saved =
-                          existing == null
-                              ? run(
-                                  "INSERT INTO users (id, cert_identity, display_name, enabled, created_at)"
-                                      + " VALUES (?, ?, ?, ?, ?)",
-                                  id, user.certIdentity(), user.displayName(), user.enabled(), Database.utc(Instant.now()))
-                              : run(
-                                  "UPDATE users SET display_name = ?, enabled = ? WHERE id = ?",
-                                  user.displayName(), user.enabled(), id);
-                      return saved.compose(y -> each(user.roles(), role ->
-                          run("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", id, role)));
-                    }));
-              });
-    }
-
-    /** No if the stored one can't be read: the tool gets a new version then. */
-    private static boolean isSame(@Nullable String stored, Tool tool) {
-      try {
-        return stored != null && tool.equals(tool(stored));
-      } catch (JacksonException e) {
-        return false;
-      }
-    }
-
-    /**
-     * A changed definition is a new version, after the latest there ever was: none is overwritten. A tool that's only
-     * linked to the wrong scope keeps its version.
-     */
-    private Future<Void> tools() {
-      Map<String, Long> latest = new HashMap<>();
-      return run("SELECT tool_id, MAX(version) FROM tool_versions GROUP BY tool_id")
-          .onSuccess(rows -> rows.forEach(row -> latest.put(row.getString(0), row.getLong(1))))
-          .compose(x -> run("SELECT t.id, v.definition, t.scope_id" + CURRENT + " FOR UPDATE"))
-          .compose(
-              rows -> {
-                changedTools = 0;
-                Map<String, String> definitions = new HashMap<>();
-                Set<String> linked = new HashSet<>();
-                rows.forEach(
-                    row -> {
-                      definitions.put(row.getString(0), row.getString(1));
-                      if (row.getString(2).equals(ToolPath.toolId(row.getString(0)))) {
-                        linked.add(row.getString(0));
-                      }
-                    });
-                return each(file.tools(), tool -> {
-                  boolean stored = definitions.containsKey(tool.id());
-                  boolean same = isSame(definitions.get(tool.id()), tool);
-                  if (same && linked.contains(tool.id())) {
-                    return Future.succeededFuture();
-                  }
-                  changedTools++;
-                  String scope = ToolPath.toolId(tool.id());
-                  if (same) {
-                    return run("UPDATE tools SET scope_id = ? WHERE id = ?", scope, tool.id());
-                  }
-                  long version = latest.getOrDefault(tool.id(), 0L) + 1;
-                  LocalDateTime now = Database.utc(Instant.now());
-                  return run(
-                          "INSERT INTO tool_versions (tool_id, version, definition, created_at) VALUES (?, ?, ?, ?)",
-                          tool.id(), version, Json.write(tool), now)
-                      .compose(x -> run(
-                          stored
-                              ? "UPDATE tools SET scope_id = ?, version = ?, updated_at = ? WHERE id = ?"
-                              : "INSERT INTO tools (scope_id, version, updated_at, id) VALUES (?, ?, ?, ?)",
-                          scope, version, now, tool.id()));
-                });
-              });
     }
   }
 }

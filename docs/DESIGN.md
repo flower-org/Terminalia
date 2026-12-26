@@ -522,6 +522,8 @@ erDiagram
     tools ||--o{ terminals : "launched as"
     tool_versions ||--o| tools : "is now"
     tool_versions ||--o{ terminals : "launched with"
+    configuration_revisions ||--|{ configuration_changes : "changed"
+    users ||--o{ configuration_revisions : "changed by"
     users ||--o{ terminals : runs
     users ||--o{ recordings : "recorded from"
     terminals ||--o| recordings : "recorded as"
@@ -565,6 +567,25 @@ erDiagram
         bigint version PK "1 for the first, one more with every change of the definition"
         json definition "backend, executable, arguments, parameters"
         datetime created_at
+    }
+    configuration {
+        int id PK "always 1"
+        bigint revision "one more with each change"
+        varchar revision_id "a new UUID with each change"
+        boolean admin_edited "whether it was ever changed in the browser"
+    }
+    configuration_revisions {
+        bigint revision PK
+        varchar revision_id
+        datetime changed_at
+        varchar source "import or admin"
+        varchar user_id FK "null for an import"
+    }
+    configuration_changes {
+        bigint revision PK, FK
+        varchar kind PK "user, role, zone, system or tool"
+        varchar item_id PK
+        json details "values before and after, without those that may be secret"
     }
     role_permissions {
         varchar role_id PK, FK
@@ -633,12 +654,15 @@ Conventions, following Poplavok's Ephemra schema:
 - Times are `DATETIME(3)` in UTC.
 - JSON is stored as `TEXT`, because MySQL and MariaDB implement a JSON column differently.
 - States are `VARCHAR`, not `ENUM`, so adding one needs no table rebuild.
-- `schema_version` has one row with the version of the tables. The gateway and the import check it before they do anything else, and refuse another version, or tables without one. There are no upgrades yet: a new version needs an empty database. With `terminalia.database.create-schema`, an empty database gets the tables. An import locks that row first, so there is only one at a time.
+- `schema_version` has one row with the version of the tables. The gateway and the import check it before they do anything else, and refuse another version, or tables without one. There are no upgrades yet: a new version needs an empty database. With `terminalia.database.create-schema`, an empty database gets the tables.
 
 Rules for the tables:
 
 - **Users are disabled, and zones, systems and tools retired, not deleted**, so terminals and audit entries always point to a real one.
 - **Every definition of a tool is kept**, in `tool_versions`. The import adds a version when the definition has changed, which includes the tool's name. It adds none when a tool moves, when its zone or system is renamed, when it is retired or comes back, or when the same file is imported again. Versions are never changed or deleted, and a foreign key makes sure that the one a terminal was launched with, and the one a tool has now, exist. So a password written into a definition by mistake stays in its old version: change the password.
+- **Configuration changes one at a time.** Users, roles, permissions, zones, systems and tools have one revision together, such as `13-` and a UUID, in the single row of `configuration`. Whatever changes them locks that row before it reads anything, and updates it. On Galera, where a lock is only seen by its own node, two changes then conflict in that row, and one of them is retried from the start. A change can name the revision it was made for: if there has been another since, it is refused, also when it is retried. Launches, recordings and the audit log have no part in this.
+- **An import that changes nothing writes nothing**: no revision, no history, no audit entry. It works out the whole result first and compares it with what is stored. Stored values that are not valid count as a change, so importing again repairs them.
+- **The history says what each revision changed**, in `configuration_changes`: the values before and after, for each user, role, zone, system and tool. Of arguments, environment variables, parameters and limits it has only the names of those that were added, changed or removed, and the order of parameters. For arguments, only that they have changed.
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
 - **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.
 - **Expired recordings** can no longer be seen from that moment on. The hourly clean-up then deletes both the file and the row. The terminal and its audit entries remain.

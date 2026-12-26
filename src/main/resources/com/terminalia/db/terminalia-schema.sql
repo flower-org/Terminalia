@@ -94,6 +94,46 @@ CREATE TABLE role_permissions (
   FOREIGN KEY (scope_id) REFERENCES scopes (id)
 ) ENGINE = InnoDB;
 
+-- The revision of everything above: a single row. What changes any of it locks this row first and updates it, so there's
+-- one change at a time, also on Galera
+CREATE TABLE configuration (
+  id            INT          NOT NULL PRIMARY KEY,
+  -- One more with each change
+  revision      BIGINT       NOT NULL,
+  -- A new UUID with each change: the same number in two databases isn't the same revision
+  revision_id   VARCHAR(36)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- Whether it was ever changed in the browser. Never reset
+  admin_edited  BOOLEAN      NOT NULL
+) ENGINE = InnoDB;
+
+INSERT INTO configuration (id, revision, revision_id, admin_edited) VALUES (1, 0, UUID(), 0);
+
+-- Every change there was. Rows are only added, here and in configuration_changes
+CREATE TABLE configuration_revisions (
+  revision     BIGINT       NOT NULL PRIMARY KEY,
+  revision_id  VARCHAR(36)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  changed_at   DATETIME(3)  NOT NULL,
+  -- IMPORT or ADMIN
+  source       VARCHAR(16)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- NULL for an import: it isn't known who ran it
+  user_id      VARCHAR(36)  CHARACTER SET ascii COLLATE ascii_bin NULL,
+  FOREIGN KEY (user_id) REFERENCES users (id)
+) ENGINE = InnoDB;
+
+-- What each of them changed: a row for each user, role, zone, system or tool
+CREATE TABLE configuration_changes (
+  revision  BIGINT       NOT NULL,
+  -- USER, ROLE, ZONE, SYSTEM or TOOL
+  kind      VARCHAR(8)   CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- In users or roles, and for the others in scopes. Roles may be deleted since
+  item_id   VARCHAR(136) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- As JSON, the values that changed, before and after. Of arguments, variables, parameters and limits, only that they did
+  details   MEDIUMTEXT   CHARACTER SET utf8mb4 NOT NULL,
+  PRIMARY KEY (revision, kind, item_id),
+  KEY idx_item (kind, item_id, revision),
+  FOREIGN KEY (revision) REFERENCES configuration_revisions (revision)
+) ENGINE = InnoDB;
+
 -- The gateway that uses this database, as there may be only one: each ends the terminals it doesn't have itself
 CREATE TABLE gateway_claims (
   name        VARCHAR(16)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
@@ -202,4 +242,4 @@ CREATE TABLE audit_events (
 ) ENGINE = InnoDB;
 
 -- As in com.terminalia.db.Database
-INSERT INTO schema_version (version) VALUES (7);
+INSERT INTO schema_version (version) VALUES (8);

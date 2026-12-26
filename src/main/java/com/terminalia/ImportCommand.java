@@ -52,7 +52,11 @@ final class ImportCommand {
   /** Returns the exit code: 1 if nothing was changed, 3 if that isn't known. */
   static int load(Database database, ImportFile file, @Nullable String admin, PrintStream out, PrintStream err) {
     try {
-      out.println("Imported " + new ToolStore(database).replaceAll(file.withAdmin(admin)).join());
+      ToolStore.Imported imported = new ToolStore(database).replaceAll(file.withAdmin(admin)).join();
+      out.println(
+          imported.summary() == null
+              ? "Already current: nothing was changed. Revision: " + imported.revision()
+              : "Imported " + imported.summary() + "\nRevision: " + imported.revision());
       return 0;
     } catch (ImportFile.InvalidFileException e) {
       err.println("Nothing was imported: " + e.getMessage());
