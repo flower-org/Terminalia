@@ -17,7 +17,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -59,17 +58,22 @@ public final class ToolStore {
   /** Of the 65,535 bytes the column has. */
   private static final int MAX_DETAILS = 60_000;
 
+  /** All tools with their zone, and the system if they're in one: the parent is either. */
+  private static final String TOOLS =
+      "SELECT t.id AS tool_id, t.version, t.definition, parent.id AS parent_id, zone.name AS zone_name,"
+          + " IF(parent.id = zone.id, NULL, parent.name) AS system_name, zone.recording_optional, NULL AS role_id,"
+          + " NULL AS setting_id, NULL AS launch, NULL AS limits, s.id AS scope_id, zone.id AS zone_id, s.name AS tool_name"
+          + " FROM tools t JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
+          + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id) WHERE s.retired = 0";
+
   /**
-   * Tools with their zone, and the system if they're in one: the parent is either. A row for each setting that one of
-   * the user's roles has for them. All in one query, as tools never go with the settings before or after an import.
+   * What the user's roles say about launches, in rows without a tool. It's in the same statement as the tools, as these
+   * never go with the settings before or after an import, but not joined, as that reads every tool for each setting.
    */
-  private static final String PERMITTED =
-      "SELECT t.id, t.version, t.definition, parent.id, zone.name, IF(parent.id = zone.id, NULL, parent.name),"
-          + " zone.recording_optional, p.role_id, p.scope_id, p.launch, p.limits, s.id, zone.id FROM tools t"
-          + " JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
-          + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id)"
-          + " JOIN user_roles ur ON ur.user_id = ? JOIN role_permissions p ON p.role_id = ur.role_id"
-          + " AND p.scope_id IN (s.id, parent.id, zone.id) WHERE s.retired = 0";
+  private static final String SETTINGS =
+      " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, p.role_id, p.scope_id, p.launch, p.limits, NULL, NULL,"
+          + " NULL FROM user_roles ur JOIN role_permissions p ON p.role_id = ur.role_id WHERE ur.user_id = ?"
+          + " AND (p.launch IS NOT NULL OR p.limits IS NOT NULL)";
 
   /** What a user's roles say of recordings, and all zones and systems, with whether all may replay their own there. */
   private static final String RECORDING_RIGHTS =
@@ -89,13 +93,17 @@ public final class ToolStore {
   /** The tools the user may run, by name. */
   public CompletableFuture<List<ToolAccess>> permitted(String userId) {
     return database
-        .read(c -> c.preparedQuery(PERMITTED + " ORDER BY s.name, t.id").execute(Tuple.of(userId)))
+        .read(
+            c ->
+                c.preparedQuery(TOOLS + SETTINGS + " ORDER BY tool_name, tool_id").execute(Tuple.of(userId)))
         .thenApply(ToolStore::access);
   }
 
   public CompletableFuture<Optional<ToolAccess>> permitted(String userId, String toolId) {
     return database
-        .read(c -> c.preparedQuery(PERMITTED + " AND t.id = ?").execute(Tuple.of(userId, toolId)))
+        .read(
+            c ->
+                c.preparedQuery(TOOLS + " AND t.id = ?" + SETTINGS).execute(Tuple.of(toolId, userId)))
         .thenApply(rows -> access(rows).stream().findFirst());
   }
 
@@ -138,15 +146,24 @@ public final class ToolStore {
 
   private static List<ToolAccess> access(RowSet<Row> rows) {
     Access access = new Access();
-    Map<String, Row> tools = new LinkedHashMap<>();
+    List<Row> tools = new ArrayList<>();
     for (Row row : rows) {
-      tools.putIfAbsent(row.getString(0), row);
-      Access.Launch launch = launch(row.getString(7), row.getString(8), row.getString(9), row.getString(10));
+      String role = row.getString(7);
+      if (role == null) {
+        tools.add(row);
+        continue;
+      }
+      Access.Launch launch = launch(role, row.getString(8), row.getString(9), row.getString(10));
       if (launch != null) {
-        access.setLaunch(row.getString(7), row.getString(8), launch);
+        access.setLaunch(role, row.getString(8), launch);
       }
     }
-    return tools.values().stream().map(row -> usable(row, access)).flatMap(Optional::stream).toList();
+    return tools.stream()
+        // The others needn't be read any further
+        .filter(row -> access.hasLaunches(row.getString(11), row.getString(3), row.getString(12)))
+        .map(row -> usable(row, access))
+        .flatMap(Optional::stream)
+        .toList();
   }
 
   /** Empty also if its definition can't be read, or lacks something: the other tools can still be used. */

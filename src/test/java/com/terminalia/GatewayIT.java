@@ -2765,6 +2765,44 @@ class GatewayIT {
     assumeTrue(allowed, "The account may not create databases");
   }
 
+  /** Limits from one import with a tool from another would allow something else, or nothing. */
+  @Test
+  void neverMixesToolsAndRightsOfTwoImports() throws Exception {
+    String renamed =
+        tools
+            .replace("tool: script, limits: { word: [one] }", "tool: script, limits: { term: [two] }")
+            .replace("echo \\\"got $line {word}\\\"", "echo \\\"got $line {term}\\\"")
+            .replace("params: { word: { type: enum, values: [one, two] } }", "params: { term: { type: enum, values: [one, two] } }");
+    assertEquals(3, renamed.split("\\bterm\\b", -1).length - 1);
+    String user = get(bob, "/me").get("id").asString();
+    var store = new ToolStore(context.getBean(Database.class));
+    var imports = CompletableFuture.runAsync(() -> {
+      for (int i = 0; i < 30; i++) {
+        importTools(i % 2 == 0 ? renamed : tools);
+      }
+    });
+    Set<String> seen = new java.util.TreeSet<>();
+    int count = store.permitted(user).join().size();
+    try {
+      do {
+        var all = store.permitted(user).join();
+        assertEquals(count, all.size());
+        var listed = all.stream().filter(each -> each.tool().id().equals("script")).findFirst();
+        for (var found : List.of(listed, store.permitted(user, "script").join())) {
+          var access = found.orElseThrow();
+          String limited = access.tool().params().get(0).name() + " " + access.permissions();
+          assertTrue(limited.matches("word \\[\\{word=.*one.*|term \\[\\{term=.*two.*"), limited);
+          seen.add(limited.substring(0, 4));
+        }
+      } while (!imports.isDone());
+      imports.join();
+      assertEquals(Set.of("term", "word"), seen);
+    } finally {
+      imports.handle((done, error) -> null).join();
+      importTools(tools);
+    }
+  }
+
   /**
    * Two first imports at once, with the same tool in different zones. READ COMMITTED has no locks on rows that don't
    * exist yet.

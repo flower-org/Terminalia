@@ -40,9 +40,10 @@ public final class Access {
   /** A role's settings for the user's own recordings and for others'. Null is inherited, each on its own. */
   private record Levels(@Nullable Level own, @Nullable Level others) {}
 
-  /** By role, and then by the scope's id. What isn't there is inherited. */
-  private final Map<String, Map<String, Launch>> launches = new TreeMap<>();
+  /** By the scope's id, and then by role, so that a tool needs only a few lookups. What isn't there is inherited. */
+  private final Map<String, Map<String, Launch>> launches = new HashMap<>();
 
+  /** By role, and then by the scope's id. */
   private final Map<String, Map<String, Levels>> recordings = new TreeMap<>();
 
   private final Set<String> places = new TreeSet<>();
@@ -51,7 +52,7 @@ public final class Access {
   private final Set<String> ownReplay = new HashSet<>();
 
   public void setLaunch(String role, String scope, Launch launch) {
-    launches.computeIfAbsent(role, id -> new TreeMap<>()).put(scope, launch);
+    launches.computeIfAbsent(scope, id -> new HashMap<>()).put(role, launch);
   }
 
   public void setRecordings(String role, String scope, @Nullable Level own, @Nullable Level others) {
@@ -148,19 +149,30 @@ public final class Access {
     return new Visible(shown, visible);
   }
 
+  /** Whether a role says anything about launches for one of these, also that it's not allowed. */
+  public boolean hasLaunches(String... scopes) {
+    return Arrays.stream(scopes).anyMatch(launches::containsKey);
+  }
+
   /** Only for a tool that has no {@link ToolAccess#problems}. */
   public Launches launches(Tool tool, ToolPath path) {
     List<Map<String, Limit>> permissions = new ArrayList<>();
     List<String> problems = new ArrayList<>();
-    launches.forEach(
-        (role, settings) -> {
-          Launch own = settings.get(ToolPath.toolId(tool.id()));
-          Launch found = own == null && !tool.needsExplicitLaunch() ? inherited(settings, path) : own;
-          if (found == null || !found.allowed()) {
+    Map<String, Launch> own = launches.getOrDefault(ToolPath.toolId(tool.id()), Map.of());
+    // Each role's nearest one: what's nearer takes the place of what isn't. By role, so that it's always the same order
+    Map<String, Launch> nearest = new TreeMap<>();
+    if (!tool.needsExplicitLaunch()) {
+      nearest.putAll(launches.getOrDefault(ToolPath.zoneId(path.zone()), Map.of()));
+      nearest.putAll(launches.getOrDefault(path.parentId(), Map.of()));
+    }
+    nearest.putAll(own);
+    nearest.forEach(
+        (role, found) -> {
+          if (!found.allowed()) {
             return;
           }
           // One that's broken allows nothing. What it narrowed doesn't take its place
-          String problem = found.limits() == null ? null : problem(tool, found.limits(), own != null);
+          String problem = found.limits() == null ? null : problem(tool, found.limits(), own.containsKey(role));
           if (problem == null) {
             permissions.add(found.limits() == null ? Map.of() : found.limits());
           } else {
@@ -168,11 +180,6 @@ public final class Access {
           }
         });
     return new Launches(permissions, problems);
-  }
-
-  private static @Nullable Launch inherited(Map<String, Launch> settings, ToolPath path) {
-    Launch parent = settings.get(path.parentId());
-    return parent == null ? settings.get(ToolPath.zoneId(path.zone())) : parent;
   }
 
   private static @Nullable String problem(Tool tool, Map<String, Limit> limits, boolean own) {
