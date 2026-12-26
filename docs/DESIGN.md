@@ -250,6 +250,15 @@ Launch rules:
 
 **The allowlist controls what starts, not what the tool does next.** Many interactive programs can open a shell: `vim`, `less`, `psql` (`\!`) and others. In the example above, `db-console` effectively grants a shell as `dbread`. The real boundary is the operating-system account the tool runs as, so each tool needs a low-privilege `runAs` user and, where practical, a sandbox. Adding a tool should include a check for shell escapes.
 
+**A mistake in the file must not allow more than was meant**, so the import takes nothing for something it isn't:
+
+- A setting that is left out has its default. One that is there without a value, such as `enabled:` or `pattern: null`, is refused, also in a list. The import names each place.
+- `""`, `false` and `0` are values, and allowed wherever they make sense.
+- Only a role, a zone or a system may have nothing after its ID, as in `viewer:`.
+- `"false"` is not `false`, and 1.5 is not a whole number. That goes for defaults and limits too, by the type of their parameter. Where text is needed, a number can be written without quotes, as in `PORT: 8080`, and stays as it is written: `1.50` is not `1.5`.
+- Unknown and repeated keys are refused, as are a second document in the same file and a file without any settings.
+- Anchors, aliases and tags (`&a`, `*a`, `!!str`) are not supported, and refused. Text that starts with one of these characters needs quotes.
+
 **Write access to the tool tables amounts to running commands on the gateway.** Only the import command's database account can change them; the gateway's own account can only read them. The privileged launcher also keeps its own list of permitted `runAs` accounts on the host, so a changed row cannot select `root`.
 
 ### Zones and systems

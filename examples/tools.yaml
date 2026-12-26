@@ -1,6 +1,7 @@
 # The complete list of users, roles, zones and tools. Import it with: java -jar Terminalia.jar import tools.yaml
 # Users that aren't in the file are disabled, and zones, systems and tools are retired: their history stays, and so do
 # the roles' permissions for them, until they're back. Roles that aren't in the file are deleted.
+# A setting without a value, such as "enabled:", is refused: leave it out for its default
 roles:
   # What a role allows for a zone applies to everything in it, also to tools added later. An entry for a system or a tool
   # takes its place there. With several roles, it's enough if one of them allows a launch

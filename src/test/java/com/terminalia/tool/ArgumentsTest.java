@@ -306,7 +306,7 @@ class ArgumentsTest {
         "{ param: package } | { param: packages } | no parameter",
         "{ param: package } | { constant: a, param: package } | must be a constant",
         "{ param: package } | {} | must be a constant",
-        "{ param: package } | null | is empty",
+        "{ param: package } | null | has no value",
         "{ param: package } | { constant: 'a{package}' } | plain text",
         "option: --lines, | option: --lines=, | leave it out",
         "/logs/{service}.log | /logs/{comment}.log | always there",

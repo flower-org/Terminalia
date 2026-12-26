@@ -20,6 +20,14 @@ import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
+import org.snakeyaml.engine.v2.api.LoadSettings;
+import org.snakeyaml.engine.v2.api.lowlevel.Parse;
+import org.snakeyaml.engine.v2.events.AliasEvent;
+import org.snakeyaml.engine.v2.events.CollectionStartEvent;
+import org.snakeyaml.engine.v2.events.Event;
+import org.snakeyaml.engine.v2.events.NodeEvent;
+import org.snakeyaml.engine.v2.events.ScalarEvent;
+import org.snakeyaml.engine.v2.exceptions.YamlEngineException;
 import tools.jackson.core.JsonParser;
 import tools.jackson.core.JsonToken;
 import tools.jackson.core.StreamReadFeature;
@@ -29,6 +37,10 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.ValueDeserializer;
 import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.cfg.CoercionAction;
+import tools.jackson.databind.cfg.CoercionInputShape;
+import tools.jackson.databind.cfg.EnumFeature;
+import tools.jackson.databind.type.TypeFactory;
 import tools.jackson.dataformat.yaml.YAMLMapper;
 
 /** The YAML file administrators define users, roles, zones and tools in, validated as a whole. */
@@ -77,15 +89,14 @@ public record ImportFile(
       @Nullable Boolean viewRecordings,
       @Nullable Boolean downloadRecordings,
       @Nullable Boolean manageTerminals,
-      @Nullable List<@Nullable RawAccess> access) {}
+      @Nullable List<RawAccess> access) {}
 
-  // As nodes, which tell a key without a value from one that isn't there: that could be a mistake, and allow more
   private record RawAccess(
-      @Nullable JsonNode zone,
-      @Nullable JsonNode system,
-      @Nullable JsonNode tool,
+      @Nullable String zone,
+      @Nullable String system,
+      @Nullable String tool,
       @Nullable String launch,
-      @Nullable JsonNode limits) {}
+      @Nullable Map<String, RawLimit> limits) {}
 
   private record RawUser(
       @Nullable String certIdentity, @Nullable String displayName, @Nullable List<String> roles, @Nullable Boolean enabled) {}
@@ -105,13 +116,53 @@ public record ImportFile(
       @Nullable Integer pids,
       @Nullable Boolean writable) {}
 
+  /** A value whose type depends on the parameter: its text just as it's written, and what YAML takes it for. */
+  @JsonDeserialize(using = RawValueReader.class)
+  private record RawValue(String text, JsonToken kind, @Nullable BigDecimal number) {
+    /** Not a list or an object. */
+    boolean isPlain() {
+      return kind.isScalarValue();
+    }
+  }
+
+  private static final class RawValueReader extends ValueDeserializer<RawValue> {
+    @Override
+    public RawValue deserialize(JsonParser parser, DeserializationContext context) {
+      JsonToken kind = parser.currentToken();
+      if (!kind.isScalarValue()) {
+        parser.skipChildren();
+        return new RawValue("", kind, null);
+      }
+      return new RawValue(parser.getString(), kind, kind.isNumeric() ? parser.getDecimalValue() : null);
+    }
+  }
+
+  /** {@code [a, b]} or {@code {min: 1, max: 5}}, or neither if it's something else. */
+  @JsonDeserialize(using = RawLimitReader.class)
+  private record RawLimit(@Nullable List<RawValue> values, @Nullable Map<String, RawValue> range) {}
+
+  private static final class RawLimitReader extends ValueDeserializer<RawLimit> {
+    @Override
+    public RawLimit deserialize(JsonParser parser, DeserializationContext context) {
+      TypeFactory types = context.getTypeFactory();
+      return switch (parser.currentToken()) {
+        case START_ARRAY ->
+            new RawLimit(context.readValue(parser, types.constructCollectionType(List.class, RawValue.class)), null);
+        case START_OBJECT ->
+            new RawLimit(
+                null, context.readValue(parser, types.constructMapType(Map.class, String.class, RawValue.class)));
+        default -> new RawLimit(null, null);
+      };
+    }
+  }
+
   private record RawParam(
       @Nullable String label,
       @Nullable String description,
       Tool.@Nullable Type type,
       @Nullable Boolean required,
       @Nullable Boolean sensitive,
-      @JsonProperty("default") @Nullable JsonNode defaultValue,
+      @JsonProperty("default") @Nullable RawValue defaultValue,
       @Nullable BigDecimal min,
       @Nullable BigDecimal max,
       @Nullable Integer maxLength,
@@ -120,7 +171,7 @@ public record ImportFile(
       @Nullable Boolean allowLeadingDash,
       @Nullable Boolean optional,
       @Nullable Boolean included,
-      @Nullable List<JsonNode> suggestions) {}
+      @Nullable List<RawValue> suggestions) {}
 
   private record RawArg(
       @Nullable String constant,
@@ -152,15 +203,15 @@ public record ImportFile(
       @Nullable String runAs,
       @Nullable String remoteUser,
       @Nullable String executable,
-      @Nullable List<@Nullable RawEntry> args,
+      @Nullable List<RawEntry> args,
       @Nullable Map<String, String> env,
       @Nullable RawContainer container,
       @Nullable Map<String, RawParam> params,
       Tool.@Nullable Recording recording,
       @Nullable Boolean showCommand,
-      @Nullable JsonNode explicitLaunch,
-      @Nullable JsonNode zone,
-      @Nullable JsonNode system) {}
+      @Nullable Boolean explicitLaunch,
+      @Nullable String zone,
+      @Nullable String system) {}
 
   private static final YAMLMapper YAML =
       YAMLMapper.builder()
@@ -168,9 +219,18 @@ public record ImportFile(
           .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
           .enable(MapperFeature.ACCEPT_CASE_INSENSITIVE_ENUMS)
-          // A misspelt key must not silently drop a limit
+          // A misspelt key must not silently drop a limit, nor may a second document in the file be left out
           .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+          .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          // Nothing is taken for something it isn't: "" for a missing number, 0 for the first of the choices, 1.5 for 1
+          .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+          .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+          .enable(EnumFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
+          .withCoercionConfigDefaults(c -> c.setCoercion(CoercionInputShape.EmptyString, CoercionAction.Fail))
           .build();
+
+  /** A role, zone or system that has only its id. Nothing else may be there without a value. */
+  private static final Pattern MAY_BE_EMPTY = Pattern.compile("(roles|zones)\\.[^.]*|zones\\.[^.]*\\.systems\\.[^.]*");
 
   private static final Pattern ID = Pattern.compile("[a-z0-9][a-z0-9-]{0,63}");
   private static final Pattern ACCOUNT = Pattern.compile("[a-z_][a-z0-9_-]{0,31}");
@@ -186,8 +246,69 @@ public record ImportFile(
   private static final Pattern MOUNT = Pattern.compile("/[^:,\\p{Cntrl}]*");
 
   public static ImportFile parse(String yaml) {
+    refuseReferences(yaml);
+    // A key without a value could be a mistake. As if it weren't there, it could allow more: "enabled:", "pattern:"
+    JsonNode tree = YAML.readTree(yaml);
+    if (!tree.isObject() || tree.isEmpty()) {
+      throw new InvalidFileException(List.of("the file has no settings"));
+    }
+    List<String> empty = new ArrayList<>();
+    findEmpty(tree, "", empty);
+    if (!empty.isEmpty()) {
+      throw new InvalidFileException(
+          empty.stream().map(path -> path + " has no value: give it one, or leave it out").toList());
+    }
+    // Not from the tree, which doesn't have numbers as they were written
     RawFile raw = YAML.readValue(yaml, RawFile.class);
     return new Validator().validate(raw);
+  }
+
+  /** Jackson takes {@code *a} for the text "a", whatever it refers to, and ignores some tags. */
+  private static void refuseReferences(String yaml) {
+    List<String> errors = new ArrayList<>();
+    try {
+      for (Event event : new Parse(LoadSettings.builder().build()).parseString(yaml)) {
+        String what = reference(event);
+        if (what != null) {
+          errors.add(
+              "line " + event.getStartMark().map(mark -> mark.getLine() + 1).orElse(0) + " has " + what
+                  + ", which isn't supported: write the value itself, in quotes if it starts with that character");
+        }
+      }
+    } catch (YamlEngineException e) {
+      throw new InvalidFileException(List.of(String.valueOf(e.getMessage())));
+    }
+    if (!errors.isEmpty()) {
+      throw new InvalidFileException(errors);
+    }
+  }
+
+  private static @Nullable String reference(Event event) {
+    if (event instanceof AliasEvent) {
+      return "an alias (*)";
+    }
+    if (event instanceof NodeEvent node && node.getAnchor().isPresent()) {
+      return "an anchor (&)";
+    }
+    boolean tagged =
+        event instanceof ScalarEvent scalar
+            ? scalar.getTag().isPresent()
+            : event instanceof CollectionStartEvent start && start.getTag().isPresent();
+    return tagged ? "a tag (!)" : null;
+  }
+
+  private static void findEmpty(JsonNode node, String path, List<String> found) {
+    if (node.isNull()) {
+      if (!MAY_BE_EMPTY.matcher(path).matches()) {
+        found.add(path);
+      }
+    } else if (node.isArray()) {
+      for (int i = 0; i < node.size(); i++) {
+        findEmpty(node.get(i), path + "[" + i + "]", found);
+      }
+    } else {
+      node.properties().forEach(e -> findEmpty(e.getValue(), path.isEmpty() ? e.getKey() : path + "." + e.getKey(), found));
+    }
   }
 
   private static final class Validator {
@@ -223,6 +344,8 @@ public record ImportFile(
       for (RawUser user : or(raw.users(), List.<RawUser>of())) {
         String identity = or(user.certIdentity(), "");
         require(!identity.isBlank() && identity.length() <= 512, "a user's certIdentity is missing or too long");
+        require(
+            user.displayName() == null || !user.displayName().isBlank(), "user " + identity + ": displayName is empty");
         List<String> userRoles = or(user.roles(), List.<String>of()).stream().distinct().toList();
         userRoles.forEach(r -> require(roleIds.contains(r), "user " + identity + ": no role " + r));
         users.add(new User(identity, or(user.displayName(), identity), userRoles, or(user.enabled(), true)));
@@ -257,28 +380,11 @@ public record ImportFile(
       return new ImportFile(roles, users, zones, tools, paths, permissions);
     }
 
-    /** Null only if the key isn't there. */
-    private @Nullable String given(@Nullable JsonNode node, String what) {
-      if (node == null) {
-        return null;
-      }
-      require(isScalar(node) && !node.asString().isBlank(), what + " has no value. Leave it out if it isn't needed");
-      return isScalar(node) ? node.asString() : "";
-    }
-
-    private static boolean isScalar(JsonNode node) {
-      return node.isValueNode() && !node.isNull();
-    }
-
     private void add(
-        List<Permission> permissions, String role, @Nullable RawAccess raw, List<Zone> zones, List<Tool> tools) {
-      if (raw == null) {
-        errors.add("role " + role + ": an entry of access is empty");
-        return;
-      }
-      String toolId = given(raw.tool(), "role " + role + ": tool in access");
-      String zoneId = given(raw.zone(), "role " + role + ": zone in access");
-      String systemId = given(raw.system(), "role " + role + ": system in access");
+        List<Permission> permissions, String role, RawAccess raw, List<Zone> zones, List<Tool> tools) {
+      String toolId = raw.tool();
+      String zoneId = raw.zone();
+      String systemId = raw.system();
       String place = toolId != null ? "tool " + toolId : "zone " + zoneId;
       String where = "role " + role + ": access to " + place + (systemId == null ? "" : ", system " + systemId);
       Tool tool = tools.stream().filter(t -> t.id().equals(toolId)).findFirst().orElse(null);
@@ -302,17 +408,16 @@ public record ImportFile(
       }
     }
 
-    private Map<String, Limit> limits(Tool tool, JsonNode raw, String where) {
+    private Map<String, Limit> limits(Tool tool, Map<String, RawLimit> raw, String where) {
       Map<String, Limit> limits = new LinkedHashMap<>();
-      require(raw.isObject() && !raw.isEmpty(), where + ": limits must have parameters. Leave them out for no limits");
-      raw.properties()
-          .forEach(
-              entry -> {
-                Limit limit = limit(tool, entry.getKey(), entry.getValue(), where + ", limit " + entry.getKey());
-                if (limit != null) {
-                  limits.put(entry.getKey(), limit);
-                }
-              });
+      require(!raw.isEmpty(), where + ": limits must have parameters. Leave them out for no limits");
+      raw.forEach(
+          (name, rawLimit) -> {
+            Limit limit = limit(tool, name, rawLimit, where + ", limit " + name);
+            if (limit != null) {
+              limits.put(name, limit);
+            }
+          });
       return limits;
     }
 
@@ -330,10 +435,9 @@ public record ImportFile(
       if (raw.host() != null) {
         matching(raw.host(), HOST, where + "host");
       }
+      require(raw.name() == null || !raw.name().isBlank(), where + "the name is empty");
       require(podman == (raw.container() != null), where + "container is for podman, which needs it");
-      JsonNode explicit = raw.explicitLaunch();
-      require(explicit == null || explicit.isBoolean(), where + "explicitLaunch must be true or false");
-      boolean explicitLaunch = explicit == null ? podman : explicit.isBoolean() && explicit.booleanValue();
+      boolean explicitLaunch = or(raw.explicitLaunch(), podman);
       require(!podman || explicitLaunch, where + "explicitLaunch is always on for podman");
       String executable = raw.executable();
       require(executable == null ? podman : executable.startsWith("/"), where + "executable must be an absolute path");
@@ -418,8 +522,8 @@ public record ImportFile(
     /** Null if there's no such place. */
     private @Nullable ToolPath path(Tool tool, RawTool raw, List<Zone> zones) {
       String where = "tool " + tool.id() + ": ";
-      String zoneId = or(given(raw.zone(), where + "zone"), ToolPath.GENERAL);
-      String systemId = given(raw.system(), where + "system");
+      String zoneId = or(raw.zone(), ToolPath.GENERAL);
+      String systemId = raw.system();
       Zone zone = zones.stream().filter(z -> z.id().equals(zoneId)).findFirst().orElse(null);
       if (zone == null) {
         errors.add(where + "there's no zone " + zoneId + " in zones");
@@ -440,15 +544,11 @@ public record ImportFile(
       return new ToolPath(zone.id(), zone.name(), system.id(), system.name());
     }
 
-    private Arg arg(String tool, @Nullable RawEntry entry, Map<String, Param> params, Set<String> used) {
-      if (entry != null && entry.text() != null) {
+    private Arg arg(String tool, RawEntry entry, Map<String, Param> params, Set<String> used) {
+      if (entry.text() != null) {
         return template(tool, entry.text(), params, used);
       }
-      RawArg raw = entry == null ? null : entry.arg();
-      if (raw == null) {
-        errors.add(tool + "an argument is empty; write \"\" for an empty string");
-        return Arg.text("");
-      }
+      RawArg raw = Objects.requireNonNull(entry.arg());
       boolean hidden = or(raw.hidden(), false);
       String text = raw.constant() != null ? raw.constant() : raw.flag() != null ? raw.flag() : raw.option();
       String where = tool + "argument " + or(text, or(raw.param(), "")) + ": ";
@@ -538,16 +638,20 @@ public record ImportFile(
           matching(raw.image(), IMAGE, where + "image"), network, mounts, raw.memory(), raw.pids(), or(raw.writable(), false));
     }
 
-    private Param param(String tool, String name, @Nullable RawParam raw) {
+    private Param param(String tool, String name, RawParam raw) {
       String where = tool + "parameter " + name + ": ";
       require(Tool.PARAM_NAME.matcher(name).matches(), where + "the name isn't valid");
-      if (raw == null || raw.type() == null) {
+      if (raw.type() == null) {
         errors.add(where + "type is missing");
         return new Param(name, null, null, Tool.Type.STRING, true, false, null, null, null, null, null, List.of(), false,
             false, false, List.of());
       }
-      JsonNode given = raw.defaultValue();
-      String defaultValue = given == null || given.isNull() ? null : text(raw.type(), given);
+      require(
+          Stream.concat(Stream.ofNullable(raw.defaultValue()), or(raw.suggestions(), List.<RawValue>of()).stream())
+              .allMatch(RawValue::isPlain),
+          where + "the default and suggestions must be plain values");
+      RawValue given = raw.defaultValue();
+      String defaultValue = given == null ? null : text(raw.type(), given);
       boolean optional = or(raw.optional(), false);
       require(!optional || !or(raw.required(), false), where + "can't be both required and optional");
       require(optional || raw.included() == null, where + "included is for an optional parameter");
@@ -568,7 +672,7 @@ public record ImportFile(
               or(raw.allowLeadingDash(), false),
               optional,
               optional && !or(raw.included(), false),
-              or(raw.suggestions(), List.<JsonNode>of()).stream().map(node -> text(raw.type(), node)).toList());
+              or(raw.suggestions(), List.<RawValue>of()).stream().map(value -> text(raw.type(), value)).toList());
       require((param.type() == Tool.Type.ENUM) == !param.values().isEmpty(), where + "values are for enum, which needs them");
       if (param.isNumeric()) {
         require(param.min() != null && param.max() != null, where + "a number needs min and max");
@@ -613,49 +717,59 @@ public record ImportFile(
       return Tool.decimal(bound);
     }
 
-    /** As users' values are written, so that they can be compared. */
-    private static String text(Tool.Type type, JsonNode value) {
-      if (type != Tool.Type.NUMBER) {
-        // As earlier versions read it, so that stored tools stay the same
-        return value.isBigDecimal() ? String.valueOf(value.decimalValue().doubleValue()) : value.asString();
-      }
-      // Empty is refused as not a number: a quoted one could be written in any way
-      return isExact(value) ? CommandResolver.number(value.decimalValue().toString()) : "";
+    /** As users' values are written, so that they can be compared. Empty if it's of another type, which is refused. */
+    private static String text(Tool.Type type, RawValue value) {
+      return switch (type) {
+        case STRING, ENUM -> value.text();
+        case BOOLEAN ->
+            value.kind() == JsonToken.VALUE_TRUE ? "true" : value.kind() == JsonToken.VALUE_FALSE ? "false" : "";
+        case INTEGER -> {
+          BigDecimal integer = integer(value);
+          yield integer != null ? integer.toBigInteger().toString() : "";
+        }
+        case NUMBER -> value.number() != null ? CommandResolver.number(value.number().toString()) : "";
+      };
     }
 
-    /** Not infinity, or something else that isn't a decimal. */
-    private static boolean isExact(JsonNode value) {
-      return value.isBigDecimal() || value.isIntegralNumber();
+    private static @Nullable BigDecimal integer(RawValue value) {
+      return value.kind() == JsonToken.VALUE_NUMBER_INT ? value.number() : null;
+    }
+
+    private @Nullable BigDecimal bound(String where, Param param, @Nullable RawValue value) {
+      return value == null || value.number() == null ? null : bound(where + ": ", param.type(), value.number());
     }
 
     /** {@code [a, b]}, or for a number also {@code {min: 1, max: 5}}. */
-    private @Nullable Limit limit(Tool tool, String name, JsonNode node, String where) {
+    private @Nullable Limit limit(Tool tool, String name, RawLimit raw, String where) {
       Param param = tool.params().stream().filter(p -> p.name().equals(name)).findFirst().orElse(null);
       if (param == null) {
         errors.add(where + ": the tool has no such parameter");
         return null;
       }
-      boolean integer = param.type() == Tool.Type.INTEGER;
+      List<RawValue> values = raw.values();
+      Map<String, RawValue> range = raw.range();
       Limit limit;
-      if (node.isArray()) {
-        // An empty text is a value too, but only if it's written as one
-        if (!node.valueStream().allMatch(Validator::isScalar)) {
-          errors.add(where + ": one of the values is empty; write \"\" for an empty string");
+      if (values != null) {
+        if (!values.stream().allMatch(RawValue::isPlain)) {
+          errors.add(where + ": must be a list of plain values");
           return null;
         }
-        limit = new Limit(node.valueStream().map(value -> text(param.type(), value)).toList(), null, null);
-      } else if (node.isObject() && param.isNumeric() && !node.isEmpty()
-          && node.properties().stream().allMatch(
-              e -> (e.getKey().equals("min") || e.getKey().equals("max"))
-                  && (integer ? e.getValue().isIntegralNumber() : isExact(e.getValue())))) {
-        BigDecimal min = node.has("min") ? bound(where + ": ", param.type(), node.get("min").decimalValue()) : null;
-        BigDecimal max = node.has("max") ? bound(where + ": ", param.type(), node.get("max").decimalValue()) : null;
-        limit = new Limit(null, min, max);
+        limit = new Limit(values.stream().map(value -> text(param.type(), value)).toList(), null, null);
+      } else if (range != null && param.isNumeric() && !range.isEmpty() && Set.of("min", "max").containsAll(range.keySet())
+          && range.values().stream().allMatch(
+              value -> (param.type() == Tool.Type.INTEGER ? integer(value) : value.number()) != null)) {
+        limit = new Limit(null, bound(where, param, range.get("min")), bound(where, param, range.get("max")));
       } else {
         errors.add(where + ": must be a list of values" + (param.isNumeric() ? ", or min and max" : ""));
         return null;
       }
-      String problem = limit.problem(param);
+      String problem;
+      try {
+        problem = limit.problem(param);
+      } catch (PatternSyntaxException e) {
+        // Said of the parameter already
+        return null;
+      }
       if (problem != null) {
         errors.add(where + ": " + problem);
         return null;

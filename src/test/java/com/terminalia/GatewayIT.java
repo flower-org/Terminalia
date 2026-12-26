@@ -578,7 +578,10 @@ class GatewayIT {
     String version = "SELECT CAST(version AS CHAR) FROM tools WHERE id = 'secret'";
     List<String> before = strings(version);
     String without =
-        tools.replaceAll("(?m)^ *hidden: .*\n", "").replaceAll("(?m)^.*(id|tool): secret.*\n", "");
+        tools
+            .replaceAll("(?m)^ *hidden: .*\n", "")
+            .replaceAll("access:\\s+- .*tool: secret }", "access: []")
+            .replaceAll("(?m)^.*id: secret.*\n", "");
     assertFalse(without.contains("vault") || without.contains(": secret"), without);
     try {
       String summary = importTools(without);
