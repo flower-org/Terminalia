@@ -22,6 +22,7 @@ a { color: var(--accent); }
   color: var(--soft); max-width: 100%; overflow-wrap: anywhere; text-align: left; }
 .tabs button:hover { color: var(--text); }
 .tabs button[aria-selected=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+[role=tabpanel] > .list { border-top: 0; }
 .system { border-bottom: 1px solid var(--line); }
 .system > summary { display: flex; gap: .6rem; align-items: baseline; padding: .75rem 0; }
 .system > summary::before { content: "▸"; }

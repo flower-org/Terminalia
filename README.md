@@ -48,7 +48,7 @@ In your browser, import `dev/alice.p12` (password `terminalia`) as your certific
 
 Users, roles, tools and permissions are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. A role needs `downloadRecordings` to save recordings as files, which aren't encrypted and don't expire. Importing the file makes the database match: users and tools that aren't in the file are disabled. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
 
-With many tools, give them a `zone` and a `system`: the start page then has a tab for each zone, and its systems in it. This doesn't change who may run them: see [Zones and systems](docs/DESIGN.md#zones-and-systems).
+With many tools, give them a `zone`, and a `system` in it if you like: the start page then has a tab for each zone, with its systems and its own tools. This doesn't change who may run them: see [Zones and systems](docs/DESIGN.md#zones-and-systems).
 
 Arguments can be constant, optional, flags or options with a value, and users can be shown the command: see [Arguments](docs/DESIGN.md#arguments).
 

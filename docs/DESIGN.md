@@ -242,7 +242,7 @@ Launch rules:
 
 ### Zones and systems
 
-A tool can have a `zone`, such as ClickHouse, and a `system` in it, such as Recovery. The start page has a tab for each zone, with its systems as sections that open. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. A tool without a zone or system is in `General`; if all of a user's tools are, they get a plain list.
+A tool can have a `zone`, such as ClickHouse, and a `system` in it, such as Recovery. The start page has a tab for each zone, with its systems as sections that open, and below them the tools that have no system, like folders and files. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. A tool without a zone is in the zone `General`. If none of a user's tools has a zone or system, they get a plain list.
 
 - **They are only names for finding tools.** Permissions, launches and the audit log don't use them, and a tool's ID is still unique everywhere.
 - **The page makes the groups** from the tools the user may run, so its tabs and sections have only groups the user has something in.

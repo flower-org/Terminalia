@@ -26,7 +26,7 @@ tools:
     params:
       file: { type: enum, label: File, values: [os-release, hosts, services] }
       lines: { type: integer, label: Lines, min: 1, max: 1000, default: 20 }
-  # Without a zone and system, it's in General
+  # Without a zone, it's in General
   - id: cat
     name: Echo
     description: Repeats what you type. End it with Ctrl+D.
@@ -119,6 +119,13 @@ tools:
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo
     args: [The compactor would be fine]
+  # Directly in its zone, without a system
+  - id: ch-version
+    zone: ClickHouse
+    name: Show version
+    runAs: "@ACCOUNT@"
+    executable: /usr/bin/echo
+    args: [ClickHouse would say its version]
   - id: mysql-status
     zone: MySQL
     system: Monitoring
@@ -137,6 +144,7 @@ permissions:
   - { role: admin, tool: arguments }
   - { role: everyone, tool: uptime }
   - { role: everyone, tool: disk-space }
+  - { role: everyone, tool: ch-version }
   - { role: everyone, tool: ch-verify, constraints: { database: [reporting] } }
   # Alice alone sees MySQL, the compactor and the restore
   - { role: admin, tool: ch-verify }

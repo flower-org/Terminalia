@@ -458,7 +458,7 @@ class GatewayIT {
   @Test
   void showsWhereToolsAre() throws Exception {
     assertEquals("Service A/Greetings", group(bob, "casual"));
-    assertEquals("General/General", group(bob, "cat"));
+    assertEquals("General/", group(bob, "cat"));
     assertEquals("Hidden/Vault", group(alice, "secret"));
     String shown = get(bob, "/tools").toString();
     assertFalse(shown.contains("Hidden") || shown.contains("Vault"), shown);
@@ -469,13 +469,13 @@ class GatewayIT {
   void showsWhereRecordedToolsAre() throws Exception {
     String id = launch(alice, "cat", "{}");
     terminate(alice, id);
-    assertEquals("General/General", recordedIn(alice, id));
+    assertEquals("General/", recordedIn(alice, id));
     try {
       importTools(tools.replace("{ id: cat, ", "{ id: cat, zone: Zürich, system: 'R&D \"x\"', "));
       assertEquals("Zürich/R&D \"x\"", recordedIn(alice, id));
       importTools(tools.replace("{ id: cat, ", "{ id: cat, zone: Moved, ").replace("  - { role: staff, tool: cat }\n", ""));
       assertEquals("none", group(alice, "cat"));
-      assertEquals("Moved/General", recordedIn(alice, id));
+      assertEquals("Moved/", recordedIn(alice, id));
       assertEquals("none", recordedIn(bob, id));
     } finally {
       importTools(tools);
@@ -485,7 +485,7 @@ class GatewayIT {
   private static String recordedIn(HttpClient user, String terminal) throws Exception {
     for (JsonNode each : get(user, "/recordings").get("items")) {
       if (each.get("terminalId").asString().equals(terminal)) {
-        return each.get("zone").asString() + "/" + each.get("system").asString();
+        return each.get("zone").asString() + "/" + each.path("system").asString("");
       }
     }
     return "none";
@@ -513,7 +513,7 @@ class GatewayIT {
   private static String group(HttpClient user, String tool) throws Exception {
     for (JsonNode each : get(user, "/tools").get("items")) {
       if (each.get("id").asString().equals(tool)) {
-        return each.get("zone").asString() + "/" + each.get("system").asString();
+        return each.get("zone").asString() + "/" + each.path("system").asString("");
       }
     }
     return "none";

@@ -225,7 +225,7 @@ async function launch(tool, form, inputs, button) {
       return !target;
     });
     // The user may have gone to another zone meanwhile
-    if (!form.closest('li').checkVisibility()) showError(new Error(`${tool.zone} / ${tool.system} / ${tool.name}: ${error.message}`));
+    if (!form.closest('li').checkVisibility()) showError(new Error(`${pathOf({ ...tool, toolName: tool.name })}: ${error.message}`));
     else if (!error.fields?.length || elsewhere.length) showError(error);
     // The gateway doesn't say which value it was, or whether it was their combination
     if (error.status === 403) form.querySelector('.args')?.setAttribute('open', '');
@@ -302,12 +302,19 @@ function systemItem([name, tools], only) {
   return element('details', { className: 'fold system', open: only }, summary, toolList(tools));
 }
 
-/** A tab for each zone. Those not selected are only hidden, so all that's entered in them stays. */
+/** A tab for each zone, with its systems and then its own tools, like folders and files. Those not selected are only hidden, so all that's entered in them stays. */
 function zoneTabs(tools) {
   const zones = grouped(tools, 'zone');
   const panels = zones.map(([, inZone], i) => {
-    const systems = grouped(inZone, 'system');
-    const panel = element('div', { id: `zone-${i}` }, ...systems.map((system) => systemItem(system, systems.length === 1)));
+    const direct = inZone.filter(({ system }) => !system);
+    const systems = grouped(inZone.filter(({ system }) => system), 'system');
+    const only = direct.length === 0 && systems.length === 1;
+    const panel = element(
+      'div',
+      { id: `zone-${i}` },
+      ...systems.map((system) => systemItem(system, only)),
+      direct.length ? toolList(direct) : null,
+    );
     panel.setAttribute('role', 'tabpanel');
     panel.setAttribute('aria-labelledby', `zone-tab-${i}`);
     return panel;
@@ -348,7 +355,7 @@ let permitted = new Map();
 
 function showTools(tools) {
   permitted = new Map(tools.map((tool) => [tool.id, tool]));
-  const flat = tools.every(({ zone, system }) => zone === 'General' && system === 'General');
+  const flat = tools.every(({ zone, system }) => zone === 'General' && !system);
   byId('tools-title').hidden = !flat;
   byId('tools').replaceChildren(...(flat ? [toolList(tools)] : zoneTabs(tools)));
   if (tools.length === 0) {
@@ -358,7 +365,7 @@ function showTools(tools) {
 
 /** Where the tool is and its name. Only that if it's not in any zone or system. */
 const pathOf = ({ zone, system, toolName }) =>
-  zone === 'General' && system === 'General' ? toolName : `${zone} → ${system} → ${toolName}`;
+  zone === 'General' && !system ? toolName : [zone, system, toolName].filter(Boolean).join(' → ');
 
 /** Goes to the tool in the list above, wherever it is, and highlights it until the user goes on. */
 function showTool(form) {
@@ -404,7 +411,7 @@ function runningItem(terminal) {
   end.disabled = ending;
   const state = ending ? 'ending' : starting ? 'still starting' : terminal.state === 'RUNNING' ? 'open in a tab' : 'not open in any tab';
   // Without a path if the user may not run it any more
-  const { zone, system } = permitted.get(terminal.toolId) ?? { zone: 'General', system: 'General' };
+  const { zone, system } = permitted.get(terminal.toolId) ?? { zone: 'General' };
   return element(
     'li',
     { className: 'row' },

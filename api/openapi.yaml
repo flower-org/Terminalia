@@ -376,7 +376,7 @@ components:
 
     Tool:
       type: object
-      required: [id, name, parameters, recorded, zone, system]
+      required: [id, name, parameters, recorded, zone]
       properties:
         id: { $ref: "#/components/schemas/ToolId" }
         name: { type: string, example: Tail application log }
@@ -394,7 +394,7 @@ components:
           example: ClickHouse
         system:
           type: string
-          description: Where to list the tool in its zone, `General` if it has no system
+          description: Where to list the tool in its zone. Absent if it's directly in the zone
           example: Recovery
         command:
           type: array
@@ -605,7 +605,7 @@ components:
 
     Recording:
       type: object
-      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt, zone, system]
+      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt, zone]
       properties:
         id: { type: string, format: uuid }
         terminalId: { type: string, format: uuid }
