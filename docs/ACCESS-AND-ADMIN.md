@@ -58,11 +58,11 @@ Use one Java resolver across endpoints. For recordings, resolve current rights a
 
 Tools and systems never change zone. A tool can move within its zone and keeps its exceptions. Each cast keeps its launch parent. To transfer a tool across zones, an admin copies it with a new ID and no grants, checks destination restrictions and inherited access, then retires the original.
 
-Retire zones, systems and tools with history. Preserve their exceptions for roles still in YAML. Removing a role deletes its memberships and permissions, including retained exceptions. Reintroducing the role creates a new role with only the grants in the file.
+When YAML omits a zone, system or tool, retire it and preserve its exceptions for surviving roles. The [milestone 4 export rules](ADMIN-UI.md#what-an-export-contains) distinguish omission from explicitly listing a retired scope and editing its exceptions. Removing a role deletes its memberships and permissions, including retained exceptions. Reintroducing the role creates a new role with only the grants in the file.
 
 A retired tool ID returning in its original zone identifies the same tool. Its active permissions come from the file again. The import summary names every retained exception dropped on return, since restoring inheritance can expose past casts. Reject the same tool ID in a different zone.
 
-The database is authoritative. YAML export includes its revision. Import shows differences, refuses stale revisions and validates the whole result before applying it atomically. Unchanged imports create no new versions.
+The database is authoritative. YAML export includes its revision. Import shows differences, refuses changes based on stale revisions and validates the whole result before applying it atomically. Unchanged imports create no new versions.
 
 ## Recording deletion
 
@@ -82,16 +82,9 @@ Return actions per recording. Check metadata, replay, both download formats and 
 
 Each zone starts with empty lists of allowed local accounts, SSH host/account pairs and secret references. Only admins change them. Enforce them on save and launch. Recording is required unless an admin relaxes it for the zone. Warn when zones share accounts. An editor can run code under permitted accounts and could expose any permitted secret.
 
-### Four Admin screens
+### Admin pages and configuration
 
-| Screen | Main tasks |
-| --- | --- |
-| Tools | Maintain zones, systems, tools and arguments. Review recording policy and affected access before saving. |
-| People | Manage identities and memberships. Explain each right and its source on the person's page. |
-| Roles | Start with zone defaults. Add system or tool exceptions, see inherited values and reset them. |
-| History | Inspect versions, safe before/after summaries, actors and outcomes. Exclude secrets and sensitive values. |
-
-Authorized changes take effect on save. Check the expected revision to prevent lost edits.
+Authorized changes take effect on save. Check the expected revision to prevent lost edits. [Admin UI and configuration](ADMIN-UI.md) describes People, Roles, Tools and History, including import, export and concurrent edits.
 
 ## Deployment
 
@@ -103,7 +96,7 @@ One JAR, one HTTPS port, one configuration file and one MySQL account. Keep clie
 | `gateway` | Operator features only. A separate account can read configuration and needs write access to `gateway_claims` alongside its runtime privileges. |
 | `admin` | Admin UI and API only. Never claim the database or run terminal cleanup. Request deletion through the database without recording files or decryption keys. |
 
-For isolation, run the same JAR twice with `TERMINALIA_MODE=gateway` and `TERMINALIA_MODE=admin` on different ports or hosts, using separate accounts against one database.
+The [agreed scope of milestone 4](ADMIN-UI.md#scope) has a read-only setting for the combined application and defers separate modes. For isolation, run the same JAR twice with `TERMINALIA_MODE=gateway` and `TERMINALIA_MODE=admin` on different ports or hosts, using separate accounts against one database.
 
 ## Acceptance cases
 

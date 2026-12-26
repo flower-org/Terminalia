@@ -1,8 +1,8 @@
 # Terminalia access and administration roadmap
 
-**Agreed roadmap · Baseline `398cef8`**
+**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed**
 
-[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. The next task is **1.4, protect recording creation and cleanup**.
+[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.1, immutable tool versions**.
 
 ## Working agreements
 
@@ -65,15 +65,27 @@ Test direct requests, duplicate deletion, restart, a wrong or missing disk and c
 
 ### 4. Admin UI and configuration management
 
-| Task | Acceptance check |
-| --- | --- |
-| 4.1 · Immutable tool versions, revisions and YAML round trips | Export includes retired scopes and retained exceptions. Import shows the diff. Reject stale edits and preserve versions on unchanged imports. |
-| 4.2 · Admin API, audit and deployment modes | One JAR, port, configuration file and database account in default `both` mode. A separate `admin` instance leaves live terminals alone and never claims the database. A `gateway` account can write `gateway_claims`. |
-| 4.3 · Tools | Manage zones, systems and commands. Show who can run a new tool and who gains access when restrictions change. Show reviewer coverage for a new zone. |
-| 4.4 · People and Roles | Explain effective access by role. Add exceptions, show inheritance, warn about ineffective limits and count existing casts affected by new access. |
-| 4.5 · History | Show actors, versions, safe differences and outcomes. Exclude secret values and sensitive arguments. |
+Agreed order, including the four decisions in [Admin UI and configuration](ADMIN-UI.md). Each step includes its own tests. Add API operations with the page that uses them. If split deployment is needed immediately, implement and test the [mode boundaries](ACCESS-AND-ADMIN.md#deployment) before 4.5.
 
-YAML remains the only configuration writer through milestone 3. Retain atomic, validated, idempotent import throughout. Add revision conflict checks before enabling a second writer.
+| Step | Deliverable | Acceptance checks |
+| --- | --- | --- |
+| 4.1 | Store immutable tool versions on import. | Change a definition twice and retrieve the definition used by an earlier terminal. Rename a zone, move, retire and return a tool without incrementing its version. Roll back a failed import with no orphan version. |
+| 4.2 | Serialize configuration writes. Store the full revision, permanent Admin edit flag and safe change history. | Increment once per changed transaction. Race writers at the same revision and reject the loser on retry. Launch, recording deletion and no-op retries leave revision and flag untouched. Repeat the race with writers on two Galera nodes. |
+| 4.3 | Export a consistent YAML snapshot and support explicit retirement. | Round-trip disabled recovery accounts, nested and direct tools, retired exceptions and stricter policies. Compare all field types. Concurrent export sees one revision. Fail on damage. Never resolve secrets. |
+| 4.4 | Preview and apply with the same validator and revision rules. | Test a fresh installation, repeated YAML-only edits, equal numbers from different databases and the [retirement cases](#import-and-retirement). Reject stale changes. Allow identical retries without writes. |
+| 4.5 | Add Admin navigation, read-only People and effective access. | Deny non-admin requests directly. Show Bob's grants, limits and their sources. Mark the recovery admin. Revoke admin and verify the next request fails. |
+| 4.6 | Edit people and memberships. Add shared save, conflict, audit and read-only checks. | Race the first Admin save against an unversioned import. Test recovery, disabling a live user and preserving input on conflict. Roll back on audit failure. Verify the [writer rules](#configuration-writers) for each later page. |
+| 4.7 | Edit roles, zone defaults and installation-wide flags. | Show self-grants and affected people, including loss of admin. Test exposure at 1,000 and 1,001 casts and removal of memberships and retained permissions. |
+| 4.8 | Add system and tool exceptions and parameter limits. | Run [Bob's cases](ACCESS-AND-ADMIN.md#acceptance-cases). Show widening on reset, a competing unrestricted grant and the impact on old casts after a move. |
+| 4.9 | Manage zones, systems and recording policy. | Verify new-zone reviewer coverage, safe defaults, stable IDs on rename, retirement with children and refusal of incompatible recording policies. |
+| 4.10 | Create and edit tools, arguments and placement. | Compare browser and YAML validation. Show inherited launch access, reject broken limits, require explicit Podman grants and test copy, retirement and return. Saving never launches a process. |
+| 4.11 | Add read-only History, version inspection and safe differences. | Trace a terminal to its version. Distinguish browser actors from CLI imports. Verify redaction, authorization and auditing of explicit definition views. |
+
+#### Configuration writers
+
+- Start with two unversioned imports. Preview a third, then save through the Admin API. Applying the third must leave the browser edit intact. Repeat after a versioned import, restart and read-only switch. If the import committed first, the stale browser save gets 409 instead.
+- Verify `terminalia.admin.read-only=true` rejects direct configuration writes even with a writable account. Inspection, CLI import and authorized recording deletion still work. Check operation with only the documented runtime and configuration read privileges.
+- Refuse a browser change that removes the last enabled admin. Test a configured recovery identity both with and without its database row. Only an exact match provides recovery.
 
 ### 5. Setup command
 
@@ -139,5 +151,7 @@ Replace the blanket permission reset in `ToolStore.replaceAll` with these rules 
 | Return a retired tool ID in its original zone | Reactivate the tool. Apply the file’s permissions. Name every retained exception dropped in the import summary, identifying the role, scope and setting. |
 | Return a tool ID in another zone | Reject the import. A transfer requires a new ID. |
 | Omit an exception on an active tool | Restore inheritance for that setting. |
+
+**Milestone 4 extension.** Repeat the case below with Restore explicitly listed as `retired: true`. Keep the exception on export and reimport. Then remove only the exception. Preview must identify the role, scope, setting and newly visible old casts. Verify that apply restores inheritance while Restore stays retired and cannot launch.
 
 **Regression case.** B5 grants Support replay of others’ casts. Restore backup overrides that with None. Omit the tool and its exception, import twice and verify an old cast remains hidden by ID. Return the tool to B5 with its exception and verify it stays hidden. Retire it again, then return it without the exception. Verify the summary names Support, Restore backup and `othersRecordings` and the old cast now inherits Replay. Separately, remove and recreate Support and verify no former grants return.
