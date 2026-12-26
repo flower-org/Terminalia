@@ -1,6 +1,6 @@
 # Access control and administration
 
-**Agreed design.** Simple by default. Sophisticated if and when needed. See [DESIGN.md](DESIGN.md) for current behavior.
+**Agreed design.** Simple by default. Sophisticated if and when needed. See [DESIGN.md](DESIGN.md) for current behavior and the [implementation roadmap](ACCESS-ROADMAP.md) for delivery order and acceptance checks.
 
 Start with one row on the Roles screen.
 
@@ -32,6 +32,8 @@ Combine roles by accepting any complete launch grant and taking the highest reco
 
 **Users may replay their own recordings** is on by default in each zone. It grants Replay to everyone for their own casts in that zone, just like an additional role. Adding a role with None cannot take that away. Turn the setting off in Production to require explicit grants for own replay.
 
+Revoking launch rights stops new launches. Running terminals continue. Disabling a user still ends their terminals. `manageTerminals` remains installation-wide.
+
 ### Launch safeguards
 
 - Zone and system Allow cover future tools. Before saving a new tool, show **Can be run by** with the effective roles. Show who gains access on moves and when removing restrictions.
@@ -39,18 +41,26 @@ Combine roles by accepting any complete launch grant and taking the highest reco
 - Only tools can have parameter limits. One role must allow the complete request. Never combine constraints from different roles. Validate schema, defaults, omitted parameters and limits on save, preview and launch.
 - Reject edits that invalidate limits. If a stored limit is invalid, treat that role's grant as Off. Never fall back to a broader Allow. Other valid roles still work. Show any widening before **Reset to Inherit**. Warn when another role bypasses a limit, for example “Bob can also run this without limits through Operators.”
 
+### Recording at launch
+
+Creating a recording and removing it after a failed launch both require verified storage. If storage is unavailable, refuse a tool that requires recording. A best-effort tool may start without recording. Audit that failure. The launch response reports whether recording actually started, independently of the caller's replay rights. The terminal page shows **Not recorded** for an unrecorded session.
+
 ## Data and history
 
 | Storage | What to keep |
 | --- | --- |
 | `scopes` | Stable ID, kind (zone, system or tool), parent, name and retired status. Use stable IDs in YAML too. |
 | `role_permissions` | One row per role and scope. One nullable column per setting. SQL `NULL` means Inherit. Limits belong only to tool grants. |
-| `terminals` | Owner, tool ID and version, zone ID, optional system ID and all display names at launch. |
+| `terminals` | Owner, tool ID and version, one launch parent ID (system or zone), display names and effective recording requirement at launch. |
 | `tool_versions` | Immutable definitions for History, introduced in milestone 4. |
 
 Use one Java resolver across endpoints. For recordings, resolve current rights against distinct **launch paths**, then filter in SQL before paging. A replay grant covers past casts too. Show the affected count before saving. Renaming a scope preserves its identity.
 
-Moving a tool within its zone keeps its exceptions. Each cast stays under its original system even if the tool moves. A tool never changes zone. To transfer it, an admin copies it with a new ID and no grants, checks destination restrictions and inherited access, then retires the original. Retire zones, systems and tools with history. Keep their exceptions so removing a command cannot expose old recordings.
+Tools and systems never change zone. A tool can move within its zone and keeps its exceptions. Each cast keeps its launch parent. To transfer a tool across zones, an admin copies it with a new ID and no grants, checks destination restrictions and inherited access, then retires the original.
+
+Retire zones, systems and tools with history. Preserve their exceptions for roles still in YAML. Removing a role deletes its memberships and permissions, including retained exceptions. Reintroducing the role creates a new role with only the grants in the file.
+
+A retired tool ID returning in its original zone identifies the same tool. Its active permissions come from the file again. The import summary names every retained exception dropped on return, since restoring inheritance can expose past casts. Reject the same tool ID in a different zone.
 
 The database is authoritative. YAML export includes its revision. Import shows differences, refuses stale revisions and validates the whole result before applying it atomically. Unchanged imports create no new versions.
 
@@ -114,17 +124,6 @@ Test these examples through the UI and API. Bob's Support role has the following
 - **Dana** maintains ClickHouse Recovery within allowed SSH pairs. Refuse MySQL changes, Podman grants, membership edits and unauthorized secrets.
 - **Erin** launches a Production command. With own replay disabled and no recording grant, she sees no casts.
 - **Sam** creates a tool and grants access alone. He deletes a finished mandatory recording with a reason and without replay access. History records the actions.
-
-## Delivery milestones
-
-Include API contracts, examples, documentation and tests for allowed and refused actions. Use disposable databases for integration tests. Only the user commits.
-
-1. **Safety fixes — done in `85bf19d`.** Gateway ownership, shutdown on loss of renewal and rejection of incompatible limits.
-2. **IDs, hierarchy, recording rights and YAML.** Add schema versioning, stable scopes and role resolution. Test independent roles, exceptions, explicit-only tools, historical paths, filtered pagination and YAML renames.
-3. **Admin deletion.** Implement confirmation, auditing and storage checks. Test missing and wrong disks, restart, duplicate requests, unreadable files and concurrent expiry.
-4. **Admin UI, immutable tool versions, modes and History.** Build the four screens. Verify stale edits, export/import round trips, single-account startup and split Admin alongside a live terminal.
-5. **Setup command.** Create a local CA, server and first admin certificates and the initial admin mapping. Test first sign-in and safe reruns without overwriting certificates.
-6. **Zone editors.** Enforce delegated editing boundaries. Test empty lists, shared accounts, broad grants and cross-zone and Podman restrictions.
 
 ## Deferred
 
