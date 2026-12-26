@@ -85,6 +85,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.tomcat.TomcatWebServer;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.JsonNode;
@@ -1253,6 +1255,41 @@ class GatewayIT {
     await("it's killed", () -> state(stubborn).equals("TERMINATED"));
     await("it's ended", () -> state(unrecorded).equals("TERMINATED"));
     assertEquals("DETACH_TIMEOUT", get(bob, "/terminals/" + unrecorded).get("terminationReason").asString());
+  }
+
+  @Test
+  void saysThatARecordingCannotBeReadIfItsDiskStallsForLong() throws Exception {
+    RecordingReads reads = context.getBean(RecordingReads.class);
+    String terminal = launch(bob, "casual", "{}");
+    awaitRecording(terminal, "COMPLETE");
+    byte[] stored = Files.readAllBytes(fileOf(terminal));
+    await("no recording is read", () -> TestReads.active(reads) == 0);
+    var server = (TomcatWebServer) ((WebServerApplicationContext) context).getWebServer();
+    var connector = server.getTomcat().getConnector();
+    long timeout = connector.getAsyncTimeout();
+    List<String> copies = stalledCopies(recordingOf(terminal), 2);
+    try {
+      connector.setAsyncTimeout(1000);
+      var replay = read(alice, copies.get(0), "/content");
+      var download = read(alice, copies.get(1), "/download");
+      for (var late : List.of(replay, download)) {
+        HttpResponse<String> response = late.get(10, TimeUnit.SECONDS);
+        assertEquals(503, response.statusCode(), response.body());
+        assertTrue(response.body().contains("The recording can't be read at the moment"), response.body());
+        assertEquals(Optional.empty(), response.headers().firstValue("Content-Disposition"));
+      }
+      assertEquals(2, TestReads.active(reads));
+    } finally {
+      connector.setAsyncTimeout(timeout);
+      for (String copy : copies) {
+        try (var pipe = Files.newByteChannel(fileOf(copy), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+          pipe.write(ByteBuffer.wrap(stored));
+        }
+        Files.delete(fileOf(copy));
+        strings("DELETE FROM recordings WHERE id = ?", copy);
+      }
+    }
+    await("both places are free again", () -> TestReads.active(reads) == 0);
   }
 
   @Test

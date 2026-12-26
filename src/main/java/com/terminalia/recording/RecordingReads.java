@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -70,7 +71,13 @@ public final class RecordingReads implements AutoCloseable {
         throw new ApiException(
             HttpStatus.SERVICE_UNAVAILABLE, "busy", "Too many recordings are being read. Please try again later");
       }
-      return CompletableFuture.supplyAsync(() -> opened(id, sizeBytes), threads);
+      try {
+        return CompletableFuture.supplyAsync(() -> opened(id, sizeBytes), threads);
+      } catch (RejectedExecutionException e) {
+        // Shutting down
+        free.release();
+        throw e;
+      }
     }
 
     private InputStream opened(String id, long sizeBytes) {

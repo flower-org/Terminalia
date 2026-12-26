@@ -20,6 +20,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.io.TempDir;
 class RecordingReadsTest {
   @TempDir Path directory;
   private RecordingReads reads;
+  private final List<RecordingReads.Read> open = new ArrayList<>();
   private final String id = UUID.randomUUID().toString();
   private Path file;
   private byte[] stored;
@@ -45,7 +47,14 @@ class RecordingReadsTest {
 
   @AfterEach
   void close() {
+    open.forEach(RecordingReads.Read::close);
     reads.close();
+  }
+
+  private void open() throws Exception {
+    RecordingReads.Read read = reads.forRequest();
+    open.add(read);
+    read.open(id, stored.length).get(10, TimeUnit.SECONDS);
   }
 
   private void awaitActive(int count) throws InterruptedException {
@@ -58,11 +67,8 @@ class RecordingReadsTest {
 
   @Test
   void refusesMoreThanItMayReadUntilOneIsClosed() throws Exception {
-    List<RecordingReads.Read> open = new ArrayList<>();
     for (int i = 0; i < TestReads.MAX; i++) {
-      RecordingReads.Read read = reads.forRequest();
-      read.open(id, stored.length).get(10, TimeUnit.SECONDS);
-      open.add(read);
+      open();
     }
     RecordingReads.Read another = reads.forRequest();
     assertEquals("busy", assertThrows(ApiException.class, () -> another.open(id, stored.length)).code());
@@ -74,7 +80,7 @@ class RecordingReadsTest {
     open.get(0).close();
     open.get(0).close();
     assertEquals(TestReads.MAX - 1, TestReads.active(reads));
-    reads.forRequest().open(id, stored.length).get(10, TimeUnit.SECONDS);
+    open();
   }
 
   @Test
@@ -87,6 +93,14 @@ class RecordingReadsTest {
         assertInstanceOf(UncheckedIOException.class, error.getCause());
       }
     }
+    assertEquals(0, TestReads.active(reads));
+  }
+
+  @Test
+  void keepsNoPlaceWhileShuttingDown() {
+    reads.close();
+    RecordingReads.Read read = reads.forRequest();
+    assertThrows(RejectedExecutionException.class, () -> read.open(id, stored.length));
     assertEquals(0, TestReads.active(reads));
   }
 

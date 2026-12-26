@@ -378,6 +378,14 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             read,
             new DeferredResultProcessingInterceptor() {
               @Override
+              public <T> boolean handleTimeout(NativeWebRequest late, DeferredResult<T> result) {
+                result.setErrorResult(
+                    new ApiException(
+                        HttpStatus.SERVICE_UNAVAILABLE, "unreadable", "The recording can't be read at the moment"));
+                return false;
+              }
+
+              @Override
               public <T> void afterCompletion(NativeWebRequest over, DeferredResult<T> result) {
                 read.close();
               }
