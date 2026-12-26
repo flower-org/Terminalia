@@ -5,6 +5,7 @@ import com.terminalia.api.model.RecordingProblem;
 import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.api.model.TerminationReason;
+import com.terminalia.tool.Access;
 import com.terminalia.tool.ToolPath;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
@@ -13,6 +14,7 @@ import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -86,16 +88,25 @@ public final class TerminalStore {
   /** A terminal without an end. */
   public record Unfinished(String id, String toolId, @Nullable String recordingId) {}
 
+  /**
+   * Joins a terminal and its recording, if the user may still see that. One that has expired is as good as deleted,
+   * which can take a while. Who may see it depends on its owner, tool and path, so these must be the terminal's too. The
+   * parameter is the current time.
+   */
+  private static final String AVAILABLE =
+      "r.terminal_id = t.id AND r.user_id = t.user_id AND r.tool_id = t.tool_id AND r.parent_id = t.parent_id"
+          + " AND r.expires_at > ?";
+
   private static final String TERMINALS =
       "SELECT t.id, t.user_id, t.tool_id, t.tool_name, t.state, t.termination_reason, t.exit_code, t.created_at,"
           + " t.ended_at, r.id AS recording_id, t.recorded, t.parent_id, t.zone_name, t.system_name"
-          + " FROM terminals t LEFT JOIN recordings r ON r.terminal_id = t.id AND r.state <> 'FAILED' WHERE ";
+          + " FROM terminals t LEFT JOIN recordings r ON r.state <> 'FAILED' AND " + AVAILABLE + " WHERE ";
 
   private static final String RECORDINGS =
       "SELECT r.id, r.user_id, r.terminal_id, r.tool_id, t.tool_name, r.input_recorded, r.size_bytes,"
           + " r.duration_millis, r.started_at, r.expires_at, r.state, r.problem, r.parent_id, t.zone_name,"
           + " t.system_name"
-          + " FROM recordings r JOIN terminals t ON t.id = r.terminal_id WHERE ";
+          + " FROM recordings r JOIN terminals t ON " + AVAILABLE + " WHERE ";
 
   private final Database database;
 
@@ -283,13 +294,13 @@ public final class TerminalStore {
 
   public CompletableFuture<Optional<TerminalRow>> get(String id) {
     return database
-        .read(c -> c.preparedQuery(TERMINALS + "t.id = ?").execute(Tuple.of(id)))
+        .read(c -> c.preparedQuery(TERMINALS + "t.id = ?").execute(Tuple.of(now(), id)))
         .thenApply(rows -> rows.size() == 0 ? Optional.empty() : Optional.of(terminal(rows.iterator().next())));
   }
 
   public CompletableFuture<Page<TerminalRow>> list(
       String userId, Set<TerminalState> states, Page.@Nullable Cursor after, int limit) {
-    Tuple values = Tuple.of(userId);
+    Tuple values = Tuple.of(now(), userId);
     StringBuilder sql = new StringBuilder(TERMINALS).append("t.user_id = ?");
     if (!states.isEmpty()) {
       sql.append(states.stream().map(s -> "?").collect(Collectors.joining(", ", " AND t.state IN (", ")")));
@@ -338,29 +349,77 @@ public final class TerminalStore {
         Tuple.of(Database.utc(Instant.now())));
   }
 
-  public CompletableFuture<Optional<RecordingRow>> recording(String id) {
-    return database
-        .read(c -> c.preparedQuery(RECORDINGS + "r.id = ?").execute(Tuple.of(id)))
-        .thenApply(rows -> rows.size() == 0 ? Optional.empty() : Optional.of(recording(rows.iterator().next())));
+  private static LocalDateTime now() {
+    return Database.utc(Instant.now());
   }
 
-  /** Recordings of {@code userId}, or of everyone if it's null. */
+  /** Empty also if it has expired, or doesn't agree with its terminal. */
+  public CompletableFuture<Optional<RecordingRow>> recording(String id) {
+    return database
+        .read(c -> c.preparedQuery(RECORDINGS + "r.id = ?").execute(Tuple.of(now(), id)))
+        .thenApply(
+            rows -> {
+              Row row = rows.size() == 0 ? null : rows.iterator().next();
+              // Damaged in the database, with its terminal
+              return row == null || !ToolPath.isParentId(row.getString(12))
+                  ? Optional.empty()
+                  : Optional.of(recording(row));
+            });
+  }
+
+  /** A tool, and where it was when it was launched. */
+  private record LaunchPath(String toolId, String parentId) {}
+
+  /** Those that {@code access} lets {@code viewer} replay at least, and only {@code userId}'s if it isn't null. */
   public CompletableFuture<Page<RecordingRow>> recordings(
+      String viewer,
+      Access access,
       @Nullable String userId,
       @Nullable String toolId,
       @Nullable LocalDateTime from,
       @Nullable LocalDateTime before,
       Page.@Nullable Cursor after,
       int limit) {
-    Tuple values = Tuple.tuple();
-    StringBuilder sql = new StringBuilder(RECORDINGS).append("1 = 1");
+    return database
+        .read(c -> c.query("SELECT DISTINCT tool_id, parent_id FROM recordings").execute())
+        .thenCompose(
+            rows -> {
+              // By what's allowed, never by what isn't: there may be new paths by the time the recordings are read
+              Tuple values = Tuple.of(now());
+              List<String> visible = new ArrayList<>();
+              for (boolean own : List.of(true, false)) {
+                List<LaunchPath> paths = new ArrayList<>();
+                rows.forEach(row -> paths.add(new LaunchPath(row.getString(0), row.getString(1))));
+                paths.removeIf(
+                    path ->
+                        (toolId != null && !toolId.equals(path.toolId()))
+                            || access.recordings(own, path.toolId(), path.parentId()) == Access.Level.NONE);
+                if (!paths.isEmpty() && (userId == null || userId.equals(viewer) == own)) {
+                  values.addString(viewer);
+                  paths.forEach(path -> values.addString(path.toolId()).addString(path.parentId()));
+                  visible.add(
+                      "r.user_id " + (own ? "=" : "<>") + " ? AND (r.tool_id, r.parent_id) IN ("
+                          + String.join(", ", Collections.nCopies(paths.size(), "(?, ?)")) + ")");
+                }
+              }
+              return visible.isEmpty()
+                  ? CompletableFuture.completedFuture(new Page<RecordingRow>(List.of(), null))
+                  : page("(" + String.join(" OR ", visible) + ")", values, userId, from, before, after, limit);
+            });
+  }
+
+  private CompletableFuture<Page<RecordingRow>> page(
+      String visible,
+      Tuple values,
+      @Nullable String userId,
+      @Nullable LocalDateTime from,
+      @Nullable LocalDateTime before,
+      Page.@Nullable Cursor after,
+      int limit) {
+    StringBuilder sql = new StringBuilder(RECORDINGS).append(visible);
     if (userId != null) {
       sql.append(" AND r.user_id = ?");
       values.addString(userId);
-    }
-    if (toolId != null) {
-      sql.append(" AND r.tool_id = ?");
-      values.addString(toolId);
     }
     if (from != null) {
       sql.append(" AND r.started_at >= ?");

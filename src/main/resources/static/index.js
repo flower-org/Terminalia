@@ -455,8 +455,8 @@ function recordingItem(recording) {
     element(
       'div',
       { className: 'actions' },
-      replayable ? element('a', { className: 'button', href: `/recordings/${recording.id}`, textContent: 'Replay' }) : null,
-      replayable && me.downloadRecordings ? downloadMenu(recording) : null,
+      replayable && recording.actions.includes('REPLAY') ? element('a', { className: 'button', href: `/recordings/${recording.id}`, textContent: 'Replay' }) : null,
+      replayable && recording.actions.includes('DOWNLOAD') ? downloadMenu(recording) : null,
     ),
   );
 }

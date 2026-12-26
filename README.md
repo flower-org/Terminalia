@@ -48,9 +48,11 @@ In your browser, import `dev/alice.p12` (password `terminalia`) as your certific
 
 ## Tools and roles
 
-Users, roles, zones and tools are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. A role needs `downloadRecordings` to save recordings as files, which aren't encrypted and don't expire. Importing the file makes the database match: users that aren't in the file are disabled, zones, systems and tools are retired, and roles are deleted. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
+Users, roles, zones and tools are defined in one YAML file; [examples/tools.yaml](examples/tools.yaml) shows everything it can hold. Importing the file makes the database match: users that aren't in the file are disabled, zones, systems and tools are retired, and roles are deleted. If the connection to the database is lost at the last moment, the command can't tell whether the import took effect. It then says so and exits with code 3; importing the file again is safe, unless someone has imported another one since.
 
 Define teams' areas under `zones`, with `systems` in them if you like, and give tools their `zone` and `system`: the start page then has a tab for each zone. All tools must be recorded, unless their zone has `recordingOptional: true`. Roles allow launches for a whole zone or system, or for single tools: see [Access control](docs/DESIGN.md#access-control).
+
+Users can replay their own recordings, unless their zone has `ownReplay: false`. Roles can also allow downloads, which are files that aren't encrypted and don't expire, and access to other users' recordings: see [Rights to recordings](docs/DESIGN.md#rights-to-recordings).
 
 Arguments can be constant, optional, flags or options with a value, and users can be shown the command: see [Arguments](docs/DESIGN.md#arguments).
 

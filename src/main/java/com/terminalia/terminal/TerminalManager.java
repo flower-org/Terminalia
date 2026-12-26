@@ -327,7 +327,7 @@ public final class TerminalManager implements AutoCloseable {
                           if (startup.reason() != null) {
                             throw cancelled();
                           }
-                          return row(running);
+                          return row(running, running.info.recordingId());
                         }));
   }
 
@@ -719,7 +719,7 @@ public final class TerminalManager implements AutoCloseable {
   private TerminalRow current(TerminalRow stored) {
     RunningTerminal running = terminals.get(stored.id());
     if (running != null) {
-      return row(running);
+      return row(running, stored.recordingId());
     }
     Startup startup = starting.get(stored.id());
     TerminationReason cancelled = startup == null ? null : startup.reason();
@@ -739,13 +739,13 @@ public final class TerminalManager implements AutoCloseable {
         stored.path());
   }
 
-  private static TerminalRow row(RunningTerminal t) {
+  private static TerminalRow row(RunningTerminal t, @Nullable String recordingId) {
     NewTerminal info = t.info;
     Instant endedAt = t.endedAt();
     return new TerminalRow(
         info.id(), info.userId(), info.toolId(), info.toolName(), t.state(), t.reason(),
         t.exitCode(), Database.utc(info.createdAt()), endedAt == null ? null : Database.utc(endedAt),
-        t.recorder() == null ? null : info.recordingId(), t.recorder() != null, info.path());
+        t.recorder() == null ? null : recordingId, t.recorder() != null, info.path());
   }
 
   /** Asks the terminal to end, also if it's still starting, and returns without waiting for that. */

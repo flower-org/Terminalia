@@ -285,7 +285,7 @@ paths:
       operationId: downloadRecording
       summary: Get a recording's content, to keep it as a file
       description: >
-        Needs a role that may download recordings, besides access to this one.
+        Needs a role that allows downloads of this recording. It is 403 if the caller may only replay it.
         Each request is written to the audit log, as a download.
       parameters:
         - name: recordingId
@@ -349,7 +349,7 @@ components:
   schemas:
     CurrentUser:
       type: object
-      required: [id, displayName, roles, certificateExpiresAt, downloadRecordings]
+      required: [id, displayName, roles, certificateExpiresAt]
       properties:
         id: { type: string }
         displayName: { type: string }
@@ -357,9 +357,6 @@ components:
           type: array
           items: { type: string }
         certificateExpiresAt: { type: string, format: date-time }
-        downloadRecordings:
-          type: boolean
-          description: Whether the user may download the recordings they may view
 
     ToolId:
       type: string
@@ -620,9 +617,13 @@ components:
         unexpectedly while recording.
       enum: [NOT_STARTED, WRITE_FAILED, GATEWAY_STOPPED]
 
+    RecordingAction:
+      type: string
+      enum: [REPLAY, DOWNLOAD]
+
     Recording:
       type: object
-      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt, zone]
+      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt, zone, actions]
       properties:
         id: { type: string, format: uuid }
         terminalId: { type: string, format: uuid }
@@ -655,6 +656,11 @@ components:
           type: string
           format: date-time
           description: When the recording will be deleted
+        actions:
+          type: array
+          items: { $ref: "#/components/schemas/RecordingAction" }
+          description: >
+            What the caller's roles allow now. Whether there is something to replay or download depends on the state
 
     RecordingPage:
       type: object

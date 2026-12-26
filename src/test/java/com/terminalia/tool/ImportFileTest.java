@@ -30,16 +30,14 @@ class ImportFileTest {
       roles:
         support:
           description: Support
-          viewRecordings: true
-          downloadRecordings: false
           manageTerminals: false
           access:
-            - { zone: a, system: s, launch: allow }
+            - { zone: a, system: s, launch: allow, ownRecordings: replay, othersRecordings: download }
             - { tool: t, launch: allow, limits: { count: { min: 2, max: 5 }, service: [billing] } }
       users:
         - { certIdentity: CN=bob, displayName: Bob, roles: [support], enabled: false }
       zones:
-        a: { name: A, recordingOptional: true, systems: { s: { name: S } } }
+        a: { name: A, recordingOptional: true, ownReplay: false, systems: { s: { name: S } } }
       tools:
         - id: t
           name: T
@@ -162,6 +160,9 @@ class ImportFileTest {
         "limits: { count: { min: 2, max: 5 }, service: [billing] } | limits: ''",
         "limits: { count: { min: 2, max: 5 }, service: [billing] } | limits: [billing]",
         "count: { min: 2, max: 5 } | count: ''",
+        "ownRecordings: replay | ownRecordings: ''",
+        "ownRecordings: replay | ownRecordings: true",
+        "ownReplay: false | ownReplay: 'false'",
         "system: s, launch | system: [], launch",
         "system: s, launch | system: '', launch",
         "values: [billing, orders] | values: ''",
@@ -255,7 +256,7 @@ class ImportFileTest {
       Tool.Param param = file.tools().get(0).params().get(0);
       assertEquals(value, param.defaultValue());
       assertEquals(List.of(value), param.suggestions());
-      var limits = Objects.requireNonNull(file.permissions().get(0).launch().limits());
+      var limits = Objects.requireNonNull(Objects.requireNonNull(file.permissions().get(0).launch()).limits());
       assertEquals(List.of(value), Objects.requireNonNull(limits.get("p")).values());
     }
     ImportFile file = parameter("enum, values: [" + value + "]", "\"" + value + "\"");

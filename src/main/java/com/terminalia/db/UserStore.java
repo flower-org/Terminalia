@@ -11,8 +11,7 @@ import java.util.concurrent.CompletableFuture;
 
 public final class UserStore {
   public record User(
-      String id, String displayName, boolean enabled, Set<String> roles, boolean viewRecordings,
-      boolean downloadRecordings, boolean manageTerminals) {}
+      String id, String displayName, boolean enabled, Set<String> roles, boolean manageTerminals) {}
 
   private final Database database;
 
@@ -25,24 +24,19 @@ public final class UserStore {
         .read(
             c ->
                 c.preparedQuery(
-                        "SELECT u.id, u.display_name, u.enabled, r.id AS role, r.view_recordings,"
-                            + " r.download_recordings, r.manage_terminals"
+                        "SELECT u.id, u.display_name, u.enabled, r.id AS role, r.manage_terminals"
                             + " FROM users u LEFT JOIN user_roles ur ON ur.user_id = u.id"
                             + " LEFT JOIN roles r ON r.id = ur.role_id WHERE u.cert_identity = ?")
                     .execute(Tuple.of(certIdentity)))
         .thenApply(
             rows -> {
               Set<String> roles = new TreeSet<>();
-              boolean view = false;
-              boolean download = false;
               boolean manage = false;
               Row last = null;
               for (Row row : rows) {
                 last = row;
                 if (row.getString("role") != null) {
                   roles.add(row.getString("role"));
-                  view |= row.getBoolean("view_recordings");
-                  download |= row.getBoolean("download_recordings");
                   manage |= row.getBoolean("manage_terminals");
                 }
               }
@@ -50,7 +44,7 @@ public final class UserStore {
                   ? Optional.empty()
                   : Optional.of(
                       new User(
-                          last.getString(0), last.getString(1), last.getBoolean(2), roles, view, download, manage));
+                          last.getString(0), last.getString(1), last.getBoolean(2), roles, manage));
             });
   }
 

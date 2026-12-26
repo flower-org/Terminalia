@@ -109,7 +109,7 @@ interface TerminalProcess {
 | `GET /api/v1/terminals` | The caller's terminals |
 | `GET /api/v1/terminals/{id}` | State and exit code |
 | `DELETE /api/v1/terminals/{id}` | Terminate |
-| `GET /api/v1/recordings` | Recordings the caller may view |
+| `GET /api/v1/recordings` | Recordings the caller may replay, and whether they may download them |
 | `GET /api/v1/recordings/{id}` | One recording's state, size and duration |
 | `GET /api/v1/recordings/{id}/content` | The recording, for replay |
 | `GET /api/v1/recordings/{id}/download` | The recording, to keep as a file |
@@ -183,7 +183,7 @@ Access is denied unless one of the user's roles allows it.
 
 - A **tool** is a program users may be allowed to run: its executable, arguments, parameters and where it runs.
 - A **terminal** is one running instance of a tool, started by one user.
-- A **role** has an `access` list. Each entry is for a [zone, a system in one](#zones-and-systems), or a tool, and says `launch: allow` or `launch: none`. For a tool, `allow` can have `limits` on the parameter values.
+- A **role** has an `access` list. Each entry is for a [zone, a system in one](#zones-and-systems), or a tool. It says `launch: allow` or `launch: none`, or something about [recordings](#rights-to-recordings), or both. For a tool, `allow` can have `limits` on the parameter values.
 
 What a role allows is decided for each role on its own:
 
@@ -192,7 +192,7 @@ What a role allows is decided for each role on its own:
 - **One role must allow the whole launch.** Limits from different roles are not combined, and a role without limits makes those of another one pointless.
 - **`explicitLaunch: true` on a tool** means that only an entry for the tool itself allows it, not one for its zone or system. For Podman it is always so.
 
-The start page, the preview and the launch all use the same code for this, `Access`.
+The start page, the preview and the launch all use the same code for this, `Access`. So does everything that has to do with recordings.
 
 Tools and roles are stored in the database. In the first version an administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction. Admin screens can come later. The format:
 
@@ -261,6 +261,28 @@ Launch rules:
 
 **Write access to the tool tables amounts to running commands on the gateway.** Only the import command's database account can change them; the gateway's own account can only read them. The privileged launcher also keeps its own list of permitted `runAs` accounts on the host, so a changed row cannot select `root`.
 
+### Rights to recordings
+
+An entry in a role's `access` list can also say what the role allows with recordings:
+
+```yaml
+roles:
+  support:
+    access:
+      - { zone: clickhouse, launch: allow, ownRecordings: download, othersRecordings: replay }
+      - { tool: restore-backup, othersRecordings: none }
+```
+
+- **`ownRecordings` is for the user's own recordings, `othersRecordings` for everyone else's.** Each is `none`, `replay` or `download`, which includes replay.
+- **Each setting is inherited on its own.** In the example, support can launch `restore-backup` and download their own recordings of it, but not see those of others. As with launches, the nearest entry counts, and `none` only takes away what the same role would inherit. With several roles, the highest level counts.
+- **All users may replay their own recordings**, whatever their roles say, unless the zone has `ownReplay: false`. That gives nothing for other users' recordings, and no downloads.
+- **What counts is where the tool was when it was launched**, not where it is now. An entry for the tool itself goes wherever the tool does.
+- **Rights are for past recordings too**, and also for tools that are retired. A change counts from the next request. They are separate from launches: they need no right to run the tool, and give none, nor access to a running terminal.
+- **A recording that the user may not replay does not exist for them.** It is not in the list, also not as a gap in a page, and asking for it by ID gives 404, as for an ID that was never used. The response for a terminal leaves out its ID. The audit log has the attempt.
+- **Each recording comes with its `actions`**, which the pages use to offer *Replay* and *Download*. The gateway checks again with every request.
+- A setting in the database that is not valid counts as `none` for that role, and the gateway's log says so.
+- The owner, tool and path are stored with the recording and with its terminal. If they do not agree, nobody can see the recording.
+
 ### Zones and systems
 
 A **zone**, such as ClickHouse, is a team's area, and a **system** in it, such as Recovery, groups tools. A tool names its zone and system by ID, and both are defined under `zones` in the import file. Without a zone, a tool is in `general`, which always exists. The start page has a tab for each zone, with its systems as sections that open, and below them the tools that have no system, like folders and files. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. If all of a user's tools are directly in `general`, they get a plain list.
@@ -272,7 +294,7 @@ A **zone**, such as ClickHouse, is a team's area, and a **system** in it, such a
 - **The page makes the groups** from the tools the user may run, so its tabs and sections have only groups the user has something in.
 - **Terminals and recordings keep the path of their launch**, as `ClickHouse → Recovery → Verify backup`, with the names of that time. It stays the same if the tool moves, is renamed or is retired. The arrow beside it goes to the tool where it is now, and is disabled if the user may not run it.
 - **What is no longer in the file is retired, not deleted**: zones, systems and tools. If the same ID comes back, it is the same zone, system or tool again, and a tool's versions continue. The import's summary says what was retired and what came back.
-- **Roles keep their entries for what is retired.** If it comes back, the file's entries count again. The import names each kept entry that the file no longer has, as it is then inherited. Its summary goes to the audit log too, cut off after 60,000 characters. A role that is not in the file is deleted, with everything it had: another one with the same ID starts with only what the file says.
+- **Roles keep their entries for what is retired.** If it comes back, the file's entries count again. The import names each kept entry that the file no longer has, as it is then inherited. It also names each zone whose `ownReplay` was off and is now on, as that is for earlier recordings too. Its summary goes to the audit log too, cut off after 60,000 characters. A role that is not in the file is deleted, with everything it had: another one with the same ID starts with only what the file says.
 - **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 
 ## Arguments
@@ -429,9 +451,9 @@ stateDiagram-v2
 Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/): a JSON header followed by one timestamped event per line. It is easy to stream to disk, and existing asciinema tools can play it. The web UI opens a recording at its end, as what the tool left on the screen is what most people look for, and *Play* starts from the beginning. It replays recordings through xterm.js with pause, seek and speed controls, and steps to the next or previous change, which skip the time when nothing happens. It plays forward and backward. Fast forward and fast backward shorten every pause, to 0.1 seconds or what the user sets. A terminal cannot undo output, so going back draws the recording again from its start.
 
 - Output and resize events are recorded. **Input is not recorded**, because it would capture passwords that are never shown on screen.
-- Output can also contain secrets. Recordings are encrypted with AES-256-GCM and expire after 30 days by default. Users can replay their own; a role with `viewRecordings` can replay everyone's. Each view is audited.
+- Output can also contain secrets. Recordings are encrypted with AES-256-GCM and expire after 30 days by default. [Roles](#rights-to-recordings) decide who can replay them. Each view is audited, also a refused one.
 - Replay shows what appeared on the terminal. It does not run the command again.
-- **A downloaded recording has none of this protection.** It is not encrypted, does not expire, and anyone who has the file can play it. So downloading needs a role with `downloadRecordings`, besides access to the recording, and is audited separately from viewing. This controls the feature, not the data: whoever can view a recording has it in their browser, and could save it by other means.
+- **A downloaded recording has none of this protection.** It is not encrypted, does not expire, and anyone who has the file can play it. So a role can allow replays without downloads, and downloading is audited separately from viewing. This controls the feature, not the data: whoever can view a recording has it in their browser, and could save it by other means.
 - A recording is downloaded as an asciicast file (`.cast`), or as a web page (`.html`) that has the recording, the player and xterm.js in it. The browser puts that page together. It works without the gateway and connects to nothing: its content security policy forbids it.
 - The player, also the downloaded one, opens `.cast` files from the user's disk. They are not uploaded. *Open cast* on the start page does so in a new tab, for every user, and the gateway is not involved. The player can be saved there as a web page without a recording. **Recordings are untrusted input**, as a tool can print anything: the page has its recording in Base64, so nothing in it can become HTML or a script. That makes it a third larger.
 - Opened files that do not have the end marker described below are shown with a note that their end may be missing.
@@ -493,8 +515,6 @@ erDiagram
     roles {
         varchar id PK "such as support or dba"
         varchar description
-        boolean view_recordings "everyone's, not only their own"
-        boolean download_recordings "those they may view"
         boolean manage_terminals "may end everyone's"
     }
     scopes {
@@ -504,6 +524,7 @@ erDiagram
         varchar name
         boolean retired
         boolean recording_optional "null unless a zone"
+        boolean own_replay "null unless a zone"
     }
     tools {
         varchar id PK "such as tail-app-log"
@@ -517,6 +538,8 @@ erDiagram
         varchar scope_id PK, FK
         varchar launch "allow or none, null if inherited"
         json limits "for a tool: narrower limits, null for none"
+        varchar own_recordings "none, replay or download, null if inherited"
+        varchar others_recordings "the same, for those of other users"
     }
     terminals {
         varchar id PK
@@ -581,14 +604,14 @@ Rules for the tables:
 - **Users are disabled, and zones, systems and tools retired, not deleted**, so terminals and audit entries always point to a real one.
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
 - **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.
-- **Expired recordings** lose both the file and the row. The terminal and its audit entries remain.
+- **Expired recordings** can no longer be seen from that moment on. The hourly clean-up then deletes both the file and the row. The terminal and its audit entries remain.
 - **Recordings are created and deleted only in the right directory.** The first start puts a `storage-id` file there, and its id into the database. If the file is missing or has another id, the disk may not be mounted. Then nothing can be recorded, as that would go to the wrong place, and nothing expires, as a missing recording could come back. The log says so. Once the directory is back, both work again without a restart.
 - The id is checked in the same open directory that the file is then created in or deleted from, so it does not matter if the disk goes in between.
 - If a launch fails and its recording cannot be deleted, the row stays, as `FAILED`, and both expire later.
 - **A disk that stalls does not stop supervision.** Recordings are flushed and deleted on threads of their own, so limits are still enforced, disabled users' terminals are still ended, and database writes are still repeated. A tool that is being recorded is ended too, but its terminal stays unfinished until the disk answers. Launches of recorded tools wait for the disk.
 - **Replays and downloads cannot take up all threads either.** At most 32 recordings are read at a time, and their files are opened on separate threads. Further requests are refused with 503 `busy` right away, and audited like any other view or download. A request gives its place back however it ends, but if the disk stalls, only once the disk answers.
 - If the directory is lost for good, delete the row in `recording_storage` and restart the gateway: it accepts the directory it has then.
-- **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
+- **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (tool_id, parent_id, started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
 
 ### Transactions on Galera
 

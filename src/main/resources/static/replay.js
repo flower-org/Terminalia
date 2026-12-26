@@ -2,7 +2,7 @@
 import { call, get } from '/api.js';
 import { downloadMenu, savePlayerButton } from '/download.js';
 import { recordingProblem } from '/format.js';
-import { byId, load, openFile, showError, waitForFile } from '/player.js';
+import { byId, load, openFile, waitForFile } from '/player.js';
 
 /** The file for this tab, which the user chose on the start page. Undefined if that's closed or has been reloaded. */
 function chosenFile() {
@@ -17,18 +17,13 @@ function chosenFile() {
 async function play(id) {
   const recording = await get(`/recordings/${id}`);
   const content = await (await call('GET', `/recordings/${id}/content`)).text();
-  // Unless the user has opened a file meanwhile
-  if (byId('download')) load(content, { problem: recordingProblem(recording), durationMillis: recording.durationMillis });
-  get('/me').then(
-    (me) => {
-      // Gone if the user has opened a file
-      const place = byId('download');
-      if (!place || !me.downloadRecordings) return;
-      place.append(downloadMenu(recording));
-      place.hidden = false;
-    },
-    (error) => showError(error.message),
-  );
+  // Gone if the user has opened a file meanwhile
+  const place = byId('download');
+  if (!place) return;
+  load(content, { problem: recordingProblem(recording), durationMillis: recording.durationMillis });
+  if (!recording.actions.includes('DOWNLOAD')) return;
+  place.append(downloadMenu(recording));
+  place.hidden = false;
 }
 
 if (window.location.pathname === '/replay.html') {

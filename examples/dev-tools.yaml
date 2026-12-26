@@ -12,7 +12,14 @@ roles:
       # Only admins see MySQL, the compactor and the restore
       - { tool: ch-version, launch: allow }
       - { tool: ch-verify, launch: allow, limits: { database: [reporting] } }
-  auditor: { description: Sees and downloads everyone's recordings, viewRecordings: true, downloadRecordings: true }
+  auditor:
+    description: Sees and downloads everyone's recordings
+    access:
+      - { zone: general, ownRecordings: download, othersRecordings: download }
+      - { zone: this-machine, ownRecordings: download, othersRecordings: download }
+      - { zone: examples, ownRecordings: download, othersRecordings: download }
+      - { zone: clickhouse, ownRecordings: download, othersRecordings: download }
+      - { zone: mysql, ownRecordings: download, othersRecordings: download }
   admin:
     description: Ends everyone's terminals
     manageTerminals: true

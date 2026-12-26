@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.terminalia.tool.Access.Launch;
+import com.terminalia.tool.Access.Level;
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.List;
@@ -27,7 +28,7 @@ class AccessTest {
             - { zone: a, launch: allow }
             - { zone: a, system: a3, launch: none }
             - { tool: verify, launch: allow, limits: { database: [reporting], count: { max: 5 } } }
-        viewer: { viewRecordings: true }
+        viewer: { access: [{ zone: a, othersRecordings: replay }, { tool: verify, ownRecordings: download, othersRecordings: none }] }
         empty:
       zones:
         a: { systems: { a3: } }
@@ -163,19 +164,94 @@ class AccessTest {
   @Test
   void anEmptyTextCanBeAllowed() {
     String yaml = FILE.replace("database: [reporting]", "text: ['']");
-    var limits = ImportFile.parse(yaml).permissions().get(2).launch().limits();
+    var limits = launch(ImportFile.parse(yaml).permissions().get(2)).limits();
     assertEquals(new Limit(List.of(""), null, null), Objects.requireNonNull(limits).get("text"));
+  }
+
+  private static Launch launch(ImportFile.Permission permission) {
+    return Objects.requireNonNull(permission.launch());
+  }
+
+  @Test
+  void readsRightsToRecordings() {
+    List<ImportFile.Permission> viewer =
+        PARSED.permissions().stream().filter(p -> p.role().equals("viewer")).toList();
+    assertEquals(
+        List.of(
+            new ImportFile.Permission("viewer", "zone:a", null, null, Level.REPLAY),
+            new ImportFile.Permission("viewer", "tool:verify", null, Level.DOWNLOAD, Level.NONE)),
+        viewer);
+    assertTrue(PARSED.zones().stream().allMatch(ImportFile.Zone::ownReplay));
+    // The settings for everyone's recordings that these replace
+    for (String gone : List.of("viewRecordings: true", "downloadRecordings: true")) {
+      assertThrows(RuntimeException.class, () -> ImportFile.parse(FILE.replace("viewer: {", "viewer: { " + gone + ",")));
+    }
+  }
+
+  /** The levels are those of the zone, the system and the tool, for each role: "-" is inherited. */
+  @ParameterizedTest
+  @CsvSource({
+    "- - -, , NONE",
+    "REPLAY - -, , REPLAY",
+    "- DOWNLOAD -, , DOWNLOAD",
+    "- - REPLAY, , REPLAY",
+    "DOWNLOAD REPLAY -, , REPLAY",
+    "REPLAY NONE -, , NONE",
+    "REPLAY NONE DOWNLOAD, , DOWNLOAD",
+    "DOWNLOAD - NONE, , NONE",
+    "DOWNLOAD - NONE, REPLAY - -, REPLAY",
+    "REPLAY - -, NONE NONE NONE, REPLAY",
+    "REPLAY - -, - DOWNLOAD -, DOWNLOAD",
+    "- - NONE, - - -, NONE",
+  })
+  void theNearestLevelOfEachRoleCounts(String first, @Nullable String second, Level expected) {
+    for (boolean own : List.of(true, false)) {
+      Access access = new Access();
+      List<String> scopes = List.of("zone:a", "system:a/a3", "tool:verify");
+      int role = 0;
+      for (String settings : second == null ? List.of(first) : List.of(first, second)) {
+        for (int i = 0; i < scopes.size(); i++) {
+          String setting = settings.split(" ", -1)[i];
+          Level level = setting.equals("-") ? null : Level.valueOf(setting);
+          // The other one is always the opposite, and mustn't matter
+          Level other = level == Level.NONE ? Level.DOWNLOAD : Level.NONE;
+          access.setRecordings("role" + role, scopes.get(i), own ? level : other, own ? other : level);
+        }
+        role++;
+      }
+      assertEquals(expected, access.recordings(own, "verify", "system:a/a3"));
+      assertEquals(Level.NONE, access.recordings(own, "other", "zone:b"));
+    }
+  }
+
+  @Test
+  void aZoneCanLetAllReplayTheirOwn() {
+    Access access = new Access();
+    access.setOwnReplay("zone:a");
+    access.setRecordings("role", "tool:verify", Level.NONE, null);
+    for (String parent : List.of("zone:a", "system:a/a3")) {
+      assertEquals(Level.REPLAY, access.recordings(true, "verify", parent));
+      assertEquals(Level.NONE, access.recordings(false, "verify", parent));
+    }
+    assertEquals(Level.NONE, access.recordings(true, "verify", "zone:b"));
+    assertEquals(Level.NONE, access.recordings(true, "verify", "system:ab/a3"));
+    assertEquals(Level.NONE, access.recordings(true, "verify", "tool:verify"));
+    access.setRecordings("other", "zone:a", Level.DOWNLOAD, null);
+    assertEquals(Level.DOWNLOAD, access.recordings(true, "verify", "system:a/a3"));
   }
 
   @Test
   void readsTheAccessOfRoles() {
     assertEquals(
         List.of("support zone:a true", "support system:a/a3 false", "support tool:verify true"),
-        PARSED.permissions().stream().map(p -> p.role() + " " + p.scope() + " " + p.launch().allowed()).toList());
-    assertNull(PARSED.permissions().get(0).launch().limits());
+        PARSED.permissions().stream()
+            .filter(p -> p.launch() != null)
+            .map(p -> p.role() + " " + p.scope() + " " + launch(p).allowed())
+            .toList());
+    assertNull(launch(PARSED.permissions().get(0)).limits());
     assertEquals(
         Map.of("database", new Limit(List.of("reporting"), null, null), "count", new Limit(null, null, new BigDecimal(5))),
-        PARSED.permissions().get(2).launch().limits());
+        launch(PARSED.permissions().get(2)).limits());
     assertFalse(VERIFY.explicitLaunch());
   }
 
@@ -190,9 +266,13 @@ class AccessTest {
         "{ zone: a, launch: allow } | { launch: allow } | must name a tool, or a zone",
         "{ zone: a, launch: allow } | { zone: a, tool: pod, launch: allow } | must name a tool, or a zone",
         "{ zone: a, launch: allow } | { tool: pod, system: a3, launch: allow } | must name a tool, or a zone",
-        "{ zone: a, launch: allow } | { zone: a } | launch must be allow or none",
+        "{ zone: a, launch: allow } | { zone: a } | launch, ownRecordings or othersRecordings is missing",
         "{ zone: a, launch: allow } | { zone: a, launch: } | launch has no value",
         "{ zone: a, launch: allow } | { zone: a, launch: maybe } | launch must be allow or none",
+        "{ zone: a, launch: allow } | { zone: a, ownRecordings: allow } | ownRecordings must be none, replay or download",
+        "{ zone: a, launch: allow } | { zone: a, othersRecordings: Replay } | othersRecordings must be none, replay",
+        "{ zone: a, launch: allow } | { zone: a, othersRecordings: } | othersRecordings has no value",
+        "launch: allow, limits: | othersRecordings: replay, limits: | only for a tool, with launch: allow",
         // A key without a value isn't as if it weren't there
         "{ zone: a, launch: allow } | { zone: a, system: null, launch: allow } | system has no value",
         "{ zone: a, launch: allow } | { zone: a, system: , launch: allow } | system has no value",
@@ -226,7 +306,7 @@ class AccessTest {
     var error = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(changed));
     assertTrue(String.valueOf(error.getMessage()).contains(expected), error.getMessage());
     // The list of permissions it replaces, and rights that don't exist yet, aren't ignored
-    for (String unknown : Arrays.asList("permissions: []\n" + FILE, FILE.replace("a, launch", "a, ownRecordings: none, launch"))) {
+    for (String unknown : Arrays.asList("permissions: []\n" + FILE, FILE.replace("a, launch", "a, deleteRecordings: none, launch"))) {
       assertThrows(RuntimeException.class, () -> ImportFile.parse(unknown));
     }
   }

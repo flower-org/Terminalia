@@ -14,6 +14,7 @@ import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -70,6 +71,13 @@ public final class ToolStore {
           + " JOIN user_roles ur ON ur.user_id = ? JOIN role_permissions p ON p.role_id = ur.role_id"
           + " AND p.scope_id IN (s.id, parent.id, zone.id) WHERE s.retired = 0";
 
+  /** What a user's roles say of recordings, and the zones where all may replay their own. Retired ones too. */
+  private static final String RECORDING_RIGHTS =
+      "SELECT p.role_id, p.scope_id, p.own_recordings, p.others_recordings FROM user_roles ur"
+          + " JOIN role_permissions p ON p.role_id = ur.role_id WHERE ur.user_id = ?"
+          + " AND (p.own_recordings IS NOT NULL OR p.others_recordings IS NOT NULL)"
+          + " UNION ALL SELECT NULL, id, NULL, NULL FROM scopes WHERE kind = 'ZONE' AND own_replay = 1";
+
   private final Database database;
 
   public ToolStore(Database database) {
@@ -87,6 +95,40 @@ public final class ToolStore {
     return database
         .read(c -> c.preparedQuery(PERMITTED + " AND t.id = ?").execute(Tuple.of(userId, toolId)))
         .thenApply(rows -> access(rows).stream().findFirst());
+  }
+
+  /** Only for {@link Access#recordings}: it has nothing about launches. */
+  public CompletableFuture<Access> recordingAccess(String userId) {
+    return database
+        .read(c -> c.preparedQuery(RECORDING_RIGHTS).execute(Tuple.of(userId)))
+        .thenApply(
+            rows -> {
+              Access access = new Access();
+              for (Row row : rows) {
+                String role = row.getString(0);
+                String scope = row.getString(1);
+                if (role == null) {
+                  access.setOwnReplay(scope);
+                } else {
+                  access.setRecordings(
+                      role, scope, level(role, scope, row.getString(2)), level(role, scope, row.getString(3)));
+                }
+              }
+              return access;
+            });
+  }
+
+  /** Null if it's inherited. Like {@link #launch}, what can't be understood allows nothing. */
+  private static Access.@Nullable Level level(String role, String scope, @Nullable String level) {
+    if (level == null) {
+      return null;
+    }
+    try {
+      return Access.Level.valueOf(level);
+    } catch (IllegalArgumentException e) {
+      LOGGER.error("Role {} gives no access to recordings of {}, as its setting isn't valid", role, scope);
+      return Access.Level.NONE;
+    }
   }
 
   private static List<ToolAccess> access(RowSet<Row> rows) {
@@ -239,36 +281,52 @@ public final class ToolStore {
 
   /** A row of the table with that name. */
   private record Scope(
-      String id, String kind, @Nullable String parent, String name, @Nullable Boolean recordingOptional) {}
+      String id, String kind, @Nullable String parent, String name, @Nullable Boolean recordingOptional,
+      @Nullable Boolean ownReplay) {}
 
-  private record StoredScope(@Nullable String parent, boolean retired) {}
+  private record StoredScope(@Nullable String parent, boolean retired, @Nullable Boolean ownReplay) {}
 
   /** A row of role_permissions, as it's stored: it may not be valid. */
-  private record Permission(String role, String scope, @Nullable String launch, @Nullable String limits) {
+  private record Permission(
+      String role, String scope, @Nullable String launch, @Nullable String limits, @Nullable String own,
+      @Nullable String others) {
     static Permission of(ImportFile.Permission permission) {
-      Map<String, Limit> limits = permission.launch().limits();
+      Access.Launch launch = permission.launch();
+      Access.Level own = permission.ownRecordings();
+      Access.Level others = permission.othersRecordings();
       return new Permission(
-          permission.role(), permission.scope(), permission.launch().allowed() ? "ALLOW" : "NONE",
-          limits == null ? null : Json.write(limits));
+          permission.role(), permission.scope(), launch == null ? null : launch.allowed() ? "ALLOW" : "NONE",
+          launch == null || launch.limits() == null ? null : Json.write(launch.limits()),
+          own == null ? null : own.name(), others == null ? null : others.name());
     }
 
-    String named(String setting) {
-      return role + " on " + scope + " (" + setting + ")";
+    /** Null if it has none of these settings. */
+    private @Nullable String named(@Nullable String... settings) {
+      String all = Arrays.stream(settings).filter(Objects::nonNull).collect(Collectors.joining(", "));
+      return all.isEmpty() ? null : role + " on " + scope + " (" + all + ")";
     }
 
-    String named() {
-      String limited = limits == null ? "" : ", with limits";
-      return named("launch: " + String.valueOf(launch).toLowerCase(Locale.ROOT) + limited);
+    private static @Nullable String named(String setting, @Nullable String value) {
+      return value == null ? null : setting + ": " + value.toLowerCase(Locale.ROOT);
+    }
+
+    private @Nullable String namedLaunch() {
+      return launch == null || limits == null ? named("launch", launch) : named("launch", launch) + ", with limits";
+    }
+
+    Stream<String> named() {
+      return Stream.ofNullable(
+          named(namedLaunch(), named("ownRecordings", own), named("othersRecordings", others)));
     }
 
     /** What would be inherited, or not limited any more, with {@code now} instead of this. */
-    List<String> dropped(@Nullable Permission now) {
-      if (launch != null && (now == null || now.launch() == null)) {
-        return List.of(named());
-      }
-      return limits != null && now != null && now.limits() == null && "ALLOW".equals(now.launch())
-          ? List.of(named("limits"))
-          : List.of();
+    Stream<String> dropped(@Nullable Permission now) {
+      boolean unlimited = limits != null && now != null && now.limits() == null && "ALLOW".equals(now.launch());
+      return Stream.ofNullable(
+          named(
+              now == null || now.launch() == null ? namedLaunch() : unlimited ? "limits" : null,
+              now == null || now.own() == null ? named("ownRecordings", own) : null,
+              now == null || now.others() == null ? named("othersRecordings", others) : null));
     }
   }
 
@@ -297,25 +355,29 @@ public final class ToolStore {
     Future<String> run() {
       // One import at a time. A lock on the scopes isn't enough: the first import finds none to lock
       return run("SELECT version FROM schema_version FOR UPDATE")
-          .compose(x -> run("SELECT id, parent_id, retired FROM scopes FOR UPDATE"))
+          .compose(x -> run("SELECT id, parent_id, retired, own_replay FROM scopes FOR UPDATE"))
           .compose(this::replace);
     }
 
     private Future<String> replace(RowSet<Row> rows) {
       Map<String, StoredScope> stored = new TreeMap<>();
-      rows.forEach(row -> stored.put(row.getString(0), new StoredScope(row.getString(1), row.getBoolean(2))));
+      rows.forEach(row -> stored.put(row.getString(0), new StoredScope(row.getString(1), row.getBoolean(2), row.getBoolean(3))));
       List<String> problems = movedToOtherZones(stored);
       if (!problems.isEmpty()) {
         return Future.failedFuture(new RejectedImportException(problems));
       }
-      return run("SELECT role_id, scope_id, launch, limits FROM role_permissions ORDER BY scope_id, role_id FOR UPDATE")
+      return run(
+              "SELECT role_id, scope_id, launch, limits, own_recordings, others_recordings FROM role_permissions"
+                  + " ORDER BY scope_id, role_id FOR UPDATE")
           .compose(
               found -> {
                 List<Permission> permissions = new ArrayList<>();
                 found.forEach(
                     row ->
                         permissions.add(
-                            new Permission(row.getString(0), row.getString(1), row.getString(2), row.getString(3))));
+                            new Permission(
+                                row.getString(0), row.getString(1), row.getString(2), row.getString(3),
+                                row.getString(4), row.getString(5))));
                 return replace(stored, permissions);
               });
     }
@@ -331,20 +393,21 @@ public final class ToolStore {
           .compose(x -> run("DELETE FROM user_roles"))
           .compose(x -> run("DELETE FROM roles"))
           .compose(x -> each(file.roles(), r -> run(
-              "INSERT INTO roles (id, description, view_recordings, download_recordings, manage_terminals)"
-                  + " VALUES (?, ?, ?, ?, ?)",
-              r.id(), r.description(), r.viewRecordings(), r.downloadRecordings(), r.manageTerminals())))
+              "INSERT INTO roles (id, description, manage_terminals) VALUES (?, ?, ?)",
+              r.id(), r.description(), r.manageTerminals())))
           .compose(x -> users())
           .compose(x -> run("UPDATE scopes SET retired = 1"))
           .compose(x -> each(scopes, s -> run(
-              "INSERT INTO scopes (id, kind, parent_id, name, recording_optional, retired) VALUES (?, ?, ?, ?, ?, 0)"
+              "INSERT INTO scopes (id, kind, parent_id, name, recording_optional, own_replay, retired)"
+                  + " VALUES (?, ?, ?, ?, ?, ?, 0)"
                   + " ON DUPLICATE KEY UPDATE parent_id = VALUES(parent_id), name = VALUES(name),"
-                  + " recording_optional = VALUES(recording_optional), retired = 0",
-              s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional())))
+                  + " recording_optional = VALUES(recording_optional), own_replay = VALUES(own_replay), retired = 0",
+              s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional(), s.ownReplay())))
           .compose(x -> tools())
           .compose(x -> each(Stream.concat(now.stream(), kept.stream()).toList(), p -> run(
-              "INSERT INTO role_permissions (role_id, scope_id, launch, limits) VALUES (?, ?, ?, ?)",
-              p.role(), p.scope(), p.launch(), p.limits())))
+              "INSERT INTO role_permissions (role_id, scope_id, launch, limits, own_recordings, others_recordings)"
+                  + " VALUES (?, ?, ?, ?, ?, ?)",
+              p.role(), p.scope(), p.launch(), p.limits(), p.own(), p.others())))
           .map(x -> summary(stored, active, dropped(stored, before, now, active, roles), kept));
     }
 
@@ -357,7 +420,7 @@ public final class ToolStore {
       return before.stream()
           .filter(p -> roles.contains(p.role()) && active.contains(p.scope()))
           .filter(p -> Objects.requireNonNull(stored.get(p.scope())).retired())
-          .flatMap(p -> p.dropped(byKey.get(List.of(p.role(), p.scope()))).stream())
+          .flatMap(p -> p.dropped(byKey.get(List.of(p.role(), p.scope()))))
           .toList();
     }
 
@@ -390,14 +453,14 @@ public final class ToolStore {
       List<Scope> scopes = new ArrayList<>();
       for (ImportFile.Zone zone : file.zones()) {
         String zoneId = ToolPath.zoneId(zone.id());
-        scopes.add(new Scope(zoneId, "ZONE", null, zone.name(), zone.recordingOptional()));
+        scopes.add(new Scope(zoneId, "ZONE", null, zone.name(), zone.recordingOptional(), zone.ownReplay()));
         zone.systems()
             .forEach(
-                s -> scopes.add(new Scope(ToolPath.systemId(zone.id(), s.id()), "SYSTEM", zoneId, s.name(), null)));
+                s -> scopes.add(new Scope(ToolPath.systemId(zone.id(), s.id()), "SYSTEM", zoneId, s.name(), null, null)));
       }
       for (Tool tool : file.tools()) {
         String parent = Objects.requireNonNull(file.paths().get(tool.id())).parentId();
-        scopes.add(new Scope(ToolPath.toolId(tool.id()), "TOOL", parent, tool.name(), null));
+        scopes.add(new Scope(ToolPath.toolId(tool.id()), "TOOL", parent, tool.name(), null, null));
       }
       return scopes;
     }
@@ -414,14 +477,25 @@ public final class ToolStore {
               retired.add(id);
             }
           });
+      List<String> ownReplay =
+          file.zones().stream()
+              .filter(ImportFile.Zone::ownReplay)
+              .map(zone -> ToolPath.zoneId(zone.id()))
+              .filter(
+                  id -> {
+                    StoredScope before = stored.get(id);
+                    return before != null && Boolean.FALSE.equals(before.ownReplay());
+                  })
+              .toList();
       // Of those retired earlier, it was said then
       List<String> keptNow =
-          kept.stream().filter(p -> retired.contains(p.scope())).map(Permission::named).toList();
+          kept.stream().filter(p -> retired.contains(p.scope())).flatMap(Permission::named).toList();
       return String.format(
               "%d roles, %d users, %d zones, %d tools (%d new or changed), %d permissions",
               file.roles().size(), file.users().size(), file.zones().size(), file.tools().size(), changedTools,
               file.permissions().size())
           + named("Dropped permissions of what's back, as the file doesn't have them", dropped)
+          + named("All users may now replay their own recordings, also earlier ones, in", ownReplay)
           + named("Retired", retired)
           + named("Back again", back)
           + named("Kept permissions of what's retired", keptNow);

@@ -18,14 +18,10 @@ CREATE TABLE users (
 ) ENGINE = InnoDB;
 
 CREATE TABLE roles (
-  id                   VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
-  description          VARCHAR(255) CHARACTER SET utf8mb4 NULL,
-  -- May view everyone's recordings, not only their own
-  view_recordings      BOOLEAN      NOT NULL,
-  -- May download the recordings they may view
-  download_recordings  BOOLEAN      NOT NULL,
+  id                VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+  description       VARCHAR(255) CHARACTER SET utf8mb4 NULL,
   -- May terminate everyone's terminals, not only their own
-  manage_terminals     BOOLEAN      NOT NULL
+  manage_terminals  BOOLEAN      NOT NULL
 ) ENGINE = InnoDB;
 
 CREATE TABLE user_roles (
@@ -50,6 +46,8 @@ CREATE TABLE scopes (
   retired             BOOLEAN      NOT NULL,
   -- Whether the zone may have tools that don't have to be recorded. NULL for the others
   recording_optional  BOOLEAN      NULL,
+  -- Whether all users may replay their own recordings of the zone's tools, without a role for it. NULL for the others
+  own_replay          BOOLEAN      NULL,
   FOREIGN KEY (parent_id) REFERENCES scopes (id)
 ) ENGINE = InnoDB;
 
@@ -69,12 +67,15 @@ CREATE TABLE tools (
 -- What roles allow. NULL is inherited: by a tool from its system or zone, and by a system from its zone.
 -- Rows for scopes that are retired stay, as their history does
 CREATE TABLE role_permissions (
-  role_id   VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  scope_id  VARCHAR(136) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  role_id            VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  scope_id           VARCHAR(136) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   -- ALLOW or NONE, which only takes away what this role would inherit
-  launch    VARCHAR(8)   CHARACTER SET ascii COLLATE ascii_bin NULL,
+  launch             VARCHAR(8)   CHARACTER SET ascii COLLATE ascii_bin NULL,
   -- With ALLOW for a tool: narrower limits by parameter name, as JSON. NULL if there are none
-  limits    TEXT         CHARACTER SET utf8mb4 NULL,
+  limits             TEXT         CHARACTER SET utf8mb4 NULL,
+  -- NONE, REPLAY or DOWNLOAD, of the users' own recordings and those of others. NONE is like that of launch
+  own_recordings     VARCHAR(8)   CHARACTER SET ascii COLLATE ascii_bin NULL,
+  others_recordings  VARCHAR(8)   CHARACTER SET ascii COLLATE ascii_bin NULL,
   PRIMARY KEY (role_id, scope_id),
   FOREIGN KEY (role_id) REFERENCES roles (id),
   FOREIGN KEY (scope_id) REFERENCES scopes (id)
@@ -178,4 +179,4 @@ CREATE TABLE audit_events (
 ) ENGINE = InnoDB;
 
 -- As in com.terminalia.db.Database
-INSERT INTO schema_version (version) VALUES (2);
+INSERT INTO schema_version (version) VALUES (3);

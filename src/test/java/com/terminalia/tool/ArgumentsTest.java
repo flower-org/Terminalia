@@ -75,7 +75,7 @@ class ArgumentsTest {
   /** With the permission of that number, or all. */
   private static ToolAccess access(String yaml, int... permissions) {
     ImportFile file = ImportFile.parse(yaml);
-    var limits = file.permissions().stream().map(p -> Objects.requireNonNull(p.launch().limits())).toList();
+    var limits = file.permissions().stream().map(p -> Objects.requireNonNull(Objects.requireNonNull(p.launch()).limits())).toList();
     return new ToolAccess(
         file.tools().get(0), 1, PATH, true,
         permissions.length == 0 ? limits : Arrays.stream(permissions).mapToObj(limits::get).toList());

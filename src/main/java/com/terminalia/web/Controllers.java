@@ -12,6 +12,7 @@ import com.terminalia.api.model.Place;
 import com.terminalia.api.model.PreviewArgument;
 import com.terminalia.api.model.PreviewRequest;
 import com.terminalia.api.model.Recording;
+import com.terminalia.api.model.RecordingAction;
 import com.terminalia.api.model.RecordingPage;
 import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.Terminal;
@@ -31,6 +32,7 @@ import com.terminalia.db.ToolStore;
 import com.terminalia.recording.RecordingReads;
 import com.terminalia.security.AppUser;
 import com.terminalia.terminal.TerminalManager;
+import com.terminalia.tool.Access;
 import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Masker;
@@ -52,6 +54,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
@@ -72,6 +76,8 @@ import org.springframework.web.context.request.async.WebAsyncUtils;
  */
 @RestController
 public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, RecordingsApi {
+  private static final Logger LOGGER = LogManager.getLogger(Controllers.class);
+
   private final ToolStore tools;
   private final TerminalStore store;
   private final TerminalManager manager;
@@ -111,8 +117,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
                 user.user().id(),
                 user.user().displayName(),
                 new ArrayList<>(user.user().roles()),
-                user.certExpiresAt().atOffset(ZoneOffset.UTC),
-                user.user().downloadRecordings())));
+                user.certExpiresAt().atOffset(ZoneOffset.UTC))));
   }
 
   @Override
@@ -258,40 +263,84 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
   @Override
   public CompletableFuture<ResponseEntity<Terminal>> createTerminal(CreateTerminalRequest body) {
     Map<String, Object> params = body.getParams();
+    String user = user().user().id();
     return manager
         .launch(
             launcher(), body.getToolId(), params == null ? Map.of() : params, body.getSize().getCols(),
             body.getSize().getRows())
+        .thenCompose(t -> visible(user, t))
         .thenApply(
-            t -> ResponseEntity.created(URI.create("/api/v1/terminals/" + t.id())).body(terminal(t)));
+            t -> ResponseEntity.created(URI.create("/api/v1/terminals/" + t.getId())).body(t));
   }
 
   @Override
   public CompletableFuture<ResponseEntity<Terminal>> getTerminal(UUID terminalId) {
-    return manager.get(launcher(), terminalId.toString()).thenApply(t -> ResponseEntity.ok(terminal(t)));
+    String user = user().user().id();
+    return manager
+        .get(launcher(), terminalId.toString())
+        .thenCompose(t -> visible(user, t))
+        .thenApply(ResponseEntity::ok);
   }
 
   @Override
   public CompletableFuture<ResponseEntity<Terminal>> terminateTerminal(UUID terminalId) {
+    String user = user().user().id();
     return manager
         .terminate(launcher(), terminalId.toString())
-        .thenApply(t -> ResponseEntity.accepted().body(terminal(t)));
+        .thenCompose(t -> visible(user, t))
+        .thenApply(t -> ResponseEntity.accepted().body(t));
   }
 
   @Override
   public CompletableFuture<ResponseEntity<TerminalPage>> listTerminals(
       @Nullable List<TerminalState> state, @Nullable String cursor, Integer limit) {
+    String user = user().user().id();
     return manager
         .list(launcher(), state == null ? Set.of() : Set.copyOf(state), Page.Cursor.parse(cursor), limit)
-        .thenApply(
-            page -> {
-              TerminalPage result = new TerminalPage(page.items().stream().map(Controllers::terminal).toList());
-              result.setNextCursor(page.next());
-              return ResponseEntity.ok(result);
-            });
+        .thenCompose(
+            page ->
+                visible(user, page.items())
+                    .thenApply(
+                        items -> {
+                          TerminalPage result = new TerminalPage(items);
+                          result.setNextCursor(page.next());
+                          return ResponseEntity.ok(result);
+                        }));
   }
 
-  private static Terminal terminal(TerminalRow row) {
+  private CompletableFuture<Terminal> visible(String user, TerminalRow terminal) {
+    return visible(user, List.of(terminal)).thenApply(found -> found.get(0));
+  }
+
+  /** Their recordings only if the user may replay them. */
+  private CompletableFuture<List<Terminal>> visible(String user, List<TerminalRow> terminals) {
+    if (terminals.stream().allMatch(t -> t.recordingId() == null)) {
+      return CompletableFuture.completedFuture(terminals.stream().map(t -> terminal(t, false)).toList());
+    }
+    return tools
+        .recordingAccess(user)
+        .exceptionally(
+            e -> {
+              // What was asked for is done, and shouldn't seem to have failed
+              LOGGER.warn("Can't tell whether the recordings of terminals may be replayed, so they're left out", e);
+              return new Access();
+            })
+        .thenApply(
+            access ->
+                terminals.stream()
+                    .map(t -> terminal(t, level(access, user, t.userId(), t.toolId(), t.path()) != Access.Level.NONE))
+                    .toList());
+  }
+
+  private static Access.Level level(Access access, String user, String owner, String toolId, ToolPath path) {
+    return access.recordings(owner.equals(user), toolId, path.parentId());
+  }
+
+  private static Access.Level level(Access access, String user, RecordingRow row) {
+    return level(access, user, row.userId(), row.toolId(), row.path());
+  }
+
+  private static Terminal terminal(TerminalRow row, boolean withRecording) {
     Terminal result =
         new Terminal(
             UUID.fromString(row.id()), row.toolId(), row.toolName(), zone(row.path()), row.state(),
@@ -302,7 +351,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     result.setExitCode(row.exitCode());
     result.setTerminationReason(row.reason());
     String recordingId = row.recordingId();
-    result.setRecordingId(recordingId == null ? null : UUID.fromString(recordingId));
+    result.setRecordingId(recordingId == null || !withRecording ? null : UUID.fromString(recordingId));
     result.setRecorded(row.recorded());
     return result;
   }
@@ -315,33 +364,32 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
       @Nullable OffsetDateTime startedBefore,
       @Nullable String cursor,
       Integer limit) {
-    AppUser user = user();
-    String own = user.user().id();
-    if (!user.user().viewRecordings() && userId != null && !userId.equals(own)) {
-      return CompletableFuture.completedFuture(ResponseEntity.ok(new RecordingPage(List.of())));
-    }
-    return store
-        .recordings(
-            user.user().viewRecordings() ? userId : own,
-            toolId,
-            startedAfter == null ? null : Database.utc(startedAfter.toInstant()),
-            startedBefore == null ? null : Database.utc(startedBefore.toInstant()),
-            Page.Cursor.parse(cursor),
-            limit)
-        .thenApply(
-            page -> {
-              RecordingPage result = new RecordingPage(page.items().stream().map(Controllers::recording).toList());
-              result.setNextCursor(page.next());
-              return ResponseEntity.ok(result);
-            });
+    String own = user().user().id();
+    LocalDateTime from = startedAfter == null ? null : Database.utc(startedAfter.toInstant());
+    LocalDateTime before = startedBefore == null ? null : Database.utc(startedBefore.toInstant());
+    Page.Cursor after = Page.Cursor.parse(cursor);
+    return tools
+        .recordingAccess(own)
+        .thenCompose(
+            access ->
+                store
+                    .recordings(own, access, userId, toolId, from, before, after, limit)
+                    .thenApply(
+                        page -> {
+                          RecordingPage result =
+                              new RecordingPage(
+                                  page.items().stream().map(row -> recording(row, level(access, own, row))).toList());
+                          result.setNextCursor(page.next());
+                          return ResponseEntity.ok(result);
+                        }));
   }
 
-  private static Recording recording(RecordingRow row) {
+  private static Recording recording(RecordingRow row, Access.Level level) {
     Recording result =
         new Recording(
             UUID.fromString(row.id()), UUID.fromString(row.terminalId()), row.toolId(), row.toolName(),
             zone(row.path()), row.userId(), row.state(), Database.utc(row.startedAt()),
-            row.inputRecorded(), Database.utc(row.expiresAt()));
+            row.inputRecorded(), Database.utc(row.expiresAt()), actions(level));
     result.setSystem(system(row.path()));
     result.setProblem(row.problem());
     result.setSizeBytes(row.sizeBytes());
@@ -349,19 +397,45 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     return result;
   }
 
-  private static boolean mayView(AppUser user, RecordingRow recording) {
-    return user.user().viewRecordings() || recording.userId().equals(user.user().id());
+  private static List<RecordingAction> actions(Access.Level level) {
+    return switch (level) {
+      case NONE -> List.of();
+      case REPLAY -> List.of(RecordingAction.REPLAY);
+      case DOWNLOAD -> List.of(RecordingAction.REPLAY, RecordingAction.DOWNLOAD);
+    };
+  }
+
+  /**
+   * The recording, and what the user may do with it: at least replay it. Otherwise it's as if it didn't exist. That's
+   * all the user is told, but the audit log has what it was about.
+   */
+  private CompletableFuture<Map.Entry<RecordingRow, Access.Level>> permitted(
+      String id, String user, Audit.Actor actor, Audit.Type purpose) {
+    return tools
+        .recordingAccess(user)
+        .thenCombine(
+            store.recording(id),
+            (access, found) -> {
+              RecordingRow row = found.orElse(null);
+              Access.Level level = row == null ? Access.Level.NONE : level(access, user, row);
+              if (row == null || level == Access.Level.NONE) {
+                audit.record(
+                    new Audit.Event(
+                        purpose, Audit.Outcome.DENIED, actor, row == null ? null : row.terminalId(),
+                        row == null ? null : row.toolId(), id));
+                throw ApiException.notFound();
+              }
+              return Map.entry(row, level);
+            });
   }
 
   @Override
   public CompletableFuture<ResponseEntity<Recording>> getRecording(UUID recordingId) {
     AppUser user = user();
-    return store
-        .recording(recordingId.toString())
-        .thenApply(
-            found ->
-                ResponseEntity.ok(
-                    recording(found.filter(row -> mayView(user, row)).orElseThrow(ApiException::notFound))));
+    // The page asks for this first. If it's refused, so is the view, which would be audited with the content
+    return permitted(
+            recordingId.toString(), user.user().id(), user.actor(request.getRemoteAddr()), Audit.Type.VIEW_RECORDING)
+        .thenApply(found -> ResponseEntity.ok(recording(found.getKey(), found.getValue())));
   }
 
   @Override
@@ -402,24 +476,15 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     Audit.Actor actor = user.actor(request.getRemoteAddr());
     String id = recordingId.toString();
     RecordingReads.Read read = readForRequest();
-    return store
-        .recording(id)
+    return permitted(id, user.user().id(), actor, purpose)
         .thenCompose(
             found -> {
-              RecordingRow row = found.orElse(null);
-              if (row == null || !mayView(user, row)) {
-                // The user is told the same in both cases, but the audit log has what it was about
-                audit.record(
-                    new Audit.Event(
-                        purpose, Audit.Outcome.DENIED, actor, row == null ? null : row.terminalId(),
-                        row == null ? null : row.toolId(), id));
-                throw ApiException.notFound();
-              }
+              RecordingRow row = found.getKey();
               boolean download = purpose == Audit.Type.DOWNLOAD_RECORDING;
-              if (download && !user.user().downloadRecordings()) {
+              if (download && found.getValue() != Access.Level.DOWNLOAD) {
                 audit.record(
                     new Audit.Event(purpose, Audit.Outcome.DENIED, actor, row.terminalId(), row.toolId(), id));
-                throw ApiException.denied("You have no permission to download recordings");
+                throw ApiException.denied("You have no permission to download this recording");
               }
               if (row.state() == RecordingState.UNREADABLE) {
                 throw new ApiException(HttpStatus.CONFLICT, "unreadable", "The recording can't be read at the moment");

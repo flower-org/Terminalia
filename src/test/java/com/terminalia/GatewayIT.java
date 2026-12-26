@@ -125,10 +125,10 @@ class GatewayIT {
             - { launch: allow, tool: silent }
             - { launch: allow, tool: marker }
         admin:
-          viewRecordings: true
-          downloadRecordings: true
           manageTerminals: true
           access:
+            - { zone: general, ownRecordings: download, othersRecordings: download }
+            - { zone: service-a, ownRecordings: download, othersRecordings: download }
             - { launch: allow, tool: secret }
       users:
         - { certIdentity: alice@example.com, displayName: Alice, roles: [staff, admin] }
@@ -580,8 +580,7 @@ class GatewayIT {
     String without =
         tools
             .replaceAll("(?m)^ *hidden: .*\n", "")
-            .replaceAll("access:\\s+- .*tool: secret }", "access: []")
-            .replaceAll("(?m)^.*id: secret.*\n", "");
+            .replaceAll("(?m)^.*(id|tool): secret.*\n", "");
     assertFalse(without.contains("vault") || without.contains(": secret"), without);
     try {
       String summary = importTools(without);
@@ -888,13 +887,13 @@ class GatewayIT {
 
   @Test
   void downloadsOnlyWithPermission() throws Exception {
-    assertTrue(get(alice, "/me").get("downloadRecordings").asBoolean());
-    assertFalse(get(bob, "/me").get("downloadRecordings").asBoolean());
     String his = launch(bob, "casual", "{}");
     awaitRecording(his, "COMPLETE");
     String recording = recordingOf(his);
     String path = "/api/v1/recordings/" + recording;
 
+    assertEquals("REPLAY", actions(get(bob, "/recordings/" + recording)));
+    assertEquals("REPLAY DOWNLOAD", actions(get(alice, "/recordings/" + recording)));
     // He can view it, as it's his own
     assertEquals(403, send(bob, "GET", path + "/download", null, false).statusCode());
     String viewed = send(bob, "GET", path + "/content", null, false).body();
@@ -1253,6 +1252,349 @@ class GatewayIT {
     } finally {
       importTools(tools);
     }
+  }
+
+  /** Bob's role in the design's acceptance cases. Alice launches everything there. */
+  private static final String REVIEWERS =
+      """
+      roles:
+        support:
+          access:
+            - { zone: a, launch: allow, ownRecordings: download, othersRecordings: none }
+            - { zone: a, system: a3, launch: none, ownRecordings: replay }
+            - { tool: a-verify, launch: allow, limits: { database: [reporting] } }
+            - { zone: b, launch: none, ownRecordings: replay, othersRecordings: none }
+            - { zone: b, system: b5, launch: allow, othersRecordings: replay }
+            - { tool: b-restore, launch: none, othersRecordings: none }
+        operators:
+          access:
+            - { zone: a, launch: allow }
+            - { zone: b, launch: allow }
+            - { zone: c, launch: allow }
+      """;
+
+  private static String withReviewers(String reviewers) {
+    return withSupport(reviewers)
+        .replace("displayName: Alice, roles: [staff, admin]", "displayName: Alice, roles: [staff, admin, operators]");
+  }
+
+  /** The id of the recording. */
+  private static String record(HttpClient user, String tool, String params) throws Exception {
+    String terminal = launch(user, tool, params);
+    awaitRecording(terminal, "COMPLETE");
+    return recordingOf(terminal);
+  }
+
+  /** What the user may do with it, according to every request there is. */
+  private static String actions(HttpClient user, String recording) throws Exception {
+    String path = "/api/v1/recordings/" + recording;
+    HttpResponse<String> response = send(user, "GET", path, null, false);
+    String actions = response.statusCode() == 404 ? "none" : actions(Json.MAPPER.readTree(response.body()));
+    String listed = "none";
+    for (JsonNode each : get(user, "/recordings?limit=100").get("items")) {
+      listed = each.get("id").asString().equals(recording) ? actions(each) : listed;
+    }
+    assertEquals(actions, listed);
+    int replay = send(user, "GET", path + "/content", null, false).statusCode();
+    int download = send(user, "GET", path + "/download", null, false).statusCode();
+    assertEquals(actions.equals("none") ? 404 : 200, replay);
+    assertEquals(actions.equals("none") ? 404 : actions.contains("DOWNLOAD") ? 200 : 403, download);
+    // The terminal's response has the recording only if it may be replayed, but always says that there is one
+    String terminal = strings("SELECT terminal_id FROM recordings WHERE id = ?", recording).get(0);
+    HttpResponse<String> its = send(user, "GET", "/api/v1/terminals/" + terminal, null, false);
+    if (its.statusCode() == 200) {
+      JsonNode found = Json.MAPPER.readTree(its.body());
+      assertEquals(!actions.equals("none"), found.hasNonNull("recordingId"), its.body());
+      assertTrue(found.get("recorded").asBoolean());
+    }
+    return actions;
+  }
+
+  private static String actions(JsonNode recording) {
+    List<String> actions = new ArrayList<>();
+    recording.get("actions").forEach(action -> actions.add(action.asString()));
+    return String.join(" ", actions);
+  }
+
+  @Test
+  void rolesDecideAboutEachRecording() throws Exception {
+    try {
+      importTools(withReviewers(REVIEWERS));
+      // Bob's own
+      assertEquals("REPLAY DOWNLOAD", actions(bob, record(bob, "a-status", "{}")));
+      assertEquals("REPLAY", actions(bob, record(bob, "a-verify", "{\"database\":\"reporting\"}")));
+      // His colleague's
+      Map<String, String> hers = new java.util.TreeMap<>();
+      for (String tool : List.of("a-status", "a-other", "b-direct", "b-report", "b-restore", "c-tool")) {
+        hers.put(tool, record(alice, tool, "{}"));
+        assertEquals("REPLAY", actions(alice, hers.get(tool)), "only as it's her own");
+      }
+      hers.forEach((tool, id) -> assertActions(tool.equals("b-report") ? "REPLAY" : "none", id));
+
+      // Tools move, but not what was recorded before
+      importTools(
+          withReviewers(REVIEWERS).replace("b-restore, zone: b, system: b5", "b-restore, zone: b, system: b6")
+              .replace("b-report, zone: b, system: b5", "b-report, zone: b, system: b6"));
+      hers.forEach((tool, id) -> assertActions(tool.equals("b-report") ? "REPLAY" : "none", id));
+      assertActions("none", record(alice, "b-report", "{}"));
+      // An exception for the tool goes with it
+      String exception = "- { tool: b-restore, launch: none, othersRecordings: none }";
+      importTools(
+          withReviewers(REVIEWERS.replace(exception, "- { tool: b-restore, othersRecordings: download }"))
+              .replace("b-restore, zone: b, system: b5", "b-restore, zone: b, system: b6"));
+      assertActions("REPLAY DOWNLOAD", hers.get("b-restore"));
+      assertActions("REPLAY DOWNLOAD", record(alice, "b-restore", "{}"));
+
+      // The next request has the new rights, and a running terminal isn't theirs to give
+      importTools(withReviewers(REVIEWERS.replace("system: b5, launch: allow, othersRecordings: replay", "system: b5, launch: allow")));
+      hers.values().forEach(id -> assertActions("none", id));
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  private static void assertActions(String expected, String recording) {
+    try {
+      assertEquals(expected, actions(bob, recording), recording);
+    } catch (Exception e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  @Test
+  void aZoneCanRequireRolesForOwnRecordings() throws Exception {
+    try {
+      String without = withReviewers(REVIEWERS).replace("c: { name: Zone C,", "c: { name: Zone C, ownReplay: false,");
+      importTools(without);
+      String hers = record(alice, "c-tool", "{}");
+      assertEquals("none", actions(alice, hers));
+      assertEquals("REPLAY", actions(alice, record(alice, "b-direct", "{}")));
+      // Every import that turns it on says so, also for a zone that was retired, as it's for earlier recordings too
+      String now = "All users may now replay their own recordings, also earlier ones, in: zone:c";
+      assertFalse(importTools(without).contains("All users"));
+      assertTrue(importTools(withReviewers(REVIEWERS)).endsWith(now));
+      assertFalse(importTools(withReviewers(REVIEWERS)).contains("All users"));
+      importTools(without);
+      importTools(tools);
+      String summary = importTools(withReviewers(REVIEWERS));
+      assertTrue(summary.contains(now + ". Back again: "), summary);
+      assertEquals(
+          List.of(summary),
+          strings("SELECT details FROM audit_events WHERE event_type = 'IMPORT' ORDER BY occurred_at DESC LIMIT 1"));
+      importTools(without);
+      assertEquals("none", actions(alice, hers));
+      // By a role, also one that gives only that
+      importTools(without.replace("- { zone: c, launch: allow }", "- { zone: c, launch: allow, ownRecordings: download }"));
+      assertEquals("REPLAY DOWNLOAD", actions(alice, hers));
+      // Without the setting, all may, and no role can take it away
+      importTools(
+          withReviewers(REVIEWERS).replace("- { zone: c, launch: allow }", "- { zone: c, launch: allow, ownRecordings: none }"));
+      assertEquals("REPLAY", actions(alice, hers));
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  @Test
+  void keepsRightsToRecordingsOfWhatIsRetired() throws Exception {
+    String exception = "support on tool:b-restore (launch: none, othersRecordings: none)";
+    String retired = withReviewers(REVIEWERS).replaceAll("(?m)^.*(id|tool): b-restore.*\n", "");
+    try {
+      importTools(withReviewers(REVIEWERS));
+      String restore = record(alice, "b-restore", "{}");
+      String report = record(alice, "b-report", "{}");
+      assertActions("none", restore);
+      String summary = importTools(retired);
+      assertTrue(summary.endsWith("Kept permissions of what's retired: " + exception), summary);
+      importTools(retired);
+      assertActions("none", restore);
+      importTools(withReviewers(REVIEWERS));
+      assertActions("none", restore);
+
+      // Without the exception, it inherits again, and the summary says which
+      importTools(retired);
+      summary =
+          importTools(
+              withReviewers(REVIEWERS.replace("tool: b-restore, launch: none, othersRecordings: none", "tool: b-restore, launch: none")));
+      assertTrue(summary.contains("support on tool:b-restore (othersRecordings: none). "), summary);
+      assertActions("REPLAY", restore);
+
+      // What's recorded can still be replayed when its tool, system and zone are gone
+      importTools(
+          withReviewers(REVIEWERS.replaceAll("(?m)^.*(zone: b|tool: b-).*\n", ""))
+              .replaceAll("(?m)^ *(b: |- \\{ id: b-).*\n", ""));
+      assertActions("REPLAY", report);
+      assertEquals("REPLAY", actions(alice, report));
+
+      // But a role that's removed takes its rights along
+      importTools(tools);
+      assertActions("none", report);
+      importTools(withReviewers("roles:\n  support: { access: [{ zone: b, launch: allow }] }\n  operators:\n"));
+      assertActions("none", report);
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** Nobody can replay what a setting would have hidden if it could be read. */
+  @Test
+  void anInvalidRecordingLevelAllowsNothing() throws Exception {
+    try {
+      importTools(withReviewers(REVIEWERS));
+      String report = record(alice, "b-report", "{}");
+      String restore = record(alice, "b-restore", "{}");
+      for (String level : List.of("maybe", "", "replay")) {
+        strings("UPDATE role_permissions SET others_recordings = ? WHERE scope_id = 'tool:b-restore'", level);
+        assertActions("none", restore);
+        assertActions("REPLAY", report);
+      }
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** Its owner, tool or path, which decide who may see it, was changed in the database. The terminal has them too. */
+  @Test
+  void aRecordingThatDoesntAgreeWithItsTerminalIsHidden() throws Exception {
+    String bobId = get(bob, "/me").get("id").asString();
+    try {
+      importTools(withReviewers(REVIEWERS));
+      String hers = record(alice, "b-direct", "{}");
+      String his = record(bob, "a-status", "{}");
+      assertActions("none", hers);
+      assertActions("REPLAY DOWNLOAD", his);
+      String stored = "SELECT CONCAT_WS(' ', user_id, tool_id, parent_id) FROM recordings WHERE id = ?";
+      for (String change :
+          List.of(
+              "parent_id = 'system:b/b5'", "parent_id = 'system:b/b5', tool_id = 'b-report'", "user_id = '" + bobId + "'",
+              "parent_id = 'tool:b-report'")) {
+        List<String> before = strings(stored, hers);
+        strings("UPDATE recordings SET " + change + " WHERE id = ?", hers);
+        assertNotEquals(before, strings(stored, hers));
+        assertActions("none", hers);
+        assertEquals("none", actions(alice, hers), change);
+        // The others are still there
+        assertActions("REPLAY DOWNLOAD", his);
+        strings(
+            "UPDATE recordings r JOIN terminals t ON t.id = r.terminal_id SET r.user_id = t.user_id, r.tool_id = t.tool_id,"
+                + " r.parent_id = t.parent_id WHERE r.id = ?",
+            hers);
+        assertEquals("REPLAY", actions(alice, hers));
+      }
+      // Damaged in the same way in both
+      for (String table : List.of("recordings", "terminals")) {
+        strings(
+            "UPDATE " + table + " SET parent_id = 'tool:b-direct' WHERE id = (SELECT * FROM (SELECT "
+                + (table.equals("recordings") ? "id" : "terminal_id") + " FROM recordings WHERE id = ?) x)",
+            hers);
+      }
+      for (String what : List.of("", "/content", "/download")) {
+        assertEquals(404, send(alice, "GET", "/api/v1/recordings/" + hers + what, null, false).statusCode());
+      }
+      assertFalse(get(alice, "/recordings?limit=100").toString().contains(hers));
+      strings("UPDATE terminals SET parent_id = 'zone:b' WHERE id = (SELECT terminal_id FROM recordings WHERE id = ?)", hers);
+      String audited = "SELECT DISTINCT outcome FROM audit_events WHERE details = ? AND occurred_at >= ALL"
+          + " (SELECT occurred_at FROM audit_events WHERE details = ?)";
+      await("it's audited", () -> strings(audited, hers, hers).equals(List.of("DENIED")));
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** Before the hourly clean-up deletes it, which could also fail for a while. */
+  @Test
+  void anExpiredRecordingIsHidden() throws Exception {
+    String his = record(bob, "casual", "{}");
+    assertActions("REPLAY", his);
+    strings("UPDATE recordings SET expires_at = '2020-01-01' WHERE id = ?", his);
+    assertEquals(1, strings(FINISHED, his).size());
+    // That checks the terminal too: it still says that it was recorded
+    assertActions("none", his);
+    assertEquals("none", actions(alice, his));
+    strings("UPDATE recordings SET expires_at = '2999-01-01' WHERE id = ?", his);
+    assertActions("REPLAY", his);
+
+    // Also while it's still running
+    String running = launch(bob, "cat", "{}");
+    String recording = recordingOf(running);
+    assertTrue(get(bob, "/terminals/" + running).hasNonNull("recordingId"));
+    strings("UPDATE recordings SET expires_at = '2020-01-01' WHERE id = ?", recording);
+    JsonNode terminal = get(bob, "/terminals/" + running);
+    assertFalse(terminal.hasNonNull("recordingId"));
+    assertTrue(terminal.get("recorded").asBoolean());
+    terminate(bob, running);
+  }
+
+  @Test
+  void pagesOfRecordingsAreFull() throws Exception {
+    List<String> copies = new ArrayList<>();
+    try {
+      importTools(withReviewers(REVIEWERS));
+      List<String> sources = List.of(record(alice, "b-report", "{}"), record(alice, "b-restore", "{}"), record(bob, "b-report", "{}"));
+      // Hidden ones between those that aren't, some of them at the same time
+      List<String> visible = new ArrayList<>();
+      for (int i = 0; i < 60; i++) {
+        String id = java.util.UUID.randomUUID().toString();
+        String source = sources.get(i % 4 == 3 ? 2 : i % 4 == 0 ? 0 : 1);
+        String at = "2020-01-01 00:00:" + String.format("%02d", i / 8);
+        strings(
+            "INSERT INTO terminals SELECT ?, user_id, tool_id, parent_id, zone_name, system_name, tool_name, tool_version,"
+                + " backend, host, command, state, termination_reason, exit_code, recording_required, recorded, ?, ended_at"
+                + " FROM terminals WHERE id = (SELECT terminal_id FROM recordings WHERE id = ?)",
+            id, java.time.LocalDateTime.parse(at.replace(' ', 'T')), source);
+        strings(
+            "INSERT INTO recordings (id, user_id, tool_id, parent_id, terminal_id, input_recorded, state, size_bytes,"
+                + " duration_millis, started_at, expires_at) SELECT ?, user_id, tool_id, parent_id, ?, 0, state, size_bytes,"
+                + " duration_millis, ?, expires_at FROM recordings WHERE id = ?",
+            id, id, java.time.LocalDateTime.parse(at.replace(' ', 'T')), source);
+        copies.add(id);
+        if (!source.equals(sources.get(1))) {
+          visible.add(at + " " + id);
+        }
+      }
+      visible.sort(java.util.Comparator.reverseOrder());
+      List<String> expected = visible.stream().map(v -> v.substring(20)).toList();
+      String his = get(bob, "/me").get("id").asString();
+      String her = get(alice, "/me").get("id").asString();
+      assertEquals(expected, pages("", 7));
+      assertEquals(expected, pages("&toolId=b-report", 10));
+      assertEquals(List.of(), pages("&toolId=b-restore", 10));
+      List<String> own = strings("SELECT id FROM recordings WHERE user_id = ? AND started_at < '2021-01-01'", his);
+      assertEquals(expected.stream().filter(own::contains).toList(), pages("&userId=" + his, 4));
+      assertEquals(expected.stream().filter(id -> !own.contains(id)).toList(), pages("&userId=" + her, 5));
+      assertEquals(List.of(), pages("&userId=nobody", 5));
+    } finally {
+      for (String id : copies) {
+        strings("DELETE FROM recordings WHERE id = ?", id);
+        strings("DELETE FROM terminals WHERE id = ?", id);
+      }
+      importTools(tools);
+    }
+  }
+
+  /** What Bob sees of 2020, page by page. Each but the last is full, and the last one says so. */
+  private static List<String> pages(String query, int size) throws Exception {
+    List<String> found = new ArrayList<>();
+    String cursor = "";
+    while (true) {
+      JsonNode page = get(bob, "/recordings?limit=" + size + "&startedBefore=2021-01-01T00:00:00Z" + query + cursor);
+      page.get("items").forEach(each -> found.add(each.get("id").asString()));
+      if (!page.hasNonNull("nextCursor")) {
+        assertTrue(page.get("items").size() > 0 || found.isEmpty(), "an empty page after the last one");
+        return found;
+      }
+      assertEquals(size, page.get("items").size());
+      cursor = "&cursor=" + page.get("nextCursor").asString();
+    }
+  }
+
+  /** Also by the request for its details, with which the page starts. */
+  @Test
+  void auditsRefusedViews() throws Exception {
+    String hers = record(alice, "casual", "{}");
+    assertEquals(404, send(bob, "GET", "/api/v1/recordings/" + hers, null, false).statusCode());
+    String audited = "SELECT CONCAT(event_type, ' ', outcome, ' ', tool_id) FROM audit_events WHERE details = ?";
+    await("it's audited", () -> strings(audited, hers).equals(List.of("VIEW_RECORDING DENIED casual")));
   }
 
   private static HttpResponse<String> preview(HttpClient client, String tool, String params) throws Exception {
@@ -1824,7 +2166,7 @@ class GatewayIT {
           strings("UPDATE recordings SET expires_at = '2000-01-01' WHERE id = ?", id);
           manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
           assertFalse(Files.exists(recordings.resolve(id + ".cast.enc")));
-          assertTrue(store.recording(id).get(10, TimeUnit.SECONDS).isEmpty());
+          assertEquals(List.of(), strings(FINISHED, id));
         });
   }
 
@@ -1836,7 +2178,7 @@ class GatewayIT {
         "never",
         (manager, user, store) -> {
           String id = manager.launch(user, "leaky", Map.of(), 80, 24).get(10, TimeUnit.SECONDS).recordingId();
-          await("it's recorded", () -> store.recording(id).join().orElseThrow().sizeBytes() != null);
+          await("it's recorded", () -> strings(FINISHED, id).size() == 1);
           strings("UPDATE recordings SET expires_at = '2000-01-01' WHERE id = ?", id);
           Path file = directory.resolve(id + ".cast.enc");
 
@@ -1845,7 +2187,7 @@ class GatewayIT {
           try {
             Files.createDirectory(directory);
             manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
-            assertTrue(store.recording(id).get(10, TimeUnit.SECONDS).isPresent());
+            assertEquals(1, strings(FINISHED, id).size());
             Files.delete(directory);
           } finally {
             Files.move(away, directory);
@@ -1854,7 +2196,7 @@ class GatewayIT {
 
           manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
           assertFalse(Files.exists(file));
-          assertTrue(store.recording(id).get(10, TimeUnit.SECONDS).isEmpty());
+          assertEquals(List.of(), strings(FINISHED, id));
         });
   }
 
@@ -1887,12 +2229,12 @@ class GatewayIT {
         var launches = List.of(manager.launch(user, "leaky", Map.of(), 80, 24), manager.launch(user, "leaky", Map.of(), 80, 24));
         for (var launch : launches) {
           String recording = launch.get(10, TimeUnit.SECONDS).recordingId();
-          await("it's recorded", () -> store.recording(recording).join().orElseThrow().sizeBytes() != null);
+          await("it's recorded", () -> strings(FINISHED, recording).size() == 1);
         }
         manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
         for (var launch : launches) {
           String recording = launch.join().recordingId();
-          assertTrue(store.recording(recording).get(10, TimeUnit.SECONDS).isEmpty());
+          assertEquals(List.of(), strings(FINISHED, recording));
           assertThrows(IOException.class, () -> recordings.read(recording, 100));
         }
       }
@@ -1983,6 +2325,9 @@ class GatewayIT {
             })
         .join();
   }
+
+  /** The recording's row, also if it has expired. */
+  private static final String FINISHED = "SELECT id FROM recordings WHERE id = ? AND size_bytes IS NOT NULL";
 
   private static String recordingOf(String terminal) {
     return strings("SELECT id FROM recordings WHERE terminal_id = ?", terminal).get(0);
@@ -2367,7 +2712,7 @@ class GatewayIT {
       var held =
           other.transaction(
               c ->
-                  c.query("INSERT INTO roles VALUES ('held', NULL, 0, 0, 0)").execute()
+                  c.query("INSERT INTO roles VALUES ('held', NULL, 0)").execute()
                       .compose(
                           x -> {
                             holding.countDown();
@@ -2469,12 +2814,12 @@ class GatewayIT {
     strings("UPDATE schema_version SET version = version + 1000");
     try {
       for (boolean create : new boolean[] {false, true}) {
-        assertTrue(refused(database, create).contains("has version 1002 of the tables"));
+        assertTrue(refused(database, create).contains("has version 1003 of the tables"));
       }
       Path output = directory.resolve("refused.log");
       assertEquals(1, runGateway(output));
       String said = Files.readString(output);
-      assertTrue(said.contains("has version 1002 of the tables"), said);
+      assertTrue(said.contains("has version 1003 of the tables"), said);
       assertEquals(claim, strings(claimed));
     } finally {
       strings("UPDATE schema_version SET version = version - 1000");

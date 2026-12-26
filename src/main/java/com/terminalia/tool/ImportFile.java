@@ -56,17 +56,23 @@ public record ImportFile(
   public record Role(
       String id,
       @Nullable String description,
-      boolean viewRecordings,
-      boolean downloadRecordings,
       boolean manageTerminals) {}
 
   public record User(String certIdentity, String displayName, List<String> roles, boolean enabled) {}
 
-  /** What a role allows for a zone, system or tool, by its id in {@link ToolPath}. */
-  public record Permission(String role, String scope, Access.Launch launch) {}
+  /** What a role allows for a zone, system or tool, by its id in {@link ToolPath}. Null is inherited. */
+  public record Permission(
+      String role, String scope, Access.@Nullable Launch launch, Access.@Nullable Level ownRecordings,
+      Access.@Nullable Level othersRecordings) {}
 
-  /** {@code recordingOptional}: whether its tools may do without a recording. */
-  public record Zone(String id, String name, boolean recordingOptional, List<SystemGroup> systems) {}
+  /**
+   * A team's area.
+   *
+   * @param recordingOptional whether its tools may do without a recording
+   * @param ownReplay whether all users may replay their own recordings of its tools
+   */
+  public record Zone(
+      String id, String name, boolean recordingOptional, boolean ownReplay, List<SystemGroup> systems) {}
 
   public record SystemGroup(String id, String name) {}
 
@@ -86,8 +92,6 @@ public record ImportFile(
 
   private record RawRole(
       @Nullable String description,
-      @Nullable Boolean viewRecordings,
-      @Nullable Boolean downloadRecordings,
       @Nullable Boolean manageTerminals,
       @Nullable List<RawAccess> access) {}
 
@@ -96,13 +100,16 @@ public record ImportFile(
       @Nullable String system,
       @Nullable String tool,
       @Nullable String launch,
-      @Nullable Map<String, RawLimit> limits) {}
+      @Nullable Map<String, RawLimit> limits,
+      @Nullable String ownRecordings,
+      @Nullable String othersRecordings) {}
 
   private record RawUser(
       @Nullable String certIdentity, @Nullable String displayName, @Nullable List<String> roles, @Nullable Boolean enabled) {}
 
   private record RawZone(
-      @Nullable String name, @Nullable Boolean recordingOptional, @Nullable Map<String, RawSystem> systems) {}
+      @Nullable String name, @Nullable Boolean recordingOptional, @Nullable Boolean ownReplay,
+      @Nullable Map<String, RawSystem> systems) {}
 
   private record RawSystem(@Nullable String name) {}
 
@@ -333,10 +340,8 @@ public record ImportFile(
                 matching(id, ID, "role id");
                 roles.add(
                     role == null
-                        ? new Role(id, null, false, false, false)
-                        : new Role(
-                            id, role.description(), or(role.viewRecordings(), false),
-                            or(role.downloadRecordings(), false), or(role.manageTerminals(), false)));
+                        ? new Role(id, null, false)
+                        : new Role(id, role.description(), or(role.manageTerminals(), false)));
               });
       Set<String> roleIds = roles.stream().map(Role::id).collect(Collectors.toSet());
 
@@ -395,17 +400,40 @@ public record ImportFile(
         errors.add(where + ": there's no such " + (toolId == null ? "zone" : "tool"));
       } else if (zone != null && systemId != null && zone.systems().stream().noneMatch(s -> s.id().equals(systemId))) {
         errors.add(where + ": there's no such system");
-      } else if (raw.launch() == null || !(raw.launch().equals("allow") || raw.launch().equals("none"))) {
-        errors.add(where + ": launch must be allow or none. Leave the entry out to inherit it");
+      } else if (raw.launch() == null && raw.ownRecordings() == null && raw.othersRecordings() == null) {
+        errors.add(
+            where + ": launch, ownRecordings or othersRecordings is missing. Leave the entry out to inherit them all");
       } else {
         String scope = tool != null ? ToolPath.toolId(tool.id()) : ToolPath.parentId(or(zoneId, ""), systemId);
-        boolean allowed = raw.launch().equals("allow");
+        boolean allowed = "allow".equals(raw.launch());
+        require(
+            raw.launch() == null || allowed || raw.launch().equals("none"),
+            where + ": launch must be allow or none. Leave it out to inherit it");
         require(
             raw.limits() == null || (allowed && tool != null),
             where + ": limits are only for a tool, with launch: allow");
         Map<String, Limit> limits = raw.limits() == null || tool == null ? null : limits(tool, raw.limits(), where);
-        permissions.add(new Permission(role, scope, new Access.Launch(allowed, limits)));
+        permissions.add(
+            new Permission(
+                role, scope, raw.launch() == null ? null : new Access.Launch(allowed, limits),
+                level(raw.ownRecordings(), where + ": ownRecordings"),
+                level(raw.othersRecordings(), where + ": othersRecordings")));
       }
+    }
+
+    private Access.@Nullable Level level(@Nullable String value, String what) {
+      if (value == null) {
+        return null;
+      }
+      return switch (value) {
+        case "none" -> Access.Level.NONE;
+        case "replay" -> Access.Level.REPLAY;
+        case "download" -> Access.Level.DOWNLOAD;
+        default -> {
+          errors.add(what + " must be none, replay or download. Leave it out to inherit it");
+          yield null;
+        }
+      };
     }
 
     private Map<String, Limit> limits(Tool tool, Map<String, RawLimit> raw, String where) {
@@ -505,7 +533,7 @@ public record ImportFile(
       String where = "zone " + matching(id, ID, "zone id");
       String fallback = id.equals(ToolPath.GENERAL) ? "General" : id;
       if (raw == null) {
-        return new Zone(id, fallback, false, List.of());
+        return new Zone(id, fallback, false, true, List.of());
       }
       List<SystemGroup> systems = new ArrayList<>();
       or(raw.systems(), Map.<String, RawSystem>of())
@@ -516,7 +544,9 @@ public record ImportFile(
                 systems.add(new SystemGroup(systemId, groupName(what, name, systemId)));
               });
       unique(systems, SystemGroup::name, where + ": a system named");
-      return new Zone(id, groupName(where, raw.name(), fallback), or(raw.recordingOptional(), false), systems);
+      return new Zone(
+          id, groupName(where, raw.name(), fallback), or(raw.recordingOptional(), false), or(raw.ownReplay(), true),
+          systems);
     }
 
     /** Null if there's no such place. */

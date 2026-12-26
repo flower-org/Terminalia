@@ -40,6 +40,11 @@ public record ToolPath(String zone, String zoneName, @Nullable String system, @N
         && (parentId.equals(zoneId) || parentId.startsWith(systemId(zoneId.substring(ZONE.length()), "")));
   }
 
+  /** The id of the zone that this zone or system belongs to: the zone's own, or that of the system's. */
+  public static String zoneIdOf(String parentId) {
+    return zoneId(of(parentId, "", null).zone());
+  }
+
   /** What the tool is directly in. */
   public String parentId() {
     return parentId(zone, system);

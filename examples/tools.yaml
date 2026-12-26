@@ -23,8 +23,15 @@ roles:
       - { zone: databases, launch: allow }
       - { tool: purge-reports, launch: allow }
       - { tool: python, launch: allow }
-  # Sees everyone's recordings, and may keep copies: files that aren't encrypted, don't expire, and anyone can play
-  auditor: { viewRecordings: true, downloadRecordings: true }
+  # Recordings have two settings: ownRecordings for the user's own, and othersRecordings. Each is none, replay or
+  # download, and is inherited on its own, like launch. Downloads are files that aren't encrypted, don't expire, and
+  # anyone can play. A recording stays where its tool was when it was launched
+  auditor:
+    access:
+      - { zone: general, ownRecordings: download, othersRecordings: download }
+      - { zone: applications, ownRecordings: download, othersRecordings: download }
+      - { zone: databases, othersRecordings: replay }
+      - { tool: db-console, othersRecordings: none }
 
 users:
   - { certIdentity: alice@example.com, displayName: Alice, roles: [support, dba] }
@@ -41,6 +48,7 @@ zones:
   databases:
     name: Databases
     recordingOptional: false # the default: all tools in it must have recording: required
+    ownReplay: true # the default: all users may replay their own recordings of its tools, whatever their roles say
     systems:
       reporting: { name: Reporting }
 

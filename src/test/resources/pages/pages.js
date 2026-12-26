@@ -39,7 +39,7 @@ const RECORDED = [[1, 'o', 'a'], [10, 'o', 'b'], [10.05, 'o', 'c'], [30, 'o', 'd
 const asciicast = (events, header) =>
   [{ version: 2, width: 80, height: 24, ...header }, ...events].map((line) => JSON.stringify(line)).join('\n');
 
-const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', zone: place('General'), startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000 };
+const RECORDING = { id: 'r1', toolId: 'echo', toolName: 'Echo', zone: place('General'), startedAt: '2026-01-02T03:04:05.678Z', durationMillis: 40000, actions: ['REPLAY', 'DOWNLOAD'] };
 
 /** Opens a recording, and goes from its end, which it shows first, to its start. */
 async function replay(page, events, recording) {
@@ -127,7 +127,6 @@ function saved() {
 }
 
 async function mayDownload(page) {
-  (await page.request('GET', '/me')).answer(200, { downloadRecordings: true });
   await page.until('the menu', () => !hidden('download'));
 }
 
@@ -737,7 +736,7 @@ export const checks = {
 
   async 'list: downloads recordings, if permitted'(page) {
     const files = saved();
-    const [me, recordings] = [{ id: 'u1', displayName: 'Alice', downloadRecordings: true }, { ...RECORDING, userId: 'u1' }];
+    const [me, recordings] = [{ id: 'u1', displayName: 'Alice' }, { ...RECORDING, userId: 'u1' }];
     const show = async (items) => {
       (await page.request('GET', '/terminals?')).answer(200, { items: [] });
       (await page.request('GET', '/recordings')).answer(200, { items });
@@ -1043,7 +1042,7 @@ export const checks = {
   },
 
   async 'list: shows where recorded tools are'(page) {
-    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice', downloadRecordings: true });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
     (await page.request('GET', '/tools')).answer(200, { items: [] });
     const [terminals, recordings] = await list(page);
     terminals.answer(200, { items: [] });
@@ -1145,7 +1144,7 @@ export const checks = {
       (await page.request('GET', '/recordings')).answer(200, { items });
       await page.sleep(50);
     };
-    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice', downloadRecordings: true });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice' });
     (await page.request('GET', '/tools')).answer(200, { items: [] });
     await show([{ ...RECORDING, userId: 'u1', state: 'COMPLETE' }]);
     const menu = document.querySelector('#recordings details');
@@ -1163,18 +1162,16 @@ export const checks = {
   },
 
   async 'list: offers no downloads without permission'(page) {
-    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Bob', downloadRecordings: false });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Bob' });
     (await page.request('GET', '/tools')).answer(200, { items: [] });
     (await page.request('GET', '/terminals?')).answer(200, { items: [] });
-    (await page.request('GET', '/recordings')).answer(200, { items: [{ ...RECORDING, userId: 'u1', state: 'COMPLETE' }] });
+    (await page.request('GET', '/recordings')).answer(200, { items: [{ ...RECORDING, userId: 'u1', state: 'COMPLETE', actions: ['REPLAY'] }] });
     await page.until('the list', () => document.querySelector('#recordings a'));
     page.equal(document.querySelector('.download'), null);
   },
 
   async 'replay: offers downloads only with permission'(page) {
-    await replay(page);
-    page.equal(hidden('download'), true);
-    (await page.request('GET', '/me')).answer(200, { downloadRecordings: false });
+    await replay(page, undefined, { state: 'COMPLETE', actions: ['REPLAY'] });
     await page.sleep(50);
     page.equal(hidden('download'), true);
   },
