@@ -3,6 +3,7 @@ package com.terminalia.recording;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,11 +16,15 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,6 +60,64 @@ class RecordingsTest {
     try (var in = recordings.read(id, size)) {
       return new String(in.readAllBytes(), StandardCharsets.UTF_8);
     }
+  }
+
+  @Test
+  void deletesNothingInAnotherDirectory() throws IOException {
+    recordings.start(id, "tool", 80, 24).finish();
+    assertNull(recordings.storageId());
+    String storage = recordings.markStorage();
+    assertEquals(storage, recordings.markStorage());
+    assertEquals(storage, with(1).storageId());
+
+    Path marker = directory.resolve("storage-id");
+    Path file = directory.resolve(id + ".cast.enc");
+    for (String other : List.of("", "damaged", UUID.randomUUID().toString())) {
+      Files.writeString(marker, other);
+      assertThrows(IOException.class, () -> recordings.delete(id, storage), other);
+    }
+    Files.delete(marker);
+    assertThrows(IOException.class, () -> recordings.delete(id, storage));
+    assertTrue(Files.exists(file));
+
+    Files.writeString(marker, storage);
+    recordings.delete(id, storage);
+    assertFalse(Files.exists(file));
+    // It's certain to be gone, so this isn't an error
+    recordings.delete(id, storage);
+  }
+
+  /** The marker is a pipe here, so that the disk can go just after it has been opened, and before it's read. */
+  @Test
+  void noticesThatTheDiskGoesWhileDeleting() throws Exception {
+    recordings.start(id, "tool", 80, 24).finish();
+    Path disk = Files.createDirectory(directory.resolve("disk"));
+    Path mounted = directory.resolve("mounted");
+    Files.createDirectory(mounted);
+    Files.move(directory.resolve(id + ".cast.enc"), mounted.resolve(id + ".cast.enc"));
+    Path marker = mounted.resolve("storage-id");
+    assertEquals(0, new ProcessBuilder("mkfifo", marker.toString()).start().waitFor());
+    var there = new Recordings(new TerminaliaProperties.Recordings(mounted, config(1).key(), Duration.ofDays(1)));
+
+    String storage = UUID.randomUUID().toString();
+    var deleted =
+        CompletableFuture.supplyAsync(
+            () -> {
+              try {
+                there.delete(id, storage);
+                return true;
+              } catch (IOException e) {
+                return false;
+              }
+            });
+    // Waits until it's opened for reading
+    try (var pipe = Files.newOutputStream(marker, StandardOpenOption.WRITE)) {
+      Files.move(mounted, disk, StandardCopyOption.REPLACE_EXISTING);
+      Files.createDirectory(mounted);
+      pipe.write(storage.getBytes(StandardCharsets.UTF_8));
+    }
+    // Either is fine, but not to say that it's deleted while it's still on the disk
+    assertEquals(deleted.get(10, TimeUnit.SECONDS), !Files.exists(disk.resolve(id + ".cast.enc")));
   }
 
   @Test

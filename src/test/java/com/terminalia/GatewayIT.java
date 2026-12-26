@@ -161,6 +161,20 @@ class GatewayIT {
   private static HttpClient alice;
   private static HttpClient bob;
 
+  /** The database may have been used before. Those recordings, and the directory they were in, are gone. */
+  private static void forgetEarlierRecordings() {
+    var config =
+        new TerminaliaProperties.Database(
+            List.of(env("HOST", "")), env("DATABASE", "terminalia"), env("USER", "terminalia"),
+            env("PASSWORD", "terminalia"), 1, false, true, Duration.ofSeconds(20));
+    try (Database database = new Database(config, Runnable::run)) {
+      database.createSchema().join();
+      for (String table : List.of("recordings", "recording_storage")) {
+        database.read(c -> c.query("DELETE FROM " + table).execute()).join();
+      }
+    }
+  }
+
   private static String env(String name, String fallback) {
     String value = System.getenv("TERMINALIA_MYSQL_" + name);
     return value == null ? fallback : value;
@@ -200,10 +214,9 @@ class GatewayIT {
     Map.of("keystore.certificate", "server.crt", "keystore.private-key", "server.key", "truststore.certificate", "client-ca.crt")
         .forEach((k, v) -> all.add("spring.ssl.bundle.pem.gateway." + k + "=file:" + certificates.resolve(v)));
     settings = all.stream().map(s -> "--" + s).toArray(String[]::new);
+    forgetEarlierRecordings();
     context = new SpringApplicationBuilder(TerminaliaApplication.class).run(settings);
     importTools(tools);
-    // Those of earlier runs: their files are gone, so every gateway here would try them again
-    strings("DELETE FROM recordings");
     authority = "localhost:" + context.getEnvironment().getProperty("local.server.port");
     alice = client(certificates, "alice");
     bob = client(certificates, "bob");
@@ -1009,6 +1022,36 @@ class GatewayIT {
       importTools(tools);
     }
     assertEquals(200, send(bob, "GET", "/api/v1/me", null, false).statusCode());
+  }
+
+  @Test
+  void recordingsDontExpireWhileTheirDiskIsAway() throws Exception {
+    Path directory = context.getBean(TerminaliaProperties.class).recordings().directory();
+    Path away = directory.resolveSibling("recordings-away");
+    withRecordings(
+        "never",
+        (manager, user, store) -> {
+          String id = manager.launch(user, "leaky", Map.of(), 80, 24).get(10, TimeUnit.SECONDS).recordingId();
+          await("it's recorded", () -> store.recording(id).join().orElseThrow().sizeBytes() != null);
+          strings("UPDATE recordings SET expires_at = '2000-01-01' WHERE id = ?", id);
+          Path file = directory.resolve(id + ".cast.enc");
+
+          // As if it had been unmounted: an empty directory is left
+          Files.move(directory, away);
+          try {
+            Files.createDirectory(directory);
+            manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+            assertTrue(store.recording(id).get(10, TimeUnit.SECONDS).isPresent());
+            Files.delete(directory);
+          } finally {
+            Files.move(away, directory);
+          }
+          assertTrue(Files.exists(file));
+
+          manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+          assertFalse(Files.exists(file));
+          assertTrue(store.recording(id).get(10, TimeUnit.SECONDS).isEmpty());
+        });
   }
 
   /**

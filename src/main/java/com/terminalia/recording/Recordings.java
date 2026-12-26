@@ -8,18 +8,31 @@ import com.terminalia.db.TerminalStore.RecordingEnd;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.channels.Channels;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.UnaryOperator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
 
 /** The recordings' files: encrypted, one per recording, named by its id. */
 public final class Recordings {
   private static final Logger LOGGER = LogManager.getLogger(Recordings.class);
+
+  /** Tells this directory from an empty one that is there while its disk is not mounted. */
+  private static final String MARKER = "storage-id";
 
   private final Path directory;
   private final byte[] key;
@@ -107,7 +120,72 @@ public final class Recordings {
     return Arrays.copyOfRange(lines, start, lines.length);
   }
 
-  public void delete(String id) throws IOException {
+  /** The directory's own id, or null if it has none: a new one, or not the right one. */
+  public @Nullable String storageId() throws IOException {
+    return storageId(() -> Files.newByteChannel(directory.resolve(MARKER)));
+  }
+
+  private interface Opening {
+    ReadableByteChannel open() throws IOException;
+  }
+
+  private @Nullable String storageId(Opening marker) throws IOException {
+    try (InputStream in = Channels.newInputStream(marker.open())) {
+      return UUID.fromString(new String(in.readAllBytes(), StandardCharsets.UTF_8).strip()).toString();
+    } catch (NoSuchFileException e) {
+      return null;
+    } catch (IllegalArgumentException e) {
+      throw new IOException(directory.resolve(MARKER) + " is damaged", e);
+    }
+  }
+
+  /** The directory's own id. It gets one if it has none. */
+  public String markStorage() throws IOException {
+    String id = storageId();
+    if (id == null) {
+      id = UUID.randomUUID().toString();
+      // Moved there when it's complete, so a crash leaves none rather than a damaged one
+      Path written = Files.writeString(directory.resolve(MARKER + ".new"), id + "\n");
+      Files.move(written, directory.resolve(MARKER), StandardCopyOption.ATOMIC_MOVE);
+    }
+    return id;
+  }
+
+  /**
+   * Deletes a recording that may be old.
+   *
+   * @param storageId the id of the directory it's in. If this isn't that one, a missing file doesn't mean that it's
+   *     deleted: it may be back once the disk is mounted
+   * @throws IOException if it may still exist
+   */
+  public void delete(String id, String storageId) throws IOException {
+    try (DirectoryStream<Path> opened = Files.newDirectoryStream(directory)) {
+      if (opened instanceof SecureDirectoryStream<Path> same) {
+        // Both in the directory that's open, whatever is mounted or unmounted meanwhile
+        check(storageId, storageId(() -> same.newByteChannel(Path.of(MARKER), Set.of(StandardOpenOption.READ))));
+        try {
+          same.deleteFile(path(id).getFileName());
+        } catch (NoSuchFileException e) {
+          // It's deleted already
+        }
+        return;
+      }
+    }
+    // Not on Linux
+    check(storageId, storageId());
+    if (!Files.deleteIfExists(path(id))) {
+      check(storageId, storageId());
+    }
+  }
+
+  private void check(String expected, @Nullable String storageId) throws IOException {
+    if (!expected.equals(storageId)) {
+      throw new IOException(directory + " isn't the directory with this recording. Its disk may not be mounted");
+    }
+  }
+
+  /** Deletes the recording of a launch that has just failed. */
+  public void discard(String id) throws IOException {
     Files.deleteIfExists(path(id));
   }
 }

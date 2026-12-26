@@ -538,6 +538,7 @@ Rules for the tables:
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
 - **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.
 - **Expired recordings** lose both the file and the row. The terminal and its audit entries remain.
+- **Recordings expire only if their directory is the right one.** The first start puts a `storage-id` file there, and its id into the database. If the file is missing or has another id, the disk may not be mounted. Then nothing is deleted, as a missing recording could come back, and the log says so. If the directory is lost for good, delete the row in `recording_storage` and restart the gateway: it accepts the directory it has then.
 - **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
 
 ### Transactions on Galera

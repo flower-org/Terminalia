@@ -86,6 +86,12 @@ CREATE TABLE IF NOT EXISTS terminals (
   FOREIGN KEY (tool_id) REFERENCES tools (id)
 ) ENGINE = InnoDB;
 
+-- The directory that the recordings are in, by the id in its marker file: a single row, set by the first start.
+-- Nothing expires in any other directory. If that one is lost for good, delete the row
+CREATE TABLE IF NOT EXISTS recording_storage (
+  id  VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY
+) ENGINE = InnoDB;
+
 CREATE TABLE IF NOT EXISTS recordings (
   id               VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
   -- The user who ran the terminal, copied from it

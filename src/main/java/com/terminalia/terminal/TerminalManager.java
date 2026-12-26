@@ -157,6 +157,7 @@ public final class TerminalManager implements AutoCloseable {
     // Those of this run aren't among them yet. Reading them may take long, so launches don't wait for it
     List<String> unfinished = store.unfinishedRecordings().join();
     tools.podmanAccounts().join().forEach(podman::removeLeftovers);
+    findRecordingStorage();
     started = true;
     var unusedRecovery = recoverRecordings(unfinished);
     var unused = timer.scheduleWithFixedDelay(guarded(this::tick), 1, 1, TimeUnit.SECONDS);
@@ -459,7 +460,7 @@ public final class TerminalManager implements AutoCloseable {
 
   private void deleteFile(String recordingId) {
     try {
-      recordings.delete(recordingId);
+      recordings.discard(recordingId);
     } catch (IOException e) {
       LOGGER.warn("Couldn't delete recording {}", recordingId, e);
     }
@@ -565,18 +566,44 @@ public final class TerminalManager implements AutoCloseable {
     var unused = deleteExpiredRecordings();
   }
 
+  /** The first start decides which directory the recordings are in. */
+  private void findRecordingStorage() {
+    Optional<String> storageId = store.recordingStorage().join();
+    if (storageId.isPresent()) {
+      isRecordingStorage(storageId.get());
+      return;
+    }
+    try {
+      store.setRecordingStorage(recordings.markStorage()).join();
+    } catch (IOException e) {
+      LOGGER.error("The recordings directory can't be marked. Recordings won't expire until a start can do it", e);
+    }
+  }
+
+  /** Whether the recordings are there. If not, logs that. */
+  private boolean isRecordingStorage(String storageId) {
+    try {
+      if (storageId.equals(recordings.storageId())) {
+        return true;
+      }
+      LOGGER.error(
+          "The recordings directory isn't the one with this database's recordings. Is its disk mounted?"
+              + " Recordings don't expire until it's back");
+    } catch (IOException e) {
+      LOGGER.error("The recordings directory can't be read. Recordings don't expire until it can", e);
+    }
+    return false;
+  }
+
   /** Deletes recordings that have expired, one after the other. Runs every hour. */
   public CompletableFuture<Void> deleteExpiredRecordings() {
     return store
-        .expiredRecordings()
+        .recordingStorage()
         .thenCompose(
-            ids -> {
-              CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
-              for (String id : ids) {
-                done = done.thenCompose(ignored -> deleteExpiredRecording(id));
-              }
-              return done;
-            })
+            storageId ->
+                storageId.isPresent() && isRecordingStorage(storageId.get())
+                    ? deleteExpiredRecordings(storageId.get())
+                    : CompletableFuture.completedFuture(null))
         .exceptionally(
             error -> {
               LOGGER.warn("Couldn't look for expired recordings", error);
@@ -584,9 +611,22 @@ public final class TerminalManager implements AutoCloseable {
             });
   }
 
-  private CompletableFuture<Void> deleteExpiredRecording(String id) {
+  private CompletableFuture<Void> deleteExpiredRecordings(String storageId) {
+    return store
+        .expiredRecordings()
+        .thenCompose(
+            ids -> {
+              CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
+              for (String id : ids) {
+                done = done.thenCompose(ignored -> deleteExpiredRecording(id, storageId));
+              }
+              return done;
+            });
+  }
+
+  private CompletableFuture<Void> deleteExpiredRecording(String id, String storageId) {
     try {
-      recordings.delete(id);
+      recordings.delete(id, storageId);
     } catch (IOException e) {
       LOGGER.error("Couldn't delete expired recording {}", id, e);
       return CompletableFuture.completedFuture(null);

@@ -303,6 +303,16 @@ public final class TerminalStore {
     return database.read(c -> c.preparedQuery("DELETE FROM recordings WHERE id = ?").execute(Tuple.of(id)).mapEmpty());
   }
 
+  /** The id of the directory that the recordings are in, if it's known yet. */
+  public CompletableFuture<Optional<String>> recordingStorage() {
+    return ids("SELECT id FROM recording_storage", Tuple.tuple()).thenApply(ids -> ids.stream().findFirst());
+  }
+
+  public CompletableFuture<Void> setRecordingStorage(String id) {
+    return database.read(
+        c -> c.preparedQuery("INSERT IGNORE INTO recording_storage (id) VALUES (?)").execute(Tuple.of(id)).mapEmpty());
+  }
+
   public CompletableFuture<List<String>> expiredRecordings() {
     return ids(
         "SELECT id FROM recordings WHERE expires_at < ? AND state <> 'RECORDING' LIMIT 1000",
