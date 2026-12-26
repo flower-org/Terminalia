@@ -33,6 +33,8 @@ Replace unchecked `discard` on failed launches with the same storage-checked del
 
 Test all three modes. Swap the directory during creation and again between file creation and a failed launch’s cleanup. Verify the replacement stays untouched, slots are released, recording resumes on remount without a restart and expiry can remove the retained file and row. Keep the recovery procedure for a permanently lost disk.
 
+**Deferred follow-up — Asynchronous streaming for replays and downloads.** Opening a recording already runs on a dedicated pool, but a slow client can still occupy an HTTP worker while the response streams. Evaluate nonblocking response writes with bounded buffering. Keep blocking disk reads isolated and pause reads when the client falls behind. Test slow clients, stalled storage and disconnects under load. Verify that launches and supervision stay responsive and each stream releases its file and slot exactly once. This can wait until after milestone 2.
+
 ### 2. IDs, hierarchy, recording rights and YAML
 
 **2.1 — Stable identities and launch history.** Introduce schema versioning, zones, systems and retirement. Move grouping out of tool JSON. Keep the existing launch permissions for this step. The start page still shows direct tools below systems and stays flat when appropriate.
