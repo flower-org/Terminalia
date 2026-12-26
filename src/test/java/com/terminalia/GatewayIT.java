@@ -50,6 +50,7 @@ import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -59,6 +60,7 @@ import java.util.UUID;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -895,7 +897,7 @@ class GatewayIT {
     String path = "/api/v1/recordings/" + recording;
 
     assertEquals("REPLAY", actions(get(bob, "/recordings/" + recording)));
-    assertEquals("REPLAY DOWNLOAD", actions(get(alice, "/recordings/" + recording)));
+    assertEquals("REPLAY DOWNLOAD DELETE", actions(get(alice, "/recordings/" + recording)));
     // He can view it, as it's his own
     assertEquals(403, send(bob, "GET", path + "/download", null, false).statusCode());
     String viewed = send(bob, "GET", path + "/content", null, false).body();
@@ -1287,20 +1289,27 @@ class GatewayIT {
     return recordingOf(terminal);
   }
 
-  /** What the user may do with it, according to every request there is. */
+  /**
+   * What the user's roles let them do with it, according to every request there is. An admin sees every recording, and
+   * may delete it, but gets no more by that.
+   */
   private static String actions(HttpClient user, String recording) throws Exception {
     String path = "/api/v1/recordings/" + recording;
     HttpResponse<String> response = send(user, "GET", path, null, false);
-    String actions = response.statusCode() == 404 ? "none" : actions(Json.MAPPER.readTree(response.body()));
+    String all = response.statusCode() == 404 ? "none" : actions(Json.MAPPER.readTree(response.body()));
     String listed = "none";
     for (JsonNode each : get(user, "/recordings?limit=100").get("items")) {
       listed = each.get("id").asString().equals(recording) ? actions(each) : listed;
     }
-    assertEquals(actions, listed);
+    assertEquals(all, listed);
+    boolean seen = !all.equals("none");
+    assertEquals(seen && get(user, "/me").get("admin").asBoolean(), all.endsWith("DELETE"), all);
+    String actions = all.equals("DELETE") ? "none" : all.replace(" DELETE", "");
     int replay = send(user, "GET", path + "/content", null, false).statusCode();
     int download = send(user, "GET", path + "/download", null, false).statusCode();
-    assertEquals(actions.equals("none") ? 404 : 200, replay);
-    assertEquals(actions.equals("none") ? 404 : actions.contains("DOWNLOAD") ? 200 : 403, download);
+    int refused = seen ? 403 : 404;
+    assertEquals(actions.equals("none") ? refused : 200, replay);
+    assertEquals(actions.contains("DOWNLOAD") ? 200 : refused, download);
     // The terminal's response has the recording only if it may be replayed, but always says that there is one
     String terminal = strings("SELECT terminal_id FROM recordings WHERE id = ?", recording).get(0);
     HttpResponse<String> its = send(user, "GET", "/api/v1/terminals/" + terminal, null, false);
@@ -1389,6 +1398,232 @@ class GatewayIT {
     } finally {
       importTools(tools);
     }
+  }
+
+  private static HttpResponse<String> delete(HttpClient user, String recording, String reason) throws Exception {
+    String body = Json.MAPPER.writeValueAsString(Map.of("reason", reason));
+    return send(user, "POST", "/api/v1/recordings/" + recording + "/deletion", body, true);
+  }
+
+  private static JsonNode recording(HttpClient user, String id) throws Exception {
+    return get(user, "/recordings/" + id);
+  }
+
+  private static List<String> deletions(String recording) {
+    return strings(
+        "SELECT CONCAT(outcome, ' ', details) FROM audit_events WHERE event_type = 'DELETE_RECORDING' AND details LIKE ?"
+            + " ORDER BY occurred_at, outcome",
+        recording + "%");
+  }
+
+  private static Path recordingFile(String recording) {
+    return context.getBean(TerminaliaProperties.class).recordings().directory().resolve(recording + ".cast.enc");
+  }
+
+  /** Bob is an admin in it, whose roles let him see nothing of what Alice runs in zone c. */
+  private static String withBobAsAdmin() {
+    return withReviewers(REVIEWERS).replace("  support:\n", "  support:\n    admin: true\n");
+  }
+
+  @Test
+  void onlyAdminsDeleteRecordings() throws Exception {
+    try {
+      importTools(withReviewers(REVIEWERS));
+      String hers = record(alice, "c-tool", "{}");
+      String his = record(bob, "a-status", "{}");
+      // Not even his own, and he isn't told that there's another
+      assertEquals(403, delete(bob, his, "Mine").statusCode());
+      assertEquals(404, delete(bob, hers, "Hers").statusCode());
+      String unknown = "00000000-0000-0000-0000-000000000000";
+      assertEquals(404, delete(bob, unknown, "").statusCode());
+      assertEquals(send(bob, "GET", "/api/v1/recordings/" + hers, null, false).body().replace(hers, unknown),
+          send(bob, "GET", "/api/v1/recordings/" + unknown, null, false).body());
+      await("they're audited", () -> deletions(his).equals(List.of("DENIED " + his)));
+      await("they're audited", () -> deletions(hers).equals(List.of("DENIED " + hers)));
+      assertTrue(Files.exists(recordingFile(his)) && Files.exists(recordingFile(hers)));
+
+      importTools(withBobAsAdmin());
+      // Enough to tell which it is, but no more
+      assertActions("none", hers);
+      JsonNode shown = recording(bob, hers);
+      assertEquals("Alice", shown.get("userName").asString());
+      assertTrue(shown.get("recordingRequired").asBoolean());
+      assertFalse(shown.has("deletion"));
+      // Also what only looks empty: a non-breaking space, a zero-width one, a soft hyphen, a filler, a blank Braille cell
+      List<String> empty = List.of("", "  ", "\u00A0", "\u200B\u2060", "\u00AD\uFEFF", "\u3164", "\u2800", "\t.\n");
+      for (String none : empty) {
+        HttpResponse<String> refused = delete(bob, hers, none);
+        assertEquals(400, refused.statusCode());
+        assertTrue(refused.body().contains("\"field\":\"reason\""), refused.body());
+      }
+      assertEquals(400, delete(bob, hers, "x".repeat(1001)).statusCode());
+      assertEquals(
+          403, send(bob, "POST", "/api/v1/recordings/" + hers + "/deletion", "{\"reason\":\"x\"}", false).statusCode());
+      assertFalse(recording(bob, hers).has("deletion"));
+
+      HttpResponse<String> deleted = delete(bob, hers, " Shows a \"password\" ");
+      assertEquals(200, deleted.statusCode(), deleted.body());
+      JsonNode what = Json.MAPPER.readTree(deleted.body());
+      assertEquals("Bob", what.get("deletion").get("deletedBy").asString());
+      assertTrue(what.get("deletion").get("fileDeleted").asBoolean());
+      assertEquals(0, what.get("actions").size());
+      assertFalse(Files.exists(recordingFile(hers)));
+      List<String> audited = new ArrayList<>(List.of("ALLOWED " + hers + ": Shows a \"password\"", "DENIED " + hers));
+      audited.addAll(Collections.nCopies(empty.size(), "DENIED " + hers + ": no reason given"));
+      await("all are audited", () -> deletions(hers).stream().sorted().toList().equals(audited));
+      // Everyone who could see it sees what became of it, also in the list, but can't open it
+      for (HttpClient user : List.of(alice, bob)) {
+        assertEquals(what, recording(user, hers));
+        JsonNode listed = null;
+        for (JsonNode each : get(user, "/recordings?limit=100").get("items")) {
+          listed = each.get("id").asString().equals(hers) ? each : listed;
+        }
+        assertEquals(what, listed);
+      }
+      for (String how : List.of("/content", "/download")) {
+        // Bob has no right to it, and Alice only to replay it
+        assertEquals(403, send(bob, "GET", "/api/v1/recordings/" + hers + how, null, false).statusCode());
+      }
+      assertEquals(410, send(alice, "GET", "/api/v1/recordings/" + hers + "/content", null, false).statusCode());
+      String terminal = strings("SELECT terminal_id FROM recordings WHERE id = ?", hers).get(0);
+      JsonNode its = get(alice, "/terminals/" + terminal);
+      assertFalse(its.hasNonNull("recordingId"));
+      assertTrue(its.get("recorded").asBoolean());
+      assertEquals(409, delete(bob, hers, "Again").statusCode());
+      await("that too", () -> deletions(hers).contains("DENIED " + hers + ": already deleted or expired"));
+
+      // What it was at launch counts, whatever the tool is now
+      strings("UPDATE terminals SET recording_required = 0 WHERE id = (SELECT terminal_id FROM recordings WHERE id = ?)", his);
+      assertEquals(200, send(bob, "POST", "/api/v1/recordings/" + his + "/deletion", "{}", true).statusCode());
+      assertTrue(deletions(his).contains("ALLOWED " + his));
+      assertEquals(410, send(bob, "GET", "/api/v1/recordings/" + his + "/download", null, false).statusCode());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  @Test
+  void deletesOnlyWhatIsFinished() throws Exception {
+    String running = launch(bob, "cat", "{}");
+    String recording = recordingOf(running);
+    HttpResponse<String> refused = delete(alice, recording, "Too early");
+    assertEquals(409, refused.statusCode());
+    assertTrue(refused.body().contains("still_recording"), refused.body());
+    terminate(bob, running);
+    awaitRecording(running, "COMPLETE");
+    await("it's audited", () -> deletions(recording).equals(List.of("DENIED " + recording + ": still being recorded")));
+
+    // Also what can't be read. Of two at once, only one is told that they did it
+    strings("UPDATE recordings SET state = 'UNREADABLE', size_bytes = NULL, duration_millis = NULL WHERE id = ?", recording);
+    var both =
+        IntStream.range(0, 2)
+            .mapToObj(
+                i ->
+                    CompletableFuture.supplyAsync(
+                        () -> {
+                          try {
+                            return delete(alice, recording, "At once").statusCode();
+                          } catch (Exception e) {
+                            throw new CompletionException(e);
+                          }
+                        }))
+            .toList();
+    assertEquals(List.of(200, 409), both.stream().map(CompletableFuture::join).sorted().toList());
+    List<String> audited =
+        List.of(
+            "ALLOWED " + recording + ": At once", "DENIED " + recording + ": already deleted or expired",
+            "DENIED " + recording + ": still being recorded");
+    await("both are audited", () -> deletions(recording).stream().sorted().toList().equals(audited));
+    // The next start doesn't try to read it again
+    assertFalse(context.getBean(TerminalStore.class).unfinishedRecordings().join().contains(recording));
+
+    String expired = record(bob, "leaky", "{}");
+    strings("UPDATE recordings SET expires_at = '2020-01-01' WHERE id = ?", expired);
+    assertEquals(404, delete(alice, expired, "Too late").statusCode());
+  }
+
+  /** It's done once it's committed, so the admin must be told so. */
+  @Test
+  void aDeletionSucceedsAlsoIfTheRecordingExpiresMeanwhile() throws Exception {
+    String id = record(bob, "casual", "{}");
+    Path storageId = recordingFile(id).resolveSibling("storage-id");
+    Path kept = storageId.resolveSibling("storage-id.kept");
+    Files.move(storageId, kept);
+    try {
+      // The disk stalls: reading this blocks for as long as nobody writes to it
+      assertEquals(0, new ProcessBuilder("mkfifo", storageId.toString()).start().waitFor());
+      var response =
+          CompletableFuture.supplyAsync(
+              () -> {
+                try {
+                  return delete(alice, id, "In time");
+                } catch (Exception e) {
+                  throw new CompletionException(e);
+                }
+              });
+      await("it's marked", () -> !strings("SELECT id FROM recordings WHERE id = ? AND deleted_at IS NOT NULL", id).isEmpty());
+      strings("UPDATE recordings SET expires_at = '2020-01-01' WHERE id = ?", id);
+      HttpResponse<String> deleted = response.get(10, TimeUnit.SECONDS);
+      assertEquals(200, deleted.statusCode(), deleted.body());
+      JsonNode deletion = Json.MAPPER.readTree(deleted.body()).get("deletion");
+      assertEquals("Alice", deletion.get("deletedBy").asString());
+      assertFalse(deletion.get("fileDeleted").asBoolean());
+    } finally {
+      // Opened for both, so this doesn't wait for a reader
+      try (var pipe = Files.newByteChannel(storageId, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+        pipe.write(ByteBuffer.wrap(Files.readAllBytes(kept)));
+      }
+      Files.move(kept, storageId, StandardCopyOption.REPLACE_EXISTING);
+    }
+    await("the disk goes on", () -> !Files.exists(recordingFile(id)));
+    context.getBean(TerminalManager.class).deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+    assertEquals(List.of(), strings("SELECT id FROM recordings WHERE id = ?", id));
+    assertEquals(List.of("ALLOWED " + id + ": In time"), deletions(id));
+  }
+
+  @Test
+  void deletesTheFileOnceItsDiskIsBack() throws Exception {
+    Path directory = context.getBean(TerminaliaProperties.class).recordings().directory();
+    Path away = directory.resolveSibling("recordings-away");
+    String kept = record(bob, "casual", "{}");
+    String expiring = record(bob, "casual", "{}");
+    Files.move(directory, away);
+    try {
+      Files.createDirectory(directory);
+      for (String id : List.of(kept, expiring)) {
+        HttpResponse<String> deleted = delete(alice, id, "");
+        assertEquals(200, deleted.statusCode(), deleted.body());
+        assertFalse(Json.MAPPER.readTree(deleted.body()).get("deletion").get("fileDeleted").asBoolean());
+        assertEquals(410, send(bob, "GET", "/api/v1/recordings/" + id + "/content", null, false).statusCode());
+      }
+      context.getBean(TerminalManager.class).deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+      // Another disk
+      Files.writeString(directory.resolve("storage-id"), "00000000-0000-0000-0000-000000000000");
+      context.getBean(TerminalManager.class).deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+      assertFalse(recording(bob, kept).get("deletion").get("fileDeleted").asBoolean());
+      Files.delete(directory.resolve("storage-id"));
+      Files.delete(directory);
+    } finally {
+      Files.move(away, directory);
+    }
+    assertTrue(Files.exists(recordingFile(kept)) && Files.exists(recordingFile(expiring)));
+    strings("UPDATE recordings SET expires_at = '2020-01-01' WHERE id = ?", expiring);
+
+    // By another manager, as after a restart
+    withRecordings(
+        "never",
+        (manager, user, store) -> {
+          manager.deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+          assertFalse(Files.exists(recordingFile(kept)) || Files.exists(recordingFile(expiring)));
+          assertEquals(List.of(), store.deletedWithFiles().join());
+        });
+    assertTrue(recording(bob, kept).get("deletion").get("fileDeleted").asBoolean());
+    assertEquals(List.of(), strings("SELECT id FROM recordings WHERE id = ?", expiring));
+    assertEquals(List.of("ALLOWED " + expiring), deletions(expiring));
+    // Then this one expires like any other
+    strings("UPDATE recordings SET expires_at = '2020-01-01' WHERE id = ?", kept);
+    context.getBean(TerminalManager.class).deleteExpiredRecordings().get(10, TimeUnit.SECONDS);
+    assertEquals(List.of(), strings("SELECT id FROM recordings WHERE id = ?", kept));
   }
 
   /** Alice, in the settings of these tests. An import that forgets or disables her can't lock everyone out. */
@@ -1704,11 +1939,11 @@ class GatewayIT {
       var store = new TerminalStore(context.getBean(Database.class));
       var end = java.time.LocalDateTime.parse("2021-01-01T00:00:00");
       for (String filter : List.of(his, his + " ", his + "   ", his.toUpperCase(java.util.Locale.ROOT))) {
-        var page = store.recordings(his, access, filter, null, null, end, null, 1).join();
+        var page = store.recordings(his, access, false, filter, null, null, end, null, 1).join();
         assertEquals(List.of(), page.items(), filter);
         assertNull(page.next(), filter);
       }
-      var theirs = store.recordings(his, access, null, null, null, end, null, 100).join().items();
+      var theirs = store.recordings(his, access, false, null, null, null, end, null, 100).join().items();
       assertEquals(expected.stream().filter(id -> !own.contains(id)).toList(), theirs.stream().map(r -> r.id()).toList());
       assertEquals(expected, pages("", 7));
       assertEquals(expected, pages("&toolId=b-report", 10));
@@ -1738,12 +1973,12 @@ class GatewayIT {
       access.addPlace("zone:" + id);
       access.setRecordings("other", "zone:" + id, null, replay);
     }
-    assertEquals(List.of(), store.recordings("nobody", access, null, null, null, null, null, 100).join().items());
+    assertEquals(List.of(), store.recordings("nobody", access, false, null, null, null, null, null, 100).join().items());
     for (int i = 0; i < 70_000; i++) {
       access.setRecordings("role", "tool:unknown-" + i, null, replay);
     }
     access.setRecordings("role", "tool:casual", null, replay);
-    var found = store.recordings("nobody", access, null, null, null, null, null, 100).join().items();
+    var found = store.recordings("nobody", access, false, null, null, null, null, null, 100).join().items();
     assertTrue(found.stream().anyMatch(r -> r.id().equals(recording)));
     assertTrue(found.stream().allMatch(r -> r.toolId().equals("casual")), found.toString());
   }
@@ -3032,12 +3267,12 @@ class GatewayIT {
     strings("UPDATE schema_version SET version = version + 1000");
     try {
       for (boolean create : new boolean[] {false, true}) {
-        assertTrue(refused(database, create).contains("has version 1005 of the tables"));
+        assertTrue(refused(database, create).contains("has version 1006 of the tables"));
       }
       Path output = directory.resolve("refused.log");
       assertEquals(1, runGateway(output));
       String said = Files.readString(output);
-      assertTrue(said.contains("has version 1005 of the tables"), said);
+      assertTrue(said.contains("has version 1006 of the tables"), said);
       assertEquals(claim, strings(claimed));
     } finally {
       strings("UPDATE schema_version SET version = version - 1000");

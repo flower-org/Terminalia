@@ -50,6 +50,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
@@ -637,7 +638,7 @@ public final class TerminalManager implements AutoCloseable {
     return false;
   }
 
-  /** Deletes recordings that have expired, one after the other. Runs every hour. */
+  /** Deletes what has expired or is marked as deleted, one after the other. Runs every hour. */
   public CompletableFuture<Void> deleteExpiredRecordings() {
     String storageId = recordingStorage;
     if (storageId == null) {
@@ -654,29 +655,48 @@ public final class TerminalManager implements AutoCloseable {
 
   private CompletableFuture<Void> deleteExpiredRecordings(String storageId) {
     return store
-        .expiredRecordings()
-        .thenCompose(
-            ids -> {
-              CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
-              for (String id : ids) {
-                done = done.thenComposeAsync(ignored -> deleteExpiredRecording(id, storageId), disk);
-              }
-              return done;
-            });
+        .deletedWithFiles()
+        .thenCompose(ids -> each(ids, id -> deleteRecording(id, storageId, store::fileDeleted)))
+        .thenCompose(ignored -> store.expiredRecordings())
+        .thenCompose(ids -> each(ids, id -> deleteRecording(id, storageId, store::deleteRecording)));
   }
 
-  private CompletableFuture<Void> deleteExpiredRecording(String id, String storageId) {
+  private CompletableFuture<Void> each(List<String> ids, Function<String, CompletableFuture<Void>> action) {
+    CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
+    for (String id : ids) {
+      done = done.thenComposeAsync(ignored -> action.apply(id), disk);
+    }
+    return done;
+  }
+
+  /**
+   * Deletes the file of a recording that's marked as deleted, and says whether that's done. It may take longer than this,
+   * or fail: then the hourly clean-up tries again.
+   */
+  public CompletableFuture<Boolean> deleteMarkedRecording(String id) {
+    return CompletableFuture.supplyAsync(() -> deleteFile(id), disk)
+        .thenCompose(
+            gone -> gone ? store.fileDeleted(id).thenApply(x -> true) : CompletableFuture.completedFuture(false))
+        .exceptionally(
+            error -> {
+              LOGGER.error("Couldn't save that the file of recording {} is deleted", id, error);
+              return false;
+            })
+        .completeOnTimeout(false, 2, TimeUnit.SECONDS);
+  }
+
+  private CompletableFuture<Void> deleteRecording(
+      String id, String storageId, Function<String, CompletableFuture<Void>> save) {
     try {
       recordings.delete(id, storageId);
     } catch (IOException e) {
-      LOGGER.error("Couldn't delete expired recording {}", id, e);
+      LOGGER.error("Couldn't delete recording {}", id, e);
       return CompletableFuture.completedFuture(null);
     }
-    return store
-        .deleteRecording(id)
+    return save.apply(id)
         .exceptionally(
             error -> {
-              LOGGER.error("Couldn't delete expired recording {}", id, error);
+              LOGGER.error("Couldn't save that recording {} is deleted", id, error);
               return null;
             });
   }

@@ -1046,7 +1046,7 @@ export const checks = {
     (await page.request('GET', '/tools')).answer(200, { items: [] });
     const [terminals, recordings] = await list(page);
     terminals.answer(200, { items: [] });
-    const recording = (zone, system) => ({ ...RECORDING, userId: 'u1', state: 'COMPLETE', zone: place(zone), system: place(system) });
+    const recording = (zone, system) => ({ ...RECORDING, userId: 'u1', state: 'COMPLETE', actions: ['REPLAY', 'DOWNLOAD', 'DELETE'], zone: place(zone), system: place(system) });
     recordings.answer(200, { items: [
       recording('ClickHouse', 'Recovery'), recording('General'), recording('ClickHouse'), recording('<b>W</b>'.repeat(8), 'M'.repeat(64)),
     ] });
@@ -1058,7 +1058,7 @@ export const checks = {
     page.equal(names.slice(0, 3).join('|'), 'ClickHouse → Recovery → Echo|Echo|ClickHouse → Echo');
     page.equal(document.querySelector('#recordings b'), null);
     const text = items[0].querySelector('strong').parentElement;
-    for (const width of [700, 320, 240]) {
+    for (const width of [700, 480, 375, 320, 240]) {
       window.frameElement.style.width = `${width}px`;
       await page.until('the width', () => window.innerWidth === width);
       items[0].querySelector('details').open = true;
@@ -1067,7 +1067,7 @@ export const checks = {
         .filter((e) => e.getBoundingClientRect().right > right + 1 || e.getBoundingClientRect().left < left - 1);
       page.equal(outside.map((e) => e.outerHTML).join(), '');
       // All but the arrow's, however many buttons there are
-      if (width < 700) page.equal(text.getBoundingClientRect().width > width - 100, true);
+      if (width < 500) page.equal(text.getBoundingClientRect().width > width - 100, true);
     }
   },
 
@@ -1168,6 +1168,81 @@ export const checks = {
     (await page.request('GET', '/recordings')).answer(200, { items: [{ ...RECORDING, userId: 'u1', state: 'COMPLETE', actions: ['REPLAY'] }] });
     await page.until('the list', () => document.querySelector('#recordings a'));
     page.equal(document.querySelector('.download'), null);
+  },
+
+  async 'list: lets admins delete recordings'(page) {
+    const recording = (id, more) => ({ ...RECORDING, id, userId: 'u2', userName: 'Bob', state: 'COMPLETE', recordingRequired: false, actions: ['DELETE'], ...more });
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Sam' });
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    const items = [
+      recording('r1', { recordingRequired: true, zone: place('ClickHouse') }), recording('r2', { state: 'UNREADABLE', durationMillis: undefined }),
+      recording('r3', { state: 'RECORDING' }), recording('r4', { actions: ['REPLAY'] }),
+      recording('r5', { actions: [], deletion: { deletedAt: '2026-01-03T00:00:00Z', deletedBy: '<b>Ann</b>', fileDeleted: false } }),
+    ];
+    const answerList = async () => {
+      (await page.request('GET', '/terminals?')).answer(200, { items: [] });
+      (await page.request('GET', '/recordings?')).answer(200, { items });
+    };
+    await answerList();
+    const row = (n) => document.querySelectorAll('#recordings > li')[n - 1];
+    const buttons = (n) => [...row(n).querySelectorAll('.actions > *')].map((b) => b.textContent).join();
+    await page.until('the list', () => row(5));
+    page.equal([1, 2, 3, 4, 5].map(buttons).join(' '), 'Delete Delete  Replay ');
+    page.equal(row(1).textContent.includes(', Bob'), true);
+    page.equal(row(5).textContent.includes('Deleted by <b>Ann</b> on '), true);
+    page.equal(row(5).textContent.includes("couldn't be removed yet"), true);
+
+    const dialog = () => document.querySelector('dialog');
+    const press = (text) => [...dialog().querySelectorAll('button')].find((b) => b.textContent === text).click();
+    row(1).querySelector('.actions button').click();
+    for (const shown of ['ClickHouse → Echo', 'Run by Bob', new Date(RECORDING.startedAt).toLocaleString(), '00:40']) {
+      page.equal(dialog().textContent.includes(shown), true);
+    }
+    // It isn't sent without the reason
+    press('Delete');
+    await page.sleep(50);
+    page.equal(page.waiting('POST', '/recordings'), false);
+    press('Cancel');
+    await page.until('it closes', () => !dialog());
+
+    row(1).querySelector('.actions button').click();
+    dialog().querySelector('input').value = ' ';
+    press('Delete');
+    let request = await page.request('POST', '/recordings/r1/deletion');
+    request.answer(400, { detail: 'Invalid', errors: [{ field: 'reason', message: 'is needed' }] });
+    await page.until('the error', () => dialog().textContent.includes('The reason is needed'));
+    dialog().querySelector('input').value = 'Has a password';
+    press('Delete');
+    request = await page.request('POST', '/recordings/r1/deletion');
+    page.equal(request.text, '{"reason":"Has a password"}');
+    // A refresh doesn't close it, and what it shows can be older
+    refresh();
+    await answerList();
+    await page.sleep(50);
+    page.equal(dialog().open, true);
+    items[0] = recording('r1', { actions: [], deletion: { deletedAt: '2026-01-03T00:00:00Z', deletedBy: 'Sam', fileDeleted: true } });
+    request.answer(200, items[0]);
+    await answerList();
+    await page.until('it closes', () => !dialog() && row(1).textContent.includes('Deleted by Sam'));
+    page.equal(buttons(1), '');
+
+    // Otherwise only this one changes, so that the others stay where they are
+    row(2).querySelector('.actions button').click();
+    press('Delete');
+    (await page.request('POST', '/recordings/r2/deletion')).answer(200, { ...items[0], id: 'r2' });
+    await page.until('it changes', () => row(2).textContent.includes('Deleted by Sam'));
+    page.equal(page.waiting('GET', '/recordings'), false);
+    items[0] = recording('r1', { recordingRequired: false });
+    refresh();
+    await answerList();
+    await page.until('the list', () => buttons(1) === 'Delete');
+    row(1).querySelector('.actions button').click();
+    press('Delete');
+    request = await page.request('POST', '/recordings/r1/deletion');
+    press('Cancel');
+    await page.until('it closes', () => !dialog());
+    request.answer(409, { detail: 'Already deleted' });
+    await page.until('the error', () => page.text('error') === 'Already deleted');
   },
 
   async 'replay: offers downloads only with permission'(page) {

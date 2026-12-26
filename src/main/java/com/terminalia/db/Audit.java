@@ -13,7 +13,10 @@ import org.jspecify.annotations.Nullable;
 public final class Audit {
   private static final Logger LOGGER = LogManager.getLogger(Audit.class);
 
-  public enum Type { SIGN_IN, LAUNCH, ATTACH, DETACH, TERMINATE, END, RECORD, VIEW_RECORDING, DOWNLOAD_RECORDING, IMPORT }
+  public enum Type {
+    SIGN_IN, LAUNCH, ATTACH, DETACH, TERMINATE, END, RECORD, VIEW_RECORDING, DOWNLOAD_RECORDING, DELETE_RECORDING,
+    IMPORT
+  }
 
   public enum Outcome { ALLOWED, DENIED, FAILED }
 

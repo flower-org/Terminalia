@@ -437,11 +437,16 @@ function runningItem(terminal) {
 }
 
 function recordingItem(recording) {
-  const replayable = recording.state === 'COMPLETE' || recording.state === 'INCOMPLETE';
+  const deleted = recording.deletion;
+  const replayable = !deleted && (recording.state === 'COMPLETE' || recording.state === 'INCOMPLETE');
   const length = replayable ? `, ${formatDuration(recording.durationMillis)}` : recording.state === 'RECORDING' ? ', still recording' : '';
-  const problem = recordingProblem(recording);
-  const whose = recording.userId === me.id ? '' : `, user ${recording.userId}`;
-  return element(
+  const problem = deleted
+    ? `Deleted by ${deleted.deletedBy} on ${formatTime(deleted.deletedAt)}${deleted.fileDeleted ? '' : ". Its file couldn't be removed yet. The gateway tries again every hour"}`
+    : recordingProblem(recording);
+  const whose = recording.userId === me.id ? '' : `, ${recording.userName}`;
+  const deletable = recording.state !== 'RECORDING' && recording.actions.includes('DELETE');
+  const remove = element('button', { type: 'button', textContent: 'Delete' });
+  const item = element(
     'li',
     { className: 'row' },
     showToolButton(recording),
@@ -450,15 +455,72 @@ function recordingItem(recording) {
       {},
       element('strong', { textContent: pathOf(recording) }),
       element('p', { className: 'soft', textContent: `${formatTime(recording.startedAt)}${length}${whose}` }),
-      problem && element('p', { className: 'error', textContent: problem }),
+      problem && element('p', { className: deleted ? 'soft' : 'error', textContent: problem }),
     ),
     element(
       'div',
       { className: 'actions' },
       replayable && recording.actions.includes('REPLAY') ? element('a', { className: 'button', href: `/recordings/${recording.id}`, textContent: 'Replay' }) : null,
       replayable && recording.actions.includes('DOWNLOAD') ? downloadMenu(recording) : null,
+      deletable ? remove : null,
     ),
   );
+  remove.addEventListener('click', () => askToDelete(recording, item));
+  return item;
+}
+
+/** Shows which recording it is, as an admin may not be able to replay it. `item` is its place in the list. */
+function askToDelete(recording, item) {
+  const required = recording.recordingRequired;
+  const reason = element('input', { required, maxLength: 1000, autocomplete: 'off' });
+  const error = element('p', { className: 'error', hidden: true });
+  error.role = 'alert';
+  const cancel = element('button', { type: 'button', textContent: 'Cancel' });
+  const confirm = element('button', { className: 'danger', textContent: 'Delete' });
+  const length = recording.durationMillis === undefined ? '' : `, ${formatDuration(recording.durationMillis)}`;
+  const form = element(
+    'form',
+    { className: 'fields' },
+    element('h2', { textContent: 'Delete this recording?' }),
+    element(
+      'div',
+      {},
+      element('strong', { textContent: pathOf(recording) }),
+      element('p', { textContent: `Run by ${recording.userName}` }),
+      element('p', { textContent: `${formatTime(recording.startedAt)}${length}` }),
+    ),
+    element('p', { className: 'soft', textContent: "It can't be restored. Copies that were downloaded remain." }),
+    element('label', {}, required ? 'Reason, as this tool had to be recorded' : 'Reason (optional)', reason),
+    error,
+    element('div', { className: 'actions' }, cancel, confirm),
+  );
+  const dialog = element('dialog', {}, form);
+  cancel.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => dialog.remove());
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    confirm.disabled = true;
+    error.hidden = true;
+    try {
+      const deleted = await (await call('POST', `/recordings/${recording.id}/deletion`, { reason: reason.value })).json();
+      dialog.close();
+      // The list may have been refreshed meanwhile
+      if (item.isConnected) item.replaceWith(recordingItem(deleted));
+      else await refresh();
+    } catch (e) {
+      // The user may have closed it meanwhile
+      if (!dialog.isConnected) {
+        showError(e);
+        return;
+      }
+      const [field] = e.fields ?? [];
+      error.textContent = field ? `The reason ${field.message}` : e.message;
+      error.hidden = false;
+      confirm.disabled = false;
+    }
+  });
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function showRunning() {

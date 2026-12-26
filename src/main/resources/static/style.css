@@ -41,7 +41,7 @@ a { color: var(--accent); }
 .show-tool + div { flex: 1; }
 @media (max-width: 34rem) {
   #running .row, #recordings .row { flex-wrap: wrap; gap: .5rem 1rem; }
-  #running .actions, #recordings .actions { flex: 1 0 100%; justify-content: flex-end; }
+  #running .actions, #recordings .actions { flex: 1 0 100%; justify-content: flex-end; flex-wrap: wrap; }
 }
 #tools li:focus { outline: none; box-shadow: -.6rem 0 var(--page), -.75rem 0 var(--accent); }
 .row .actions { display: flex; gap: .5rem; flex: none; }
@@ -51,6 +51,8 @@ button, .button { font: inherit; padding: .3rem .8rem; border: 1px solid var(--l
 button:hover:enabled, .button:hover { border-color: var(--accent); }
 button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 button.main:hover:enabled { background: #b8e097; }
+button.danger { background: var(--over); border-color: var(--over); color: #fff; font-weight: 600; }
+button.danger:hover:enabled { background: #d63b3b; border-color: var(--bad); }
 button:disabled { opacity: .5; cursor: default; }
 button.icon { display: flex; padding: .45rem .7rem; }
 button.active { border-color: var(--accent); color: var(--accent); }
@@ -59,6 +61,12 @@ button.icon svg { width: 1rem; height: 1rem; fill: currentColor; }
 form { max-width: 26rem; margin-top: .5rem; }
 .fields { display: grid; gap: .75rem; margin-top: .75rem; }
 form:empty { margin: 0; }
+dialog { width: 28rem; max-width: calc(100vw - 2rem); padding: 1.25rem; border: 1px solid var(--line); border-radius: 3px;
+  background: var(--raised); color: inherit; overflow-wrap: anywhere; }
+dialog::backdrop { background: rgb(0 0 0 / .6); }
+dialog form { max-width: none; margin: 0; }
+dialog h2, dialog p { margin: 0; }
+dialog .actions { display: flex; gap: .5rem; justify-content: flex-end; }
 label { display: grid; gap: .2rem; }
 label.check { display: flex; gap: .5rem; align-items: center; }
 /* Inputs would otherwise be wider than a narrow window */
@@ -111,8 +119,8 @@ header.bar { position: relative; }
 .menu small + button { margin-top: .5rem; }
 .menu .warning, .bar .warning { color: var(--bad); }
 .bar .warning { white-space: nowrap; }
-/* On the start page, it belongs to one recording */
-.list .download { position: relative; }
+/* On the start page, it belongs to one recording. It starts at the right edge, whatever is beside its button */
+.list .actions { position: relative; }
 .list .menu { right: 0; max-width: calc(100vw - 2rem); }
 .bar input[type=number] { width: 5rem; }
 .bar h1 { font-size: 1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

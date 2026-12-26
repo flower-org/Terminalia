@@ -150,17 +150,24 @@ CREATE TABLE recordings (
   duration_millis  BIGINT      NULL,
   started_at       DATETIME(3) NOT NULL,
   expires_at       DATETIME(3) NOT NULL,
+  -- By an admin. The row stays until it expires. NULL if it isn't deleted
+  deleted_at       DATETIME(3) NULL,
+  deleted_by       VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  -- NULL as long as its file may still exist
+  file_deleted_at  DATETIME(3) NULL,
   UNIQUE KEY uk_terminal (terminal_id),
   KEY idx_user_started (user_id, started_at),
   KEY idx_started (started_at, id),
   KEY idx_expires (expires_at),
+  KEY idx_deleted (deleted_at),
   KEY idx_tool_parent_started (tool_id, parent_id, started_at),
   -- For what a role allows of a zone or system, without the tools it takes away
   KEY idx_parent_tool_started (parent_id, tool_id, started_at),
   FOREIGN KEY (user_id) REFERENCES users (id),
   FOREIGN KEY (tool_id) REFERENCES tools (id),
   FOREIGN KEY (parent_id) REFERENCES scopes (id),
-  FOREIGN KEY (terminal_id) REFERENCES terminals (id)
+  FOREIGN KEY (terminal_id) REFERENCES terminals (id),
+  FOREIGN KEY (deleted_by) REFERENCES users (id)
 ) ENGINE = InnoDB;
 
 -- Append-only: grant the gateway's account only SELECT and INSERT on it
@@ -183,4 +190,4 @@ CREATE TABLE audit_events (
 ) ENGINE = InnoDB;
 
 -- As in com.terminalia.db.Database
-INSERT INTO schema_version (version) VALUES (5);
+INSERT INTO schema_version (version) VALUES (6);

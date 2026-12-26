@@ -70,7 +70,19 @@ public final class TerminalStore {
       @Nullable Long durationMillis,
       LocalDateTime startedAt,
       LocalDateTime expiresAt,
-      ToolPath path) {}
+      ToolPath path,
+      String userName,
+      boolean required,
+      @Nullable Deletion deletion) {
+    public RecordingRow deleted(Deletion now) {
+      return new RecordingRow(
+          id, userId, terminalId, toolId, toolName, inputRecorded, state, problem, sizeBytes, durationMillis, startedAt,
+          expiresAt, path, userName, required, now);
+    }
+  }
+
+  /** That an admin has deleted a recording. The file may still have to follow. */
+  public record Deletion(LocalDateTime at, String by, boolean fileDeleted) {}
 
   /** How a recording ended. The size and duration are of what can be replayed. */
   public record RecordingEnd(
@@ -102,11 +114,14 @@ public final class TerminalStore {
   private static final String TERMINALS =
       "SELECT t.id, t.user_id, t.tool_id, t.tool_name, t.state, t.termination_reason, t.exit_code, t.created_at,"
           + " t.ended_at, r.id AS recording_id, t.recorded, t.parent_id, t.zone_name, t.system_name"
-          + " FROM terminals t LEFT JOIN recordings r ON r.state <> 'FAILED' AND " + AVAILABLE + " WHERE ";
+          + " FROM terminals t LEFT JOIN recordings r ON r.state <> 'FAILED' AND r.deleted_at IS NULL AND "
+          + AVAILABLE + " WHERE ";
 
   private static final String RECORDING =
       "r.id, r.user_id, r.terminal_id, r.tool_id, t.tool_name, r.input_recorded, r.size_bytes, r.duration_millis,"
-          + " r.started_at, r.expires_at, r.state, r.problem, r.parent_id, t.zone_name, t.system_name";
+          + " r.started_at, r.expires_at, r.state, r.problem, r.parent_id, t.zone_name, t.system_name,"
+          + " t.recording_required, (SELECT u.display_name FROM users u WHERE u.id = r.user_id) AS user_name, r.deleted_at,"
+          + " (SELECT u.display_name FROM users u WHERE u.id = r.deleted_by) AS deleted_by_name, r.file_deleted_at";
 
   private static final String ORDER = " ORDER BY r.started_at DESC, r.id DESC LIMIT ?";
 
@@ -251,7 +266,8 @@ public final class TerminalStore {
   }
 
   public CompletableFuture<List<String>> unfinishedRecordings() {
-    return ids("SELECT id FROM recordings WHERE state IN ('RECORDING', 'UNREADABLE')", Tuple.tuple());
+    return ids(
+        "SELECT id FROM recordings WHERE state IN ('RECORDING', 'UNREADABLE') AND deleted_at IS NULL", Tuple.tuple());
   }
 
   private CompletableFuture<List<String>> ids(String sql, Tuple values) {
@@ -341,6 +357,38 @@ public final class TerminalStore {
     return database.read(c -> c.preparedQuery("DELETE FROM recordings WHERE id = ?").execute(Tuple.of(id)).mapEmpty());
   }
 
+  /**
+   * Marks it as deleted {@code now}, together with its audit entry: from then on, nobody can replay it. Returns false if
+   * it's still being recorded, has expired or is deleted already.
+   */
+  public CompletableFuture<Boolean> markDeleted(String id, String userId, LocalDateTime now, Audit.Event event) {
+    return database.transaction(
+        c ->
+            c.preparedQuery(
+                    "UPDATE recordings SET deleted_at = ?, deleted_by = ? WHERE id = ? AND deleted_at IS NULL"
+                        + " AND state <> 'RECORDING' AND expires_at > ?")
+                .execute(Tuple.of(now, userId, id, now))
+                .compose(
+                    updated ->
+                        updated.rowCount() == 0
+                            ? Future.succeededFuture(false)
+                            : Audit.insert(c, event).map(ignored -> true)));
+  }
+
+  /** Those marked as deleted whose files may still exist. */
+  public CompletableFuture<List<String>> deletedWithFiles() {
+    return ids(
+        "SELECT id FROM recordings WHERE deleted_at IS NOT NULL AND file_deleted_at IS NULL LIMIT 1000", Tuple.tuple());
+  }
+
+  public CompletableFuture<Void> fileDeleted(String id) {
+    return database.read(
+        c ->
+            c.preparedQuery("UPDATE recordings SET file_deleted_at = ? WHERE id = ? AND deleted_at IS NOT NULL")
+                .execute(Tuple.of(now(), id))
+                .mapEmpty());
+  }
+
   /** The id of the directory that the recordings are in, if it's known yet. */
   public CompletableFuture<Optional<String>> recordingStorage() {
     return ids("SELECT id FROM recording_storage", Tuple.tuple()).thenApply(ids -> ids.stream().findFirst());
@@ -377,14 +425,15 @@ public final class TerminalStore {
 
   private static final Pattern PLAIN = Pattern.compile("[a-z0-9:/-]+");
 
+  /** From a place, which a recording is unless the database is damaged. */
+  private static final String ANYWHERE = "(r.parent_id LIKE 'zone:%' OR r.parent_id LIKE 'system:%/%')";
+
   /** In parentheses. The ids are in the text, as a statement can't have more than 65,535 parameters. */
   private static String condition(Access.Visible visible) {
     List<String> either = new ArrayList<>();
     if (!visible.tools().isEmpty()) {
-      // Not from what isn't a place, if the database is damaged
       either.add(
-          "r.tool_id IN " + list(visible.tools())
-              + " AND (r.parent_id LIKE 'zone:%' OR r.parent_id LIKE 'system:%/%')");
+          "r.tool_id IN " + list(visible.tools()) + " AND " + ANYWHERE);
     }
     visible
         .places()
@@ -407,7 +456,8 @@ public final class TerminalStore {
   }
 
   /**
-   * Those that {@code access} lets {@code viewer} replay at least, and only {@code userId}'s if it isn't null.
+   * Those that {@code access} lets {@code viewer} replay at least, or {@code all}, as admins see. Only {@code userId}'s
+   * if it isn't null.
    *
    * <p>If that's many, the newest have enough for a page. If it's few, an index finds them, but is slow for many. The
    * database can't tell which it is, and with the wrong one it reads all recordings there are. So this tries the newest
@@ -416,14 +466,15 @@ public final class TerminalStore {
   public CompletableFuture<Page<RecordingRow>> recordings(
       String viewer,
       Access access,
+      boolean all,
       @Nullable String userId,
       @Nullable String toolId,
       @Nullable LocalDateTime from,
       @Nullable LocalDateTime before,
       Page.@Nullable Cursor after,
       int limit) {
-    String own = condition(access.visible(true));
-    String others = condition(access.visible(false));
+    String own = all ? ANYWHERE : condition(access.visible(true));
+    String others = all ? ANYWHERE : condition(access.visible(false));
     LocalDateTime now = now();
     Tuple range = Tuple.tuple();
     String newest = "SELECT r.started_at FROM recordings r WHERE 1 = 1" + between(from, before, after, range);
@@ -447,18 +498,18 @@ public final class TerminalStore {
                         if (rows.size() > limit || since == null) {
                           return CompletableFuture.completedFuture(rows);
                         }
-                        Tuple all = Tuple.of(now, viewer);
+                        Tuple both = Tuple.of(now, viewer);
                         // The user may own much and see little of it, or the other way round. That the database can tell
                         String mine =
-                            from(BY_USER + ", " + BY_RIGHTS) + "r.user_id = ? AND " + own + of(userId, toolId, all)
-                                + between(from, before, after, all) + ORDER;
-                        all.addInteger(limit + 1).addLocalDateTime(now).addString(viewer);
+                            from(BY_USER + ", " + BY_RIGHTS) + "r.user_id = ? AND " + own + of(userId, toolId, both)
+                                + between(from, before, after, both) + ORDER;
+                        both.addInteger(limit + 1).addLocalDateTime(now).addString(viewer);
                         String theirs =
                             from(userId == null ? BY_RIGHTS : BY_USER + ", " + BY_RIGHTS) + "r.user_id <> ? AND " + others
-                                + of(userId, toolId, all) + between(from, before, after, all) + ORDER;
+                                + of(userId, toolId, both) + between(from, before, after, both) + ORDER;
                         return recordings(
                             "(" + mine + ") UNION ALL (" + theirs + ") ORDER BY started_at DESC, id DESC LIMIT ?",
-                            all.addInteger(limit + 1).addInteger(limit + 1));
+                            both.addInteger(limit + 1).addInteger(limit + 1));
                       });
             })
         .thenApply(rows -> Page.of(rows, limit, r -> new Page.Cursor(r.startedAt(), r.id())));
@@ -522,10 +573,12 @@ public final class TerminalStore {
 
   private static RecordingRow recording(Row row) {
     String problem = row.getString(11);
+    LocalDateTime deletedAt = row.getLocalDateTime(17);
     return new RecordingRow(
         row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getBoolean(5),
         RecordingState.fromValue(row.getString(10)), problem == null ? null : RecordingProblem.fromValue(problem),
         row.getLong(6), row.getLong(7), row.getLocalDateTime(8), row.getLocalDateTime(9),
-        path(row, 12));
+        path(row, 12), row.getString(16), row.getBoolean(15),
+        deletedAt == null ? null : new Deletion(deletedAt, row.getString(18), row.getValue(19) != null));
   }
 }

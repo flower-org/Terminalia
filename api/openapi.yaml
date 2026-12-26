@@ -204,7 +204,7 @@ paths:
     get:
       tags: [Recordings]
       operationId: listRecordings
-      summary: List recordings the caller may view, newest first
+      summary: List recordings the caller may replay, newest first. Admins get all
       parameters:
         - name: toolId
           in: query
@@ -253,6 +253,41 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         default: { $ref: "#/components/responses/UnexpectedError" }
 
+  /recordings/{recordingId}/deletion:
+    post:
+      tags: [Recordings]
+      operationId: deleteRecording
+      summary: Delete a recording, as an admin
+      description: >
+        From then on, nobody can replay or download it. Its file is deleted at once if possible, otherwise
+        later. What is known about it stays until it expires. The audit log has each deletion, and each one that is
+        refused, except for requests that are malformed.
+      parameters:
+        - name: recordingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeletionRequest" }
+      responses:
+        "200":
+          description: The recording is deleted. This is what stays
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Recording" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: It is still being recorded, or is already deleted
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
   /recordings/{recordingId}/content:
     get:
       tags: [Recordings]
@@ -274,6 +309,11 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: The state is not COMPLETE or INCOMPLETE, so there is nothing to download now
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: An admin has deleted the recording
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
@@ -302,6 +342,11 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: The state is not COMPLETE or INCOMPLETE, so there is nothing to download now
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: An admin has deleted the recording
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
@@ -624,11 +669,11 @@ components:
 
     RecordingAction:
       type: string
-      enum: [REPLAY, DOWNLOAD]
+      enum: [REPLAY, DOWNLOAD, DELETE]
 
     Recording:
       type: object
-      required: [id, terminalId, toolId, toolName, userId, state, startedAt, inputRecorded, expiresAt, zone, actions]
+      required: [id, terminalId, toolId, toolName, userId, userName, state, startedAt, inputRecorded, recordingRequired, expiresAt, zone, actions]
       properties:
         id: { type: string, format: uuid }
         terminalId: { type: string, format: uuid }
@@ -643,6 +688,7 @@ components:
         userId:
           type: string
           description: The user who ran the tool
+        userName: { type: string }
         state: { $ref: "#/components/schemas/RecordingState" }
         problem: { $ref: "#/components/schemas/RecordingProblem" }
         startedAt: { type: string, format: date-time }
@@ -657,15 +703,42 @@ components:
         inputRecorded:
           type: boolean
           description: Whether keystrokes were recorded as well as output
+        recordingRequired:
+          type: boolean
+          description: Whether the tool had to be recorded when it was launched. If so, deleting this needs a reason
         expiresAt:
           type: string
           format: date-time
           description: When the recording will be deleted
+        deletion:
+          allOf: [{ $ref: "#/components/schemas/Deletion" }]
+          description: Absent if no admin has deleted it. Otherwise it can no longer be replayed
         actions:
           type: array
           items: { $ref: "#/components/schemas/RecordingAction" }
           description: >
-            What the caller's roles allow now. Whether there is something to replay or download depends on the state
+            What the caller may do now, which is nothing if it is deleted. Whether there is something to replay,
+            download or delete also depends on the state
+
+    Deletion:
+      type: object
+      required: [deletedAt, deletedBy, fileDeleted]
+      properties:
+        deletedAt: { type: string, format: date-time }
+        deletedBy:
+          type: string
+          description: The name of the admin
+        fileDeleted:
+          type: boolean
+          description: Whether its file is certainly gone. If not, the gateway tries again every hour
+
+    DeletionRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 1000
+          description: Goes to the audit log. Required if `recordingRequired`, with at least a letter or digit
 
     RecordingPage:
       type: object

@@ -109,10 +109,11 @@ interface TerminalProcess {
 | `GET /api/v1/terminals` | The caller's terminals |
 | `GET /api/v1/terminals/{id}` | State and exit code |
 | `DELETE /api/v1/terminals/{id}` | Terminate |
-| `GET /api/v1/recordings` | Recordings the caller may replay, and whether they may download them |
+| `GET /api/v1/recordings` | Recordings the caller may replay, and whether they may download them. All for admins |
 | `GET /api/v1/recordings/{id}` | One recording's state, size and duration |
 | `GET /api/v1/recordings/{id}/content` | The recording, for replay |
 | `GET /api/v1/recordings/{id}/download` | The recording, to keep as a file |
+| `POST /api/v1/recordings/{id}/deletion` | Delete it, only for admins |
 
 A client never sends a command string. It sends a tool ID and named parameters:
 
@@ -196,7 +197,7 @@ The start page, the preview and the launch all use the same code for this, `Acce
 
 ### Admins
 
-**Admins** will administer Terminalia in the browser: first delete recordings, later manage tools and users. Being an admin gives no right to launch tools, to see or end others' terminals, or to replay or download recordings. Those need a role, as for everyone else.
+**Admins** can [delete recordings](#deleting-recordings), and will manage tools and users in the browser. Being an admin gives no right to launch tools, to see or end others' terminals, or to replay or download recordings. Those need a role, as for everyone else.
 
 - **A role with `admin: true` makes its users admins.** It is looked up with every request, like all rights, so a change counts at once. The import names the roles that begin or stop to do this, and so does the audit log.
 - **The settings can name one more admin**, `terminalia.identity.admin`, as in their certificate. They can always sign in and are always an admin, even if an import has left them out, disabled them or deleted their role. So there is a way back after a mistake.
@@ -288,12 +289,24 @@ roles:
 - **All users may replay their own recordings**, whatever their roles say, unless the zone has `ownReplay: false`. That gives nothing for other users' recordings, and no downloads.
 - **What counts is where the tool was when it was launched**, not where it is now. An entry for the tool itself goes wherever the tool does.
 - **Rights are for past recordings too**, and also for tools that are retired. A change counts from the next request. They are separate from launches: they need no right to run the tool, and give none, nor access to a running terminal.
-- **A recording that the user may not replay does not exist for them.** It is not in the list, also not as a gap in a page, and asking for it by ID gives 404, as for an ID that was never used. The response for a terminal leaves out its ID. The audit log has the attempt.
+- **A recording that the user may not replay does not exist for them.** Only admins see that it is there. It is not in the list, also not as a gap in a page, and asking for it by ID gives 404, as for an ID that was never used. The response for a terminal leaves out its ID. The audit log has the attempt.
 - **Each recording comes with its `actions`**, which the pages use to offer *Replay* and *Download*. The gateway checks again with every request.
 - **A list is as fast with a long history as with a short one.** Its query has the role's entries as conditions, such as a zone without the tools that are hidden there, and not each tool and place there is in the history. The gateway first looks through the 2,000 newest recordings, which is enough for users who may see much. If that does not fill the page, it asks again, separately for the user's own recordings and for others', through the indexes for users, places and tools. The queries name these, as with a wrong one the database reads the whole history. What remains slower is a page of recordings that are many but all older than those 2,000, as they are sorted first.
 - **Filters never decide about rights.** Whether a recording is the user's own is decided in the query, by the owner stored with it, and not by the `userId` that the request asks for.
 - A setting in the database that is not valid counts as `none` for that role, and the gateway's log says so.
 - The owner, tool and path are stored with the recording and with its terminal. If they do not agree, nobody can see the recording.
+
+### Deleting recordings
+
+Admins can delete any recording that is finished, with *Delete* on the start page.
+
+- **They see all recordings in the list**, with the tool, the owner and the time, so that they can find the right one. To replay or download one, they need a role, like everyone else.
+- **If the tool had to be recorded when it was launched, a reason is needed.** It must have at least a letter or digit, as there are many characters nobody can see. It goes to the audit log, with the admin, in the same transaction as the deletion. Changing the tool later makes no difference.
+- **From that moment on, nobody can replay or download it.** The gateway deletes the file at once. If that fails, or the disk is away, it tries again with the hourly clean-up, also after a restart. Until then the start page says so.
+- **The entry stays in the list until it would have expired**, as *Deleted by Sam*, for everyone who could see it.
+- What is still being recorded cannot be deleted, but what cannot be read can.
+- **Refused attempts are audited too**, with why: no permission, no reason, still being recorded, or already deleted.
+- Deleting does not reach copies that were downloaded, backups, or replays that are open.
 
 ### Zones and systems
 
@@ -491,7 +504,7 @@ Terminals are recorded in [asciicast v2](https://docs.asciinema.org/manual/ascii
 
 ## Audit
 
-The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recordings that could not start, recording views and downloads, also refused ones, and imports of tools and roles. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
+The audit log is separate from recordings and append-only. It covers sign-in failures, allowed and denied launches, attach and detach, termination, exit codes, recordings that could not start, recording views, downloads and deletions, also refused ones, and imports of tools and roles. Each entry includes the user, certificate serial number, source address, tool and resolved arguments. Parameters marked `sensitive` are masked.
 
 ## Data model
 
@@ -587,6 +600,9 @@ erDiagram
         bigint duration_millis "null if recording or unreadable"
         datetime started_at
         datetime expires_at
+        datetime deleted_at "null unless an admin deleted it"
+        varchar deleted_by FK "the admin"
+        datetime file_deleted_at "null while its file may still exist"
     }
     audit_events {
         varchar id PK
@@ -624,7 +640,7 @@ Rules for the tables:
 - **A disk that stalls does not stop supervision.** Recordings are flushed and deleted on threads of their own, so limits are still enforced, disabled users' terminals are still ended, and database writes are still repeated. A tool that is being recorded is ended too, but its terminal stays unfinished until the disk answers. Launches of recorded tools wait for the disk.
 - **Replays and downloads cannot take up all threads either.** At most 32 recordings are read at a time, and their files are opened on separate threads. Further requests are refused with 503 `busy` right away, and audited like any other view or download. A request gives its place back however it ends, but if the disk stalls, only once the disk answers.
 - If the directory is lost for good, delete the row in `recording_storage` and restart the gateway: it accepts the directory it has then.
-- **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (tool_id, parent_id, started_at)`, `recordings (parent_id, tool_id, started_at)`, `recordings (expires_at)` and `audit_events (occurred_at)`.
+- **Main indexes:** `terminals (user_id, created_at)`, `recordings (user_id, started_at)`, `recordings (started_at)`, `recordings (tool_id, parent_id, started_at)`, `recordings (parent_id, tool_id, started_at)`, `recordings (expires_at)`, `recordings (deleted_at)` and `audit_events (occurred_at)`.
 
 ### Transactions on Galera
 

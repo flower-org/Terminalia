@@ -8,6 +8,8 @@ import com.terminalia.api.model.CommandPart;
 import com.terminalia.api.model.CreateTerminalRequest;
 import com.terminalia.api.model.CommandPreview;
 import com.terminalia.api.model.CurrentUser;
+import com.terminalia.api.model.Deletion;
+import com.terminalia.api.model.DeletionRequest;
 import com.terminalia.api.model.Place;
 import com.terminalia.api.model.PreviewArgument;
 import com.terminalia.api.model.PreviewRequest;
@@ -29,6 +31,7 @@ import com.terminalia.db.TerminalStore;
 import com.terminalia.db.TerminalStore.RecordingRow;
 import com.terminalia.db.TerminalStore.TerminalRow;
 import com.terminalia.db.ToolStore;
+import com.terminalia.db.UserStore;
 import com.terminalia.recording.RecordingReads;
 import com.terminalia.security.AppUser;
 import com.terminalia.terminal.TerminalManager;
@@ -42,6 +45,7 @@ import com.terminalia.tool.ToolPath;
 import jakarta.servlet.http.HttpServletRequest;
 import java.math.BigDecimal;
 import java.net.URI;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -365,7 +369,9 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
       @Nullable OffsetDateTime startedBefore,
       @Nullable String cursor,
       Integer limit) {
-    String own = user().user().id();
+    AppUser caller = user();
+    String own = caller.user().id();
+    boolean admin = caller.user().admin();
     LocalDateTime from = startedAfter == null ? null : Database.utc(startedAfter.toInstant());
     LocalDateTime before = startedBefore == null ? null : Database.utc(startedBefore.toInstant());
     Page.Cursor after = Page.Cursor.parse(cursor);
@@ -374,52 +380,63 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         .thenCompose(
             access ->
                 store
-                    .recordings(own, access, userId, toolId, from, before, after, limit)
+                    .recordings(own, access, admin, userId, toolId, from, before, after, limit)
                     .thenApply(
                         page -> {
                           RecordingPage result =
                               new RecordingPage(
-                                  page.items().stream().map(row -> recording(row, level(access, own, row))).toList());
+                                  page.items().stream().map(row -> recording(row, level(access, own, row), admin)).toList());
                           result.setNextCursor(page.next());
                           return ResponseEntity.ok(result);
                         }));
   }
 
-  private static Recording recording(RecordingRow row, Access.Level level) {
+  private static Recording recording(RecordingRow row, Access.Level level, boolean admin) {
     Recording result =
         new Recording(
             UUID.fromString(row.id()), UUID.fromString(row.terminalId()), row.toolId(), row.toolName(),
-            zone(row.path()), row.userId(), row.state(), Database.utc(row.startedAt()),
-            row.inputRecorded(), Database.utc(row.expiresAt()), actions(level));
+            zone(row.path()), row.userId(), row.userName(), row.state(), Database.utc(row.startedAt()),
+            row.inputRecorded(), row.required(), Database.utc(row.expiresAt()),
+            row.deletion() == null ? actions(level, admin) : List.of());
     result.setSystem(system(row.path()));
     result.setProblem(row.problem());
     result.setSizeBytes(row.sizeBytes());
     result.setDurationMillis(row.durationMillis());
+    TerminalStore.Deletion deletion = row.deletion();
+    if (deletion != null) {
+      result.setDeletion(new Deletion(Database.utc(deletion.at()), deletion.by(), deletion.fileDeleted()));
+    }
     return result;
   }
 
-  private static List<RecordingAction> actions(Access.Level level) {
-    return switch (level) {
-      case NONE -> List.of();
-      case REPLAY -> List.of(RecordingAction.REPLAY);
-      case DOWNLOAD -> List.of(RecordingAction.REPLAY, RecordingAction.DOWNLOAD);
-    };
+  private static List<RecordingAction> actions(Access.Level level, boolean admin) {
+    List<RecordingAction> actions = new ArrayList<>();
+    if (level.compareTo(Access.Level.REPLAY) >= 0) {
+      actions.add(RecordingAction.REPLAY);
+    }
+    if (level.compareTo(Access.Level.DOWNLOAD) >= 0) {
+      actions.add(RecordingAction.DOWNLOAD);
+    }
+    if (admin) {
+      actions.add(RecordingAction.DELETE);
+    }
+    return actions;
   }
 
   /**
-   * The recording, and what the user may do with it: at least replay it. Otherwise it's as if it didn't exist. That's
-   * all the user is told, but the audit log has what it was about.
+   * The recording, and what the user's roles allow: at least to replay it, unless they're an admin. Otherwise it's as if
+   * it didn't exist. That's all the user is told, but the audit log has what it was about.
    */
-  private CompletableFuture<Map.Entry<RecordingRow, Access.Level>> permitted(
-      String id, String user, Audit.Actor actor, Audit.Type purpose) {
+  private CompletableFuture<Map.Entry<RecordingRow, Access.Level>> visible(
+      String id, UserStore.User user, Audit.Actor actor, Audit.Type purpose) {
     return tools
-        .recordingAccess(user)
+        .recordingAccess(user.id())
         .thenCombine(
             store.recording(id),
             (access, found) -> {
               RecordingRow row = found.orElse(null);
-              Access.Level level = row == null ? Access.Level.NONE : level(access, user, row);
-              if (row == null || level == Access.Level.NONE) {
+              Access.Level level = row == null ? Access.Level.NONE : level(access, user.id(), row);
+              if (row == null || (level == Access.Level.NONE && !user.admin())) {
                 audit.record(
                     new Audit.Event(
                         purpose, Audit.Outcome.DENIED, actor, row == null ? null : row.terminalId(),
@@ -434,9 +451,8 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
   public CompletableFuture<ResponseEntity<Recording>> getRecording(UUID recordingId) {
     AppUser user = user();
     // The page asks for this first. If it's refused, so is the view, which would be audited with the content
-    return permitted(
-            recordingId.toString(), user.user().id(), user.actor(request.getRemoteAddr()), Audit.Type.VIEW_RECORDING)
-        .thenApply(found -> ResponseEntity.ok(recording(found.getKey(), found.getValue())));
+    return visible(recordingId.toString(), user.user(), user.actor(request.getRemoteAddr()), Audit.Type.VIEW_RECORDING)
+        .thenApply(found -> ResponseEntity.ok(recording(found.getKey(), found.getValue(), user.user().admin())));
   }
 
   @Override
@@ -447,6 +463,79 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
   @Override
   public CompletableFuture<ResponseEntity<Resource>> downloadRecording(UUID recordingId) {
     return content(recordingId, Audit.Type.DOWNLOAD_RECORDING);
+  }
+
+  /** Letters that nobody can see: fillers for Korean ones. */
+  private static final String BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0";
+
+  /** Without a letter or digit it says nothing, even if it isn't empty: there are many characters nobody can see. */
+  private static boolean saysSomething(String reason) {
+    return reason.codePoints().anyMatch(c -> Character.isLetterOrDigit(c) && BLANK_LETTERS.indexOf(c) < 0);
+  }
+
+  /** Only for admins, whatever their roles allow with it. */
+  @Override
+  public CompletableFuture<ResponseEntity<Recording>> deleteRecording(UUID recordingId, DeletionRequest deletion) {
+    AppUser user = user();
+    Audit.Actor actor = user.actor(request.getRemoteAddr());
+    String id = recordingId.toString();
+    String given = deletion.getReason();
+    String reason = given == null || !saysSomething(given) ? "" : given.strip();
+    return visible(id, user.user(), actor, Audit.Type.DELETE_RECORDING)
+        .thenCompose(
+            found -> {
+              RecordingRow row = found.getKey();
+              if (!user.user().admin()) {
+                throw deletionRefused(row, actor, "", ApiException.denied("Only admins may delete recordings"));
+              }
+              if (row.deletion() != null) {
+                throw alreadyDeleted(row, actor);
+              }
+              if (row.state() == RecordingState.RECORDING) {
+                throw deletionRefused(
+                    row, actor, ": still being recorded",
+                    new ApiException(HttpStatus.CONFLICT, "still_recording", "The terminal is still being recorded"));
+              }
+              if (row.required() && reason.isEmpty()) {
+                throw deletionRefused(
+                    row, actor, ": no reason given",
+                    ApiException.invalidParameters(
+                        List.of(new ApiException.Field("reason", "is needed in words, as this tool had to be recorded"))));
+              }
+              LocalDateTime now = Database.utc(Instant.now());
+              Audit.Event event =
+                  new Audit.Event(
+                      Audit.Type.DELETE_RECORDING, Audit.Outcome.ALLOWED, actor, row.terminalId(), row.toolId(),
+                      reason.isEmpty() ? id : id + ": " + reason);
+              return store
+                  .markDeleted(id, user.user().id(), now, event)
+                  .thenCompose(
+                      marked -> {
+                        if (!marked) {
+                          throw alreadyDeleted(row, actor);
+                        }
+                        return manager.deleteMarkedRecording(id);
+                      })
+                  // It's done, whatever happens now. It could expire at this moment, so it isn't read again
+                  .thenApply(
+                      gone -> row.deleted(new TerminalStore.Deletion(now, user.user().displayName(), gone)));
+            })
+        .thenApply(row -> ResponseEntity.ok(recording(row, Access.Level.NONE, true)));
+  }
+
+  private ApiException alreadyDeleted(RecordingRow row, Audit.Actor actor) {
+    return deletionRefused(
+        row, actor, ": already deleted or expired",
+        new ApiException(
+            HttpStatus.CONFLICT, "already_deleted", "The recording has already been deleted, or has expired"));
+  }
+
+  /** Audits that, and returns {@code answer}. */
+  private ApiException deletionRefused(RecordingRow row, Audit.Actor actor, String why, ApiException answer) {
+    audit.record(
+        new Audit.Event(
+            Audit.Type.DELETE_RECORDING, Audit.Outcome.DENIED, actor, row.terminalId(), row.toolId(), row.id() + why));
+    return answer;
   }
 
   /** Closed however the request ends: also if it times out, or its client goes, before the recording is open. */
@@ -477,15 +566,19 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     Audit.Actor actor = user.actor(request.getRemoteAddr());
     String id = recordingId.toString();
     RecordingReads.Read read = readForRequest();
-    return permitted(id, user.user().id(), actor, purpose)
+    return visible(id, user.user(), actor, purpose)
         .thenCompose(
             found -> {
               RecordingRow row = found.getKey();
               boolean download = purpose == Audit.Type.DOWNLOAD_RECORDING;
-              if (download && found.getValue() != Access.Level.DOWNLOAD) {
+              if (found.getValue().compareTo(download ? Access.Level.DOWNLOAD : Access.Level.REPLAY) < 0) {
                 audit.record(
                     new Audit.Event(purpose, Audit.Outcome.DENIED, actor, row.terminalId(), row.toolId(), id));
-                throw ApiException.denied("You have no permission to download this recording");
+                throw ApiException.denied(
+                    "You have no permission to " + (download ? "download" : "replay") + " this recording");
+              }
+              if (row.deletion() != null) {
+                throw new ApiException(HttpStatus.GONE, "deleted", "The recording has been deleted");
               }
               if (row.state() == RecordingState.UNREADABLE) {
                 throw new ApiException(HttpStatus.CONFLICT, "unreadable", "The recording can't be read at the moment");
