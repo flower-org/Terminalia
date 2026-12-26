@@ -520,6 +520,8 @@ erDiagram
     scopes ||--o{ terminals : "launched from"
     scopes ||--o{ role_permissions : "allowed by"
     tools ||--o{ terminals : "launched as"
+    tool_versions ||--o| tools : "is now"
+    tool_versions ||--o{ terminals : "launched with"
     users ||--o{ terminals : runs
     users ||--o{ recordings : "recorded from"
     terminals ||--o| recordings : "recorded as"
@@ -555,9 +557,14 @@ erDiagram
     tools {
         varchar id PK "such as tail-app-log"
         varchar scope_id FK, UK
-        bigint version "increases with every change of the definition"
-        json definition "backend, executable, arguments, parameters"
+        bigint version FK "the definition that is launched now"
         datetime updated_at
+    }
+    tool_versions {
+        varchar tool_id PK
+        bigint version PK "1 for the first, one more with every change of the definition"
+        json definition "backend, executable, arguments, parameters"
+        datetime created_at
     }
     role_permissions {
         varchar role_id PK, FK
@@ -575,7 +582,7 @@ erDiagram
         varchar zone_name "as it was at launch"
         varchar system_name "as it was at launch, null without a system"
         varchar tool_name "as it was at launch"
-        bigint tool_version "as it was at launch"
+        bigint tool_version FK "as it was at launch"
         varchar backend "local, ssh or podman"
         varchar host "only for ssh"
         json command "executable and arguments, sensitive values masked"
@@ -631,6 +638,7 @@ Conventions, following Poplavok's Ephemra schema:
 Rules for the tables:
 
 - **Users are disabled, and zones, systems and tools retired, not deleted**, so terminals and audit entries always point to a real one.
+- **Every definition of a tool is kept**, in `tool_versions`. The import adds a version when the definition has changed, which includes the tool's name. It adds none when a tool moves, when its zone or system is renamed, when it is retired or comes back, or when the same file is imported again. Versions are never changed or deleted, and a foreign key makes sure that the one a terminal was launched with, and the one a tool has now, exist. So a password written into a definition by mistake stays in its old version: change the password.
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
 - **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.
 - **Expired recordings** can no longer be seen from that moment on. The hourly clean-up then deletes both the file and the row. The terminal and its audit entries remain.

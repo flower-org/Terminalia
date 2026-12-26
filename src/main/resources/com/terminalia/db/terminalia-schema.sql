@@ -53,17 +53,28 @@ CREATE TABLE scopes (
   FOREIGN KEY (parent_id) REFERENCES scopes (id)
 ) ENGINE = InnoDB;
 
+-- Every definition a tool has had. Rows are only added, never changed or deleted: a terminal refers to the one it was
+-- launched with
+CREATE TABLE tool_versions (
+  tool_id     VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- 1 for the first, and one more with every change of the definition. Not with a tool's place, or its retirement
+  `version`   BIGINT       NOT NULL,
+  -- The whole definition as JSON: backend, executable, arguments, parameters (com.terminalia.tool.Tool)
+  definition  MEDIUMTEXT CHARACTER SET utf8mb4 NOT NULL,
+  created_at  DATETIME(3)  NOT NULL,
+  PRIMARY KEY (tool_id, `version`)
+) ENGINE = InnoDB;
+
 CREATE TABLE tools (
   id          VARCHAR(64)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
   -- Its name, its place, and whether it can be used
   scope_id    VARCHAR(136) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-  -- Incremented with every change of the definition
+  -- Of its definitions, the one that's launched now
   `version`   BIGINT       NOT NULL,
-  -- The whole definition as JSON: backend, executable, arguments, parameters (com.terminalia.tool.Tool)
-  definition  MEDIUMTEXT CHARACTER SET utf8mb4 NOT NULL,
   updated_at  DATETIME(3)  NOT NULL,
   UNIQUE KEY uk_scope (scope_id),
-  FOREIGN KEY (scope_id) REFERENCES scopes (id)
+  FOREIGN KEY (scope_id) REFERENCES scopes (id),
+  FOREIGN KEY (id, `version`) REFERENCES tool_versions (tool_id, `version`)
 ) ENGINE = InnoDB;
 
 -- What roles allow. NULL is inherited: by a tool from its system or zone, and by a system from its zone.
@@ -123,6 +134,7 @@ CREATE TABLE terminals (
   KEY idx_ended (ended_at),
   FOREIGN KEY (user_id) REFERENCES users (id),
   FOREIGN KEY (tool_id) REFERENCES tools (id),
+  FOREIGN KEY (tool_id, tool_version) REFERENCES tool_versions (tool_id, `version`),
   FOREIGN KEY (parent_id) REFERENCES scopes (id)
 ) ENGINE = InnoDB;
 
@@ -190,4 +202,4 @@ CREATE TABLE audit_events (
 ) ENGINE = InnoDB;
 
 -- As in com.terminalia.db.Database
-INSERT INTO schema_version (version) VALUES (6);
+INSERT INTO schema_version (version) VALUES (7);

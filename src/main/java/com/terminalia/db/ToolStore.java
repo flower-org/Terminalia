@@ -13,6 +13,7 @@ import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -59,12 +60,16 @@ public final class ToolStore {
   /** Of the 65,535 bytes the column has. */
   private static final int MAX_DETAILS = 60_000;
 
+  /** Each tool with the definition that's launched now. Terminals may have had earlier ones, which stay as well. */
+  private static final String CURRENT =
+      " FROM tools t JOIN tool_versions v ON v.tool_id = t.id AND v.version = t.version";
+
   /** All tools with their zone, and the system if they're in one: the parent is either. */
   private static final String TOOLS =
-      "SELECT t.id AS tool_id, t.version, t.definition, parent.id AS parent_id, zone.name AS zone_name,"
+      "SELECT t.id AS tool_id, t.version, v.definition, parent.id AS parent_id, zone.name AS zone_name,"
           + " IF(parent.id = zone.id, NULL, parent.name) AS system_name, zone.recording_optional, NULL AS role_id,"
           + " NULL AS setting_id, NULL AS launch, NULL AS limits, s.id AS scope_id, zone.id AS zone_id, s.name AS tool_name"
-          + " FROM tools t JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
+          + CURRENT + " JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
           + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id) WHERE s.retired = 0";
 
   /**
@@ -248,7 +253,7 @@ public final class ToolStore {
   /** The accounts Podman tools run as, retired tools included: they may have left containers. */
   public CompletableFuture<List<String>> podmanAccounts() {
     return database
-        .read(c -> c.query("SELECT id, definition FROM tools").execute())
+        .read(c -> c.query("SELECT t.id, v.definition" + CURRENT).execute())
         .thenApply(
             rows -> {
               Set<String> accounts = new LinkedHashSet<>();
@@ -564,7 +569,7 @@ public final class ToolStore {
               });
     }
 
-    /** No if the stored one can't be read: it's replaced then. */
+    /** No if the stored one can't be read: the tool gets a new version then. */
     private static boolean isSame(@Nullable String stored, Tool tool) {
       try {
         return stored != null && tool.equals(tool(stored));
@@ -573,34 +578,48 @@ public final class ToolStore {
       }
     }
 
+    /**
+     * A changed definition is a new version, after the latest there ever was: none is overwritten. A tool that's only
+     * linked to the wrong scope keeps its version.
+     */
     private Future<Void> tools() {
-      return run("SELECT id, version, definition, scope_id FROM tools FOR UPDATE")
+      Map<String, Long> latest = new HashMap<>();
+      return run("SELECT tool_id, MAX(version) FROM tool_versions GROUP BY tool_id")
+          .onSuccess(rows -> rows.forEach(row -> latest.put(row.getString(0), row.getLong(1))))
+          .compose(x -> run("SELECT t.id, v.definition, t.scope_id" + CURRENT + " FOR UPDATE"))
           .compose(
               rows -> {
                 changedTools = 0;
-                Map<String, Long> versions = new HashMap<>();
                 Map<String, String> definitions = new HashMap<>();
                 Set<String> linked = new HashSet<>();
                 rows.forEach(
                     row -> {
-                      versions.put(row.getString(0), row.getLong(1));
-                      definitions.put(row.getString(0), row.getString(2));
-                      if (row.getString(3).equals(ToolPath.toolId(row.getString(0)))) {
+                      definitions.put(row.getString(0), row.getString(1));
+                      if (row.getString(2).equals(ToolPath.toolId(row.getString(0)))) {
                         linked.add(row.getString(0));
                       }
                     });
                 return each(file.tools(), tool -> {
-                  Long before = versions.get(tool.id());
-                  if (before != null && linked.contains(tool.id()) && isSame(definitions.get(tool.id()), tool)) {
+                  boolean stored = definitions.containsKey(tool.id());
+                  boolean same = isSame(definitions.get(tool.id()), tool);
+                  if (same && linked.contains(tool.id())) {
                     return Future.succeededFuture();
                   }
                   changedTools++;
+                  String scope = ToolPath.toolId(tool.id());
+                  if (same) {
+                    return run("UPDATE tools SET scope_id = ? WHERE id = ?", scope, tool.id());
+                  }
+                  long version = latest.getOrDefault(tool.id(), 0L) + 1;
+                  LocalDateTime now = Database.utc(Instant.now());
                   return run(
-                      before == null
-                          ? "INSERT INTO tools (scope_id, version, definition, updated_at, id) VALUES (?, ?, ?, ?, ?)"
-                          : "UPDATE tools SET scope_id = ?, version = ?, definition = ?, updated_at = ? WHERE id = ?",
-                      ToolPath.toolId(tool.id()), before == null ? 1L : before + 1, Json.write(tool),
-                      Database.utc(Instant.now()), tool.id());
+                          "INSERT INTO tool_versions (tool_id, version, definition, created_at) VALUES (?, ?, ?, ?)",
+                          tool.id(), version, Json.write(tool), now)
+                      .compose(x -> run(
+                          stored
+                              ? "UPDATE tools SET scope_id = ?, version = ?, updated_at = ? WHERE id = ?"
+                              : "INSERT INTO tools (scope_id, version, updated_at, id) VALUES (?, ?, ?, ?)",
+                          scope, version, now, tool.id()));
                 });
               });
     }

@@ -660,19 +660,148 @@ class GatewayIT {
     return "none";
   }
 
+  private static final String REPEAT = "{ id: cat, name: Repeat,";
+  /** With another tool instead of cat. */
+  private static String withoutCat() {
+    return tools.replace(CAT, "{ id: other, ").replace("tool: cat }", "tool: other }");
+  }
+
+  /** Each tool's versions, but for the tool that only stands in for cat. */
+  private static List<String> versions(String sql) {
+    return strings(sql).stream().filter(version -> !version.startsWith("other ")).toList();
+  }
+
   /** Versions are of the definition: they don't change with a tool's place, or if a file is imported again. */
   @Test
   void makesNewVersionsOnlyOfChangedTools() {
-    String versions = "SELECT CONCAT_WS(' ', id, version) FROM tools ORDER BY id";
-    String cat = "SELECT CAST(version AS CHAR) FROM tools WHERE id = 'cat'";
-    List<String> before = strings(versions);
+    String current = "SELECT CONCAT_WS(' ', id, version) FROM tools ORDER BY id";
+    String stored = "SELECT CONCAT_WS(' ', tool_id, version, definition) FROM tool_versions ORDER BY tool_id, version";
+    List<String> before = versions(current);
+    List<String> all = versions(stored);
     try {
       importTools(tools);
+      // Its zone and system get other names, it moves, it's retired, and it comes back
       importTools(tools.replace(GENERAL, RENAMED).replace(CAT, IN_RESEARCH));
-      assertEquals(before, strings(versions));
-      long version = Long.parseLong(strings(cat).get(0));
-      importTools(tools.replace("{ id: cat, name: Echo,", "{ id: cat, name: Repeat,"));
-      assertEquals(version + 1, Long.parseLong(strings(cat).get(0)));
+      String summary = importTools(withoutCat());
+      // Along with the system it was in
+      assertTrue(summary.matches("(?s).*\\. Retired: [^.]*\\btool:cat\\b.*"), summary);
+      importTools(tools);
+      assertEquals(before, versions(current));
+      // Nor if it was only linked to something else
+      strings("UPDATE tools SET scope_id = 'zone:general' WHERE id = 'cat'");
+      assertTrue(importTools(tools).contains("(1 new or changed)"));
+      assertEquals(List.of("tool:cat"), strings("SELECT scope_id FROM tools WHERE id = 'cat'"));
+      assertEquals(before, versions(current));
+      assertEquals(all, versions(stored));
+
+      importTools(tools.replace(CAT + "name: Echo,", REPEAT));
+      assertEquals(
+          all.stream().filter(v -> v.startsWith("cat ")).count() + 1, used("SELECT version FROM tools WHERE id = 'cat'"));
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  private static final String USED =
+      "SELECT v.definition FROM terminals t JOIN tool_versions v ON v.tool_id = t.tool_id AND v.version = t.tool_version"
+          + " WHERE t.id = ?";
+
+  private static long used(String sql, Object... values) {
+    return Long.parseLong(strings(sql, values).get(0));
+  }
+
+  /** A terminal's tool is the one it was launched with, whatever the tool became later. */
+  @Test
+  void keepsEveryDefinitionATerminalHad() throws Exception {
+    String all = "SELECT definition FROM tool_versions WHERE tool_id = 'cat' ORDER BY version";
+    String version = "SELECT tool_version FROM terminals WHERE id = ?";
+    List<String> before = strings(all);
+    String first = launch(alice, "cat", "{}");
+    String second;
+    String used = strings(USED, first).get(0);
+    try {
+      assertEquals("Echo", ToolStore.tool(used).name());
+      assertEquals(before.get(before.size() - 1), used);
+      importTools(tools.replace(CAT + "name: Echo,", REPEAT));
+      second = launch(alice, "cat", "{}");
+      importTools(tools.replace(CAT + "name: Echo,", "{ id: cat, name: Again,"));
+      // Also once it's retired
+      importTools(withoutCat());
+      assertEquals(used, strings(USED, first).get(0));
+      assertEquals("Repeat", ToolStore.tool(strings(USED, second).get(0)).name());
+      assertEquals(used(version, first) + 1, used(version, second));
+      terminate(alice, second);
+    } finally {
+      terminate(alice, first);
+      importTools(tools);
+    }
+    // Back as it was first: that's a version too, and none before it has changed or gone
+    List<String> after = strings(all);
+    assertEquals(before, after.subList(0, before.size()));
+    assertEquals(
+        List.of("Repeat", "Again", "Echo"),
+        after.stream().skip(before.size()).map(definition -> ToolStore.tool(definition).name()).toList());
+    assertEquals(used(version, second) + 2, used("SELECT version FROM tools WHERE id = 'cat'"));
+
+    // Nothing takes away the one a terminal refers to, nor the one a tool has now
+    String delete = "DELETE FROM tool_versions WHERE tool_id = 'cat' AND version = ?";
+    assertThrows(CompletionException.class, () -> strings(delete, used(version, first)));
+    assertThrows(CompletionException.class, () -> strings(delete, used(version, second) + 2));
+    assertEquals(after, strings(all));
+  }
+
+  /** Not even one that can't be read is overwritten, and no number is used twice. */
+  @Test
+  void addsVersionsAfterAllThereEverWere() {
+    String all = "SELECT CONCAT_WS(' ', version, definition) FROM tool_versions WHERE tool_id = 'digest' ORDER BY version";
+    String current = "SELECT version FROM tools WHERE id = 'digest'";
+    try {
+      strings(DEFINITION + "'nonsense' WHERE t.id = 'digest'");
+      List<String> damaged = strings(all);
+      assertEquals(used(current) + " nonsense", damaged.get(damaged.size() - 1));
+      importTools(tools);
+      List<String> corrected = strings(all);
+      assertEquals(damaged.size() + 1, corrected.size());
+      assertEquals(damaged, corrected.subList(0, damaged.size()));
+
+      // A later one than the tool has now
+      long version = used(current);
+      strings(
+          "INSERT INTO tool_versions (tool_id, version, definition, created_at)"
+              + " SELECT tool_id, version + 5, definition, created_at FROM tool_versions"
+              + " WHERE tool_id = 'digest' AND version = ?",
+          version);
+      List<String> before = strings(all);
+      importTools(tools.replace("{ id: digest, ", "{ id: digest, name: Checksum, "));
+      assertEquals(version + 6, used(current));
+      assertEquals(before, strings(all).subList(0, before.size()));
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** An import that fails at its very end leaves no version behind, and no tool. */
+  @Test
+  void leavesNoVersionOfAnImportThatFails() {
+    String versions = "SELECT CONCAT_WS(' ', tool_id, version) FROM tool_versions ORDER BY tool_id, version";
+    String current = "SELECT CONCAT_WS(' ', id, version, scope_id) FROM tools ORDER BY id";
+    List<String> before = strings(versions);
+    List<String> toolsBefore = strings(current);
+    String changed =
+        tools.replace(CAT + "name: Echo,", REPEAT)
+            + "  - { id: brand-new, runAs: " + System.getProperty("user.name") + ", executable: /bin/true }\n";
+    strings("RENAME TABLE audit_events TO audit_events_away");
+    try {
+      assertThrows(CompletionException.class, () -> importTools(changed));
+    } finally {
+      strings("RENAME TABLE audit_events_away TO audit_events");
+    }
+    assertEquals(before, strings(versions));
+    assertEquals(toolsBefore, strings(current));
+    assertEquals(List.of(), strings("SELECT id FROM scopes WHERE id = 'tool:brand-new'"));
+    try {
+      assertTrue(importTools(changed).contains("(2 new or changed)"));
+      assertEquals(before.size() + 2, strings(versions).size());
     } finally {
       importTools(tools);
     }
@@ -1113,7 +1242,7 @@ class GatewayIT {
           "{\"database\":{\"values\":[\"production\"]}}");
       assertMayLaunch(true, "a-verify", "production");
       assertMayLaunch(false, "a-verify", "reporting");
-      strings("UPDATE tools SET definition = REPLACE(definition, '\"REQUIRED\"', '\"OFF\"') WHERE id = 'a-verify'");
+      strings(DEFINITION + "REPLACE(v.definition, '\"REQUIRED\"', '\"OFF\"') WHERE t.id = 'a-verify'");
       assertMayLaunch(false, "a-verify", "production");
     } finally {
       importTools(tools);
@@ -1128,20 +1257,24 @@ class GatewayIT {
     damaged(SUPPORT);
   }
 
+  /** Changes the definition a tool has now, as only someone with the database's password can. */
+  private static final String DEFINITION =
+      "UPDATE tool_versions v JOIN tools t ON t.id = v.tool_id AND t.version = v.version SET v.definition = ";
+
   private static void damaged(String support) throws Exception {
     List<String> changes =
         List.of(
-            "UPDATE tools SET definition = REPLACE(definition, '\"id\":\"b-restore\"', '\"id\":\"b-other\"')"
-                + " WHERE id = 'b-restore'",
-            "UPDATE tools SET definition = REPLACE(definition, '\"id\":\"b-restore\",', '') WHERE id = 'b-restore'",
-            "UPDATE tools SET definition = REPLACE(definition, '\"id\":\"b-restore\"', '\"id\":null')"
-                + " WHERE id = 'b-restore'",
-            "UPDATE tools SET definition = '{\"id\":\"b-restore\"}' WHERE id = 'b-restore'",
-            "UPDATE tools SET definition = REPLACE(definition, '\"INTEGER\"', 'null') WHERE id = 'b-restore'",
-            "UPDATE tools SET definition = REPLACE(definition, '\"defaultValue\":\"5\"', '\"defaultValue\":\"x\"')"
-                + " WHERE id = 'b-restore'",
-            "UPDATE tools SET definition = 'nonsense' WHERE id = 'b-restore'",
-            "UPDATE tools SET definition = 'null' WHERE id = 'b-restore'",
+            DEFINITION + "REPLACE(v.definition, '\"id\":\"b-restore\"', '\"id\":\"b-other\"')"
+                + " WHERE t.id = 'b-restore'",
+            DEFINITION + "REPLACE(v.definition, '\"id\":\"b-restore\",', '') WHERE t.id = 'b-restore'",
+            DEFINITION + "REPLACE(v.definition, '\"id\":\"b-restore\"', '\"id\":null')"
+                + " WHERE t.id = 'b-restore'",
+            DEFINITION + "'{\"id\":\"b-restore\"}' WHERE t.id = 'b-restore'",
+            DEFINITION + "REPLACE(v.definition, '\"INTEGER\"', 'null') WHERE t.id = 'b-restore'",
+            DEFINITION + "REPLACE(v.definition, '\"defaultValue\":\"5\"', '\"defaultValue\":\"x\"')"
+                + " WHERE t.id = 'b-restore'",
+            DEFINITION + "'nonsense' WHERE t.id = 'b-restore'",
+            DEFINITION + "'null' WHERE t.id = 'b-restore'",
             "UPDATE tools SET scope_id = 'tool:b-other' WHERE id = 'b-restore'",
             "UPDATE scopes SET parent_id = 'zone:a' WHERE id = 'system:b/b5'");
     try {
@@ -1151,8 +1284,9 @@ class GatewayIT {
             "INSERT INTO scopes (id, kind, parent_id, name, retired)"
                 + " VALUES ('tool:b-other', 'TOOL', 'system:b/b5', 'x', 0)"
                 + " ON DUPLICATE KEY UPDATE retired = 0");
-        String stored = "SELECT CONCAT(t.definition, t.scope_id, s.parent_id) FROM tools t JOIN scopes s"
-            + " ON s.id = 'system:b/b5' WHERE t.id = 'b-restore'";
+        String stored = "SELECT CONCAT(v.definition, t.scope_id, s.parent_id) FROM tools t JOIN tool_versions v"
+            + " ON v.tool_id = t.id AND v.version = t.version JOIN scopes s ON s.id = 'system:b/b5'"
+            + " WHERE t.id = 'b-restore'";
         List<String> before = strings(stored);
         strings(change);
         assertNotEquals(before, strings(stored), change);
@@ -2116,9 +2250,15 @@ class GatewayIT {
             .transaction(
                 c ->
                     c.preparedQuery(
-                            "INSERT INTO tools (id, scope_id, version, definition, updated_at)"
-                                + " VALUES (?, ?, 1, ?, NOW(3)) ON DUPLICATE KEY UPDATE version = 1")
-                        .execute(Tuple.of(tool.getKey(), "tool:" + tool.getKey(), definition))
+                            "INSERT INTO tool_versions (tool_id, version, definition, created_at)"
+                                + " VALUES (?, 1, ?, NOW(3)) ON DUPLICATE KEY UPDATE definition = VALUES(definition)")
+                        .execute(Tuple.of(tool.getKey(), definition))
+                        .compose(
+                            ignored ->
+                                c.preparedQuery(
+                                        "INSERT INTO tools (id, scope_id, version, updated_at)"
+                                            + " VALUES (?, ?, 1, NOW(3)) ON DUPLICATE KEY UPDATE version = 1")
+                                    .execute(Tuple.of(tool.getKey(), "tool:" + tool.getKey())))
                         .compose(
                             ignored ->
                                 c.preparedQuery(
@@ -3266,13 +3406,14 @@ class GatewayIT {
     List<String> claim = strings(claimed);
     strings("UPDATE schema_version SET version = version + 1000");
     try {
+      String why = "has version " + used("SELECT version FROM schema_version") + " of the tables";
       for (boolean create : new boolean[] {false, true}) {
-        assertTrue(refused(database, create).contains("has version 1006 of the tables"));
+        assertTrue(refused(database, create).contains(why));
       }
       Path output = directory.resolve("refused.log");
       assertEquals(1, runGateway(output));
       String said = Files.readString(output);
-      assertTrue(said.contains("has version 1006 of the tables"), said);
+      assertTrue(said.contains(why), said);
       assertEquals(claim, strings(claimed));
     } finally {
       strings("UPDATE schema_version SET version = version - 1000");
