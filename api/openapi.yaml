@@ -33,6 +33,10 @@ tags:
     description: Running tools and their lifecycle
   - name: Recordings
     description: Recorded terminals, for replay
+  - name: Admin
+    description: >
+      For installation admins only: every request by anyone else gets 403, whatever it asks for. Whether the
+      caller is an admin is looked up again on each request.
 
 paths:
   /me:
@@ -286,6 +290,43 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/people:
+    get:
+      tags: [Admin]
+      operationId: listPeople
+      summary: List everyone, also those disabled
+      responses:
+        "200":
+          description: Everyone, by name, with the revision of the configuration this is of
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PeopleList" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/people/{userId}:
+    get:
+      tags: [Admin]
+      operationId: getPersonAccess
+      summary: What someone may do, and why
+      description: >
+        Each grant with where it comes from, the denials that matter, limits, and rights to recordings. Never a
+        tool's definition, nor anything of a sensitive parameter.
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The person, and their access, with the revision of the configuration this is of
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PersonAccess" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
         default: { $ref: "#/components/responses/UnexpectedError" }
 
   /recordings/{recordingId}/content:
@@ -750,6 +791,231 @@ components:
         nextCursor:
           type: string
           description: Absent on the last page
+
+    Revision:
+      type: string
+      description: The configuration's revision, a number and a UUID. Another installation may have the same number
+      example: 13-87ec6580-4a48-4430-a8dc-7b697df2f592
+
+    PeopleList:
+      type: object
+      required: [revision, items]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        recoveryAdmin:
+          allOf: [{ $ref: "#/components/schemas/RecoveryAdmin" }]
+          description: Absent if the settings name nobody
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Person" }
+
+    RecoveryAdmin:
+      type: object
+      description: >
+        The identity the settings name as an admin (terminalia.identity.admin). They are an admin, and may
+        sign in even if disabled, whatever the configuration says, but only with a user of that identity.
+      required: [certIdentity, stored]
+      properties:
+        certIdentity: { type: string }
+        stored:
+          type: boolean
+          description: Whether a user has that identity. If not, nobody can sign in with it yet
+
+    Person:
+      type: object
+      required: [id, certIdentity, displayName, enabled, signsIn, roles, admin, recoveryAdmin, adminRoles, manageTerminals, manageRoles]
+      properties:
+        id: { type: string }
+        certIdentity: { type: string }
+        displayName: { type: string }
+        enabled: { type: boolean }
+        signsIn:
+          type: boolean
+          description: Whether they may sign in. A disabled recovery admin may
+        roles:
+          type: array
+          items: { type: string }
+        admin:
+          type: boolean
+          description: Through `adminRoles`, or as the recovery admin. That alone gives no rights to tools or recordings
+        recoveryAdmin:
+          type: boolean
+          description: Whether the settings name them as the admin
+        adminRoles:
+          type: array
+          items: { type: string }
+          description: Their roles that make them an admin
+        manageTerminals:
+          type: boolean
+          description: Whether they may see and end everyone's terminals. Being an admin doesn't give this
+        manageRoles:
+          type: array
+          items: { type: string }
+          description: Their roles that give `manageTerminals`
+
+    PersonAccess:
+      type: object
+      required: [revision, person, launches, recordings]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        person: { $ref: "#/components/schemas/Person" }
+        launches:
+          type: array
+          description: >
+            Tools that can be launched, and that one of their roles has a setting for, by name. A setting that
+            only repeats what's inherited, and allows nothing, isn't explained
+          items: { $ref: "#/components/schemas/LaunchAccess" }
+        recordings:
+          type: array
+          description: >
+            Zones and systems, also retired, where they may replay or download recordings, or a setting takes that
+            away; and tools, also retired, one of their roles has a setting for
+          items: { $ref: "#/components/schemas/RecordingAccess" }
+
+    ScopeKind:
+      type: string
+      enum: [ZONE, SYSTEM, TOOL]
+
+    Scope:
+      type: object
+      description: A zone, a system or a tool, by the IDs in the import file
+      required: [kind, id, name, retired]
+      properties:
+        kind: { $ref: "#/components/schemas/ScopeKind" }
+        id: { type: string }
+        zone:
+          type: string
+          description: The zone's ID, also of a zone. Absent for a tool whose place is damaged
+        system:
+          type: string
+          description: The system's ID, if it is one or is in one
+        name: { type: string }
+        retired: { type: boolean }
+
+    LaunchOutcome:
+      type: string
+      description: >
+        ALLOWED: the role's nearest setting allows the tool. BROKEN_LIMITS: it would, but its limits don't suit the
+        tool, so it allows nothing. DENIED: it allows none, nearer than a setting that would allow it, in `overrides`.
+        NEEDS_OWN: it allows the tool's zone or system, but the tool needs a setting of its own
+      enum: [ALLOWED, BROKEN_LIMITS, DENIED, NEEDS_OWN]
+
+    ParameterLimit:
+      type: object
+      required: [parameter, hidden]
+      properties:
+        parameter: { type: string }
+        hidden:
+          type: boolean
+          description: Not shown, as the parameter is sensitive, or the tool no longer has it
+        values:
+          type: array
+          items: { type: string }
+        min:
+          type: string
+          description: Exact, as a decimal
+        max:
+          type: string
+          description: Exact, as a decimal
+
+    LaunchSource:
+      type: object
+      required: [role, outcome, scope]
+      properties:
+        role: { type: string }
+        outcome: { $ref: "#/components/schemas/LaunchOutcome" }
+        scope:
+          allOf: [{ $ref: "#/components/schemas/Scope" }]
+          description: The setting that decides, or for NEEDS_OWN the one that doesn't count
+        limits:
+          type: array
+          description: Absent if it has none. A launch must fit all of one role's
+          items: { $ref: "#/components/schemas/ParameterLimit" }
+        overrides:
+          allOf: [{ $ref: "#/components/schemas/Scope" }]
+          description: For DENIED, the setting it takes the place of
+        problem:
+          type: string
+          description: For BROKEN_LIMITS, why they don't suit the tool
+
+    LaunchAccess:
+      type: object
+      required: [tool, zone, allowed, unlimited, problems, sources]
+      properties:
+        tool: { $ref: "#/components/schemas/Scope" }
+        zone: { $ref: "#/components/schemas/Place" }
+        system: { $ref: "#/components/schemas/Place" }
+        allowed: { type: boolean }
+        unlimited:
+          type: boolean
+          description: Whether a role allows it without limits, so that other roles' limits narrow nothing
+        ownPermission:
+          type: string
+          description: Why only a setting for the tool itself counts. Absent if inherited ones do
+          enum: [EXPLICIT_LAUNCH, PODMAN]
+        problems:
+          type: array
+          description: Why nobody may launch it, whatever their roles say
+          items: { type: string }
+        sources:
+          type: array
+          description: By role
+          items: { $ref: "#/components/schemas/LaunchSource" }
+
+    RecordingLevel:
+      type: string
+      description: Each includes those before it
+      enum: [NONE, REPLAY, DOWNLOAD]
+
+    RecordingSource:
+      type: object
+      required: [scope, level]
+      properties:
+        role:
+          type: string
+          description: Absent for the zone's default, by which everyone may replay their own
+        scope: { $ref: "#/components/schemas/Scope" }
+        level: { $ref: "#/components/schemas/RecordingLevel" }
+        overrides:
+          allOf: [{ $ref: "#/components/schemas/Scope" }]
+          description: For NONE, the setting further out that it takes the place of
+
+    ToolRecordingSetting:
+      type: object
+      required: [role]
+      properties:
+        role: { type: string }
+        own:
+          allOf: [{ $ref: "#/components/schemas/RecordingLevel" }]
+          description: Absent if inherited
+        others:
+          allOf: [{ $ref: "#/components/schemas/RecordingLevel" }]
+          description: Absent if inherited
+
+    RecordingAccess:
+      type: object
+      description: >
+        A recording goes by where it was launched, which stays when the tool moves, and by the setting for the
+        tool itself, wherever it was launched
+      required: [scope, own, others, ownSources, othersSources, settings]
+      properties:
+        scope: { $ref: "#/components/schemas/Scope" }
+        zone:
+          allOf: [{ $ref: "#/components/schemas/Place" }]
+          description: For a tool, where it is now, which `own` and `others` are of. Absent if that is damaged
+        system: { $ref: "#/components/schemas/Place" }
+        own: { $ref: "#/components/schemas/RecordingLevel" }
+        others: { $ref: "#/components/schemas/RecordingLevel" }
+        ownSources:
+          type: array
+          items: { $ref: "#/components/schemas/RecordingSource" }
+        othersSources:
+          type: array
+          items: { $ref: "#/components/schemas/RecordingSource" }
+        settings:
+          type: array
+          description: For a tool, its roles' settings for it, which stay while it is retired
+          items: { $ref: "#/components/schemas/ToolRecordingSetting" }
 
     Problem:
       type: object

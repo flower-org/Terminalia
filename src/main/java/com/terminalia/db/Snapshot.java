@@ -162,6 +162,75 @@ record Snapshot(
     }
   }
 
+  /**
+   * What users with these roles may do, as the gateway reads it from the database: {@link ToolStore#permitted} for
+   * launches, {@link ToolStore#recordingAccess} for recordings, with every zone and system, also those retired.
+   */
+  Access access(Set<String> roles) {
+    Access access = new Access();
+    for (Scope scope : scopes.values()) {
+      if (scope.kind().equals("ZONE") || scope.kind().equals("SYSTEM")) {
+        access.addPlace(scope.id());
+        if (Integer.valueOf(1).equals(scope.ownReplay())) {
+          access.setOwnReplay(scope.id());
+        }
+      }
+    }
+    for (Permission p : permissions) {
+      if (!roles.contains(p.role())) {
+        continue;
+      }
+      Access.Launch launch = ToolStore.launch(p.role(), p.scope(), p.launch(), p.limits());
+      if (launch != null) {
+        access.setLaunch(p.role(), p.scope(), launch);
+      }
+      if (p.own() != null || p.others() != null) {
+        access.setRecordings(
+            p.role(), p.scope(), ToolStore.level(p.role(), p.scope(), p.own()),
+            ToolStore.level(p.role(), p.scope(), p.others()));
+      }
+    }
+    return access;
+  }
+
+  /** Its current definition, or null if it has none that can be read. */
+  @Nullable Tool tool(String id) {
+    StoredTool stored = tools.get(id);
+    if (stored == null) {
+      return null;
+    }
+    try {
+      return ToolStore.tool(stored.definition());
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Where it is, with the names, if it and what it's in aren't retired. Only in a zone, or in a system that's in its
+   * zone: anything else stored, such as a scope that's its own parent, can't be launched, and nothing follows it further.
+   */
+  @Nullable ToolPath path(String id) {
+    StoredTool stored = tools.get(id);
+    Scope scope = scopes.get(ToolPath.toolId(id));
+    // The gateway checks that the tool is in its own scope as well
+    if (stored == null || !stored.scope().equals(ToolPath.toolId(id)) || scope == null || scope.isRetired() || scope.parent() == null || !ToolPath.isParentId(scope.parent())) {
+      return null;
+    }
+    String parent = scope.parent();
+    String zone = ToolPath.zoneIdOf(parent);
+    if (!active(zone, "ZONE", null) || (!parent.equals(zone) && !active(parent, "SYSTEM", zone))) {
+      return null;
+    }
+    String zoneName = Objects.requireNonNull(scopes.get(zone)).name();
+    return ToolPath.of(parent, zoneName, parent.equals(zone) ? null : Objects.requireNonNull(scopes.get(parent)).name());
+  }
+
+  private boolean active(String id, String kind, @Nullable String parent) {
+    Scope scope = scopes.get(id);
+    return scope != null && !scope.isRetired() && scope.kind().equals(kind) && Objects.equals(scope.parent(), parent);
+  }
+
   static final Snapshot EMPTY = new Snapshot(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), List.of());
 
   /** Only after {@link Configuration#lock}: until this transaction ends, nobody else changes any of it. */

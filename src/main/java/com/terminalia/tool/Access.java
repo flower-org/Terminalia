@@ -2,8 +2,10 @@ package com.terminalia.tool;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -80,13 +82,69 @@ public final class Access {
       // Damaged in the database. It mustn't keep the user from the others
       return Level.NONE;
     }
-    String zoneId = ToolPath.zoneIdOf(parentId);
-    Level highest = own && ownReplay.contains(zoneId) ? Level.REPLAY : Level.NONE;
-    for (Map<String, Levels> settings : recordings.values()) {
-      Level level = nearest(settings, own, ToolPath.toolId(toolId), parentId, zoneId);
-      highest = level.compareTo(highest) > 0 ? level : highest;
+    return explainRecordings(own, toolId, parentId).stream()
+        .map(RecordingSource::level)
+        .max(Comparator.naturalOrder())
+        .orElse(Level.NONE);
+  }
+
+  /**
+   * What gives a level for recordings, or takes it away: a role's nearest setting, if it gives something, or if it gives
+   * none where a setting further out would give more. A role that says nothing, or only none, isn't in it.
+   *
+   * @param role null for the zone's default, by which all may replay their own
+   * @param scope where the setting is
+   * @param overrides for one that gives none, the setting further out that it takes the place of
+   */
+  public record RecordingSource(@Nullable String role, String scope, Level level, @Nullable String overrides) {}
+
+  /**
+   * Why {@link #recordings} says what it does: the highest level of these, or none.
+   *
+   * @param toolId null for what a zone or system gives to all its tools that have no exception
+   */
+  public List<RecordingSource> explainRecordings(boolean own, @Nullable String toolId, String parentId) {
+    if (!ToolPath.isParentId(parentId)) {
+      return List.of();
     }
-    return highest;
+    String zoneId = ToolPath.zoneIdOf(parentId);
+    List<String> scopes = new ArrayList<>();
+    if (toolId != null) {
+      scopes.add(ToolPath.toolId(toolId));
+    }
+    scopes.add(parentId);
+    if (!zoneId.equals(parentId)) {
+      scopes.add(zoneId);
+    }
+    List<RecordingSource> sources = new ArrayList<>();
+    if (own && ownReplay.contains(zoneId)) {
+      sources.add(new RecordingSource(null, zoneId, Level.REPLAY, null));
+    }
+    recordings.forEach(
+        (role, settings) -> {
+          // Nearest first
+          List<Map.Entry<String, Level>> set = new ArrayList<>();
+          for (String scope : scopes) {
+            Levels levels = settings.get(scope);
+            Level level = levels == null ? null : own ? levels.own() : levels.others();
+            if (level != null) {
+              set.add(Map.entry(scope, level));
+            }
+          }
+          if (set.isEmpty()) {
+            return;
+          }
+          Map.Entry<String, Level> nearest = set.get(0);
+          if (nearest.getValue() != Level.NONE) {
+            sources.add(new RecordingSource(role, nearest.getKey(), nearest.getValue(), null));
+            return;
+          }
+          // Only what it takes the place of: the next one out
+          if (set.size() > 1 && set.get(1).getValue() != Level.NONE) {
+            sources.add(new RecordingSource(role, nearest.getKey(), Level.NONE, set.get(1).getKey()));
+          }
+        });
+    return sources;
   }
 
   private static Level nearest(Map<String, Levels> settings, boolean own, String... scopes) {
@@ -167,12 +225,12 @@ public final class Access {
   public Launches launches(Tool tool, ToolPath path) {
     List<Map<String, Limit>> permissions = new ArrayList<>();
     List<String> problems = new ArrayList<>();
-    nearest(tool, path)
+    explain(tool, path)
         .forEach(
             (role, found) -> {
-              if (found.problem() == null) {
-                permissions.add(found.launch().limits() == null ? Map.of() : found.launch().limits());
-              } else {
+              if (found.outcome() == Outcome.ALLOWED) {
+                permissions.add(found.limits() == null ? Map.of() : found.limits());
+              } else if (found.outcome() == Outcome.BROKEN_LIMITS) {
                 problems.add("role " + role + " doesn't allow it, as its limits don't suit it: " + found.problem());
               }
             });
@@ -189,42 +247,84 @@ public final class Access {
   /** Each role that allows the tool, by its id, with where it does: what {@link #launches} counts, by role. */
   public Map<String, Source> allowing(Tool tool, ToolPath path) {
     Map<String, Source> allowing = new TreeMap<>();
-    nearest(tool, path)
+    explain(tool, path)
         .forEach(
             (role, found) -> {
-              if (found.problem() == null) {
-                allowing.put(role, new Source(found.scope(), found.launch().limits() != null));
+              if (found.outcome() == Outcome.ALLOWED) {
+                allowing.put(role, new Source(found.scope(), found.limits() != null));
               }
             });
     return allowing;
   }
 
-  /** A role's nearest setting that allows the tool, and why it doesn't after all, if it doesn't. */
-  private record Found(String scope, Launch launch, @Nullable String problem) {}
+  /** What a role's settings do for a tool. */
+  public enum Outcome {
+    /** Its nearest setting allows the tool, with its limits if it has any. */
+    ALLOWED,
+    /** Its nearest setting would allow the tool, but its limits don't suit it, so it allows nothing. */
+    BROKEN_LIMITS,
+    /** Its nearest setting allows none, and takes the place of one further out that would allow it. */
+    DENIED,
+    /** It allows the tool's zone or system, but the tool needs a permission of its own. */
+    NEEDS_OWN
+  }
 
-  /** By role, so that it's always the same order. Only those that allow it, or would but for their limits. */
-  private Map<String, Found> nearest(Tool tool, ToolPath path) {
+  /**
+   * How a role's settings for a tool turn out.
+   *
+   * @param scope the setting that decides: the nearest, or for NEEDS_OWN the one that doesn't count
+   * @param limits its limits, null if it has none
+   * @param overrides for DENIED, the setting further out that would allow it
+   * @param problem for BROKEN_LIMITS, why. It may have a value of the limits, but never of a sensitive parameter
+   */
+  public record Explanation(
+      String role, Outcome outcome, String scope, @Nullable Map<String, Limit> limits, @Nullable String overrides,
+      @Nullable String problem) {}
+
+  /**
+   * By role, so that it's always the same order: what each one's settings do for the tool. Only roles that allow it,
+   * would but for their limits or its need of a permission of its own, or take away what they'd allow further out. A
+   * role that says nothing, or only none, isn't in it. {@link #launches} and {@link #allowing} go by this.
+   */
+  public Map<String, Explanation> explain(Tool tool, ToolPath path) {
     String toolId = ToolPath.toolId(tool.id());
-    List<String> scopes =
-        tool.needsExplicitLaunch()
-            ? List.of(toolId)
-            : List.of(ToolPath.zoneId(path.zone()), path.parentId(), toolId);
-    // What's nearer takes the place of what isn't
-    Map<String, Map.Entry<String, Launch>> nearest = new TreeMap<>();
+    // Outermost first. What's nearer takes the place of what isn't
+    Set<String> scopes = new LinkedHashSet<>(List.of(ToolPath.zoneId(path.zone()), path.parentId(), toolId));
+    Map<String, List<Map.Entry<String, Launch>>> byRole = new TreeMap<>();
     for (String scope : scopes) {
-      launches.getOrDefault(scope, Map.of()).forEach((role, launch) -> nearest.put(role, Map.entry(scope, launch)));
+      launches
+          .getOrDefault(scope, Map.of())
+          .forEach((role, launch) -> byRole.computeIfAbsent(role, id -> new ArrayList<>()).add(Map.entry(scope, launch)));
     }
-    Map<String, Found> found = new TreeMap<>();
-    nearest.forEach(
-        (role, entry) -> {
-          Launch launch = entry.getValue();
-          if (launch.allowed()) {
+    Map<String, Explanation> explained = new TreeMap<>();
+    byRole.forEach(
+        (role, set) -> {
+          Map.Entry<String, Launch> nearest = set.get(set.size() - 1);
+          String scope = nearest.getKey();
+          boolean own = scope.equals(toolId);
+          // What the tool would inherit from its system or zone, if it inherited: the nearest setting there
+          Map.Entry<String, Launch> inherited = own ? (set.size() > 1 ? set.get(set.size() - 2) : null) : nearest;
+          // Only what the nearest takes the place of: the next one out
+          Map.Entry<String, Launch> further =
+              set.size() > 1 && set.get(set.size() - 2).getValue().allowed() ? set.get(set.size() - 2) : null;
+          if (tool.needsExplicitLaunch() && !(own && nearest.getValue().allowed())) {
+            // Only its own allow counts. What's further out allows nothing here, so its own none overrides nothing
+            if (inherited != null && inherited.getValue().allowed()) {
+              explained.put(role, new Explanation(role, Outcome.NEEDS_OWN, inherited.getKey(), null, null, null));
+            }
+          } else if (nearest.getValue().allowed()) {
+            Map<String, Limit> limits = nearest.getValue().limits();
             // One that's broken allows nothing. What it narrowed doesn't take its place
-            String problem = launch.limits() == null ? null : problem(tool, launch.limits(), entry.getKey().equals(toolId));
-            found.put(role, new Found(entry.getKey(), launch, problem));
+            String problem = limits == null ? null : problem(tool, limits, scope.equals(toolId));
+            explained.put(
+                role,
+                new Explanation(
+                    role, problem == null ? Outcome.ALLOWED : Outcome.BROKEN_LIMITS, scope, limits, null, problem));
+          } else if (further != null) {
+            explained.put(role, new Explanation(role, Outcome.DENIED, scope, null, further.getKey(), null));
           }
         });
-    return found;
+    return explained;
   }
 
   private static @Nullable String problem(Tool tool, Map<String, Limit> limits, boolean own) {

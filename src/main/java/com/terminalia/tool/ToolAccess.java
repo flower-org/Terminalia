@@ -52,8 +52,8 @@ public record ToolAccess(
     return problems;
   }
 
-  /** Whether something is null that never is in what the import writes. */
-  private static boolean isIncomplete(Tool tool) {
+  /** Whether something is null that never is in what the import writes. Nothing else can be read of it then. */
+  public static boolean isIncomplete(Tool tool) {
     return hasNull(tool.id(), tool.name(), tool.backend(), tool.runAs(), tool.env(), tool.recording())
         || hasNull(tool.args(), tool.params())
         || hasNull(tool.args().toArray())

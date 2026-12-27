@@ -70,13 +70,17 @@ public final class ToolStore {
   static final String CURRENT =
       " FROM tools t JOIN tool_versions v ON v.tool_id = t.id AND v.version = t.version";
 
-  /** All tools with their zone, and the system if they're in one: the parent is either. */
+  /**
+   * All tools with their zone, and the system if they're in one: the parent is either. Not if any of them is retired,
+   * which an import never leaves so for a tool that isn't, but the database may have it.
+   */
   private static final String TOOLS =
       "SELECT t.id AS tool_id, t.version, v.definition, parent.id AS parent_id, zone.name AS zone_name,"
           + " IF(parent.id = zone.id, NULL, parent.name) AS system_name, zone.recording_optional, NULL AS role_id,"
           + " NULL AS setting_id, NULL AS launch, NULL AS limits, s.id AS scope_id, zone.id AS zone_id, s.name AS tool_name"
           + CURRENT + " JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
-          + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id) WHERE s.retired = 0";
+          + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id)"
+          + " WHERE s.retired = 0 AND parent.retired = 0 AND zone.retired = 0";
 
   /**
    * What the user's roles say about launches, in rows without a tool. It's in the same statement as the tools, as these

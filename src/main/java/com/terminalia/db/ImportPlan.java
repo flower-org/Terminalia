@@ -227,7 +227,7 @@ public final class ImportPlan {
         .filter(
             id -> {
               Snapshot.Scope scope = before.scopes().get(id);
-              // As recordingAccess() has it: anything else is off, also NULL
+              // As Snapshot.access() has it: anything else is off, also NULL
               return scope != null && !Integer.valueOf(1).equals(scope.ownReplay());
             })
         .toList();
@@ -483,7 +483,7 @@ public final class ImportPlan {
 
   private String inheritedLaunch(String role, String scope) {
     if (ToolPath.isToolId(scope)) {
-      Tool tool = tool(after, ToolPath.toolOf(scope));
+      Tool tool = after.tool(ToolPath.toolOf(scope));
       if (tool != null && tool.needsExplicitLaunch()) {
         return "not allowed: it needs a permission of its own";
       }
@@ -555,17 +555,11 @@ public final class ImportPlan {
 
   /** Of each tool that can be launched, by its id: the roles that allow it. Not of those retired. */
   private static Map<String, Map<String, Access.Source>> launching(Snapshot snapshot) {
-    Access access = new Access();
-    for (Permission p : snapshot.permissions()) {
-      Access.Launch launch = ToolStore.launch(p.role(), p.scope(), p.launch(), p.limits());
-      if (launch != null) {
-        access.setLaunch(p.role(), p.scope(), launch);
-      }
-    }
+    Access access = snapshot.access(snapshot.roles().keySet());
     Map<String, Map<String, Access.Source>> launching = new TreeMap<>();
     for (Snapshot.StoredTool stored : snapshot.tools().values()) {
-      Tool tool = tool(snapshot, stored.id());
-      ToolPath path = path(snapshot, stored.id());
+      Tool tool = snapshot.tool(stored.id());
+      ToolPath path = snapshot.path(stored.id());
       if (tool != null && path != null) {
         launching.put(stored.id(), access.allowing(tool, path));
       }
@@ -573,39 +567,10 @@ public final class ImportPlan {
     return launching;
   }
 
+
   /** Null if it can't be read, as then nobody may launch it. */
-  private static @Nullable Tool tool(Snapshot snapshot, String id) {
-    Snapshot.StoredTool stored = snapshot.tools().get(id);
-    if (stored == null) {
-      return null;
-    }
-    try {
-      return ToolStore.tool(stored.definition());
-    } catch (RuntimeException e) {
-      return null;
-    }
-  }
 
-  /**
-   * Where it is, if it and what it's in aren't retired. Only in a zone, or in a system that's in its zone: anything else
-   * stored, such as a scope that's its own parent, can't be launched, and nothing follows it further.
-   */
-  private static @Nullable ToolPath path(Snapshot snapshot, String id) {
-    Snapshot.Scope scope = snapshot.scopes().get(ToolPath.toolId(id));
-    if (scope == null || scope.isRetired() || scope.parent() == null || !ToolPath.isParentId(scope.parent())) {
-      return null;
-    }
-    String parent = scope.parent();
-    String zone = ToolPath.zoneIdOf(parent);
-    boolean placed =
-        active(snapshot, zone, "ZONE", null) && (parent.equals(zone) || active(snapshot, parent, "SYSTEM", zone));
-    return placed ? ToolPath.of(parent, "", "") : null;
-  }
 
-  private static boolean active(Snapshot snapshot, String id, String kind, @Nullable String parent) {
-    Snapshot.Scope scope = snapshot.scopes().get(id);
-    return scope != null && !scope.isRetired() && scope.kind().equals(kind) && Objects.equals(scope.parent(), parent);
-  }
 
   /**
    * Conditions on recordings {@code r}, for {@link TerminalStore#count}, that together find those of others that
@@ -631,8 +596,8 @@ public final class ImportPlan {
     groups.forEach(
         (key, people) -> {
           Set<String> was = key.get(0);
-          Access now = recordingAccess(after, Objects.requireNonNull(key.get(1)));
-          Optional<Access> then = Optional.ofNullable(was).map(roles -> recordingAccess(before, roles));
+          Access now = after.access(Objects.requireNonNull(key.get(1)));
+          Optional<Access> then = Optional.ofNullable(was).map(roles -> before.access(roles));
           for (Access.Level level : List.of(Access.Level.REPLAY, Access.Level.DOWNLOAD)) {
             String is = TerminalStore.condition(now.visible(false, level));
             String had = then.map(access -> TerminalStore.condition(access.visible(false, level))).orElse("(1 = 0)");
@@ -647,24 +612,5 @@ public final class ImportPlan {
     return conditions;
   }
 
-  /** Of someone with these roles, as {@link ToolStore#recordingAccess} reads it. */
-  private static Access recordingAccess(Snapshot snapshot, Set<String> roles) {
-    Access access = new Access();
-    for (Snapshot.Scope scope : snapshot.scopes().values()) {
-      if (scope.kind().equals("ZONE") || scope.kind().equals("SYSTEM")) {
-        access.addPlace(scope.id());
-        if (Integer.valueOf(1).equals(scope.ownReplay())) {
-          access.setOwnReplay(scope.id());
-        }
-      }
-    }
-    for (Permission p : snapshot.permissions()) {
-      if (roles.contains(p.role()) && (p.own() != null || p.others() != null)) {
-        access.setRecordings(
-            p.role(), p.scope(), ToolStore.level(p.role(), p.scope(), p.own()),
-            ToolStore.level(p.role(), p.scope(), p.others()));
-      }
-    }
-    return access;
-  }
+
 }

@@ -1,8 +1,8 @@
 # Terminalia access and administration roadmap
 
-**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.4 complete**
+**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.5 complete**
 
-[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.5, Admin navigation, read-only People and effective access**.
+[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.6, editing people and memberships, with shared save, conflict, audit and read-only checks**.
 
 ## Working agreements
 
@@ -73,7 +73,7 @@ Agreed order, including the four decisions in [Admin UI and configuration](ADMIN
 | 4.2 ✓ | Serialize configuration writes. Store the full revision, permanent Admin edit flag and safe change history. | Increment once per changed transaction. Race writers at the same revision and reject the loser on retry. Launch, recording deletion and no-op retries leave revision and flag untouched. Repeat the race with writers on two Galera nodes. |
 | 4.3 ✓ | Export a consistent YAML snapshot and support explicit retirement. | Round-trip disabled recovery accounts, nested and direct tools, retired exceptions and stricter policies. Compare all field types. Concurrent export sees one revision. Fail on damage. Never resolve secrets. |
 | 4.4 ✓ | Preview and apply with the same validator and revision rules. | Test a fresh installation, repeated YAML-only edits, equal numbers from different databases and the [retirement cases](#import-and-retirement). Reject stale changes. Allow identical retries without writes. |
-| 4.5 | Add Admin navigation, read-only People and effective access. | Deny non-admin requests directly. Show Bob's grants, limits and their sources. Mark the recovery admin. Revoke admin and verify the next request fails. |
+| 4.5 ✓ | Add Admin navigation, read-only People and effective access. | Deny non-admin requests directly. Show Bob's grants, limits and their sources. Mark the recovery admin. Revoke admin and verify the next request fails. |
 | 4.6 | Edit people and memberships. Add shared save, conflict, audit and read-only checks. | Race the first Admin save against an unversioned import. Test recovery, disabling a live user and preserving input on conflict. Roll back on audit failure. Verify the [writer rules](#configuration-writers) for each later page. |
 | 4.7 | Edit roles, zone defaults and installation-wide flags. | Show self-grants and affected people, including loss of admin. Test exposure at 1,000 and 1,001 casts and removal of memberships and retained permissions. |
 | 4.8 | Add system and tool exceptions and parameter limits. | Run [Bob's cases](ACCESS-AND-ADMIN.md#acceptance-cases). Show widening on reset, a competing unrestricted grant and the impact on old casts after a move. |

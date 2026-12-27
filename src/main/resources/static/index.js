@@ -611,6 +611,8 @@ byId('recordings').addEventListener('toggle', () => waiting && showRecordings(wa
 try {
   me = await get('/me');
   byId('user').textContent = me.displayName;
+  // Only a way there: the Admin API itself refuses anyone who isn't an admin
+  if (me.admin) byId('user').after(element('a', { href: '/admin', textContent: 'Admin' }));
   showTools((await get('/tools')).items);
   await refresh();
   // Terminals end, and tabs close, without this page knowing

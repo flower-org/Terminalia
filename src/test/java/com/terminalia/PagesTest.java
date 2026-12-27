@@ -30,7 +30,7 @@ class PagesTest {
   private static final Set<String> FILES =
       Set.of(
           "/index.js", "/terminal.js", "/replay.js", "/replay.html", "/player.js", "/download.js", "/offline.js",
-          "/format.js", "/input.js", "/api.js", "/style.css");
+          "/format.js", "/input.js", "/api.js", "/style.css", "/admin.js");
   private static final Set<String> CHECK_FILES = Set.of("/test/harness.js", "/test/pages.js");
 
   @Test
@@ -94,13 +94,16 @@ class PagesTest {
     if (path.equals("/test/all.html")) {
       return "<!DOCTYPE html><body><script type=module src=/test/harness.js></script>".getBytes(StandardCharsets.UTF_8);
     }
-    if (path.equals("/") || path.startsWith("/terminals/") || path.startsWith("/recordings/") || checked) {
+    if (path.equals("/") || path.equals("/admin") || path.startsWith("/terminals/") || path.startsWith("/recordings/")
+        || checked) {
       // The harness loads the page's own script, once it has replaced what that needs
       String file =
-          path.equals("/") ? "index.html" : path.startsWith("/terminals/") ? "terminal.html" : "replay.html";
+          path.equals("/")
+              ? "index.html"
+              : path.equals("/admin") ? "admin.html" : path.startsWith("/terminals/") ? "terminal.html" : "replay.html";
       String page = Files.readString(PAGES.resolve(file));
       return page.replaceAll("<script (?!type=\"module\").*?</script>", "")
-          .replaceAll("src=\"/(index|terminal|replay)\\.js\"", "src=\"/test/harness.js\"")
+          .replaceAll("src=\"/(index|terminal|replay|admin)\\.js\"", "src=\"/test/harness.js\"")
           .getBytes(StandardCharsets.UTF_8);
     }
     if (path.startsWith("/webjars/")) {

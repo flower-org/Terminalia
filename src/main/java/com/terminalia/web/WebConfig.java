@@ -42,5 +42,7 @@ public class WebConfig implements WebMvcConfigurer, WebSocketConfigurer {
     registry.addViewController("/").setViewName("forward:/index.html");
     registry.addViewController("/terminals/{id}").setViewName("forward:/terminal.html");
     registry.addViewController("/recordings/{id}").setViewName("forward:/replay.html");
+    // For admins: the API refuses everyone else, whatever the page asks
+    registry.addViewController("/admin").setViewName("forward:/admin.html");
   }
 }

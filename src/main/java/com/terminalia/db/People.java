@@ -1,0 +1,88 @@
+package com.terminalia.db;
+
+import com.terminalia.db.Configuration.Revision;
+import io.vertx.core.Future;
+import io.vertx.sqlclient.SqlClient;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.BiFunction;
+import org.jspecify.annotations.Nullable;
+
+/** People and what they may do, for admins: as committed, with the revision it's of. Writes nothing. */
+public final class People {
+  private final Database database;
+  private final @Nullable String configuredAdmin;
+
+  /** @param configuredAdmin the identity the settings name as an admin, if they do */
+  public People(Database database, @Nullable String configuredAdmin) {
+    this.database = database;
+    this.configuredAdmin = configuredAdmin;
+  }
+
+  /**
+   * Everyone, also those disabled.
+   *
+   * @param recoveryIdentity the one the settings name as an admin, if they do
+   * @param recoveryStored whether a user has that identity: without, nobody can sign in with it
+   */
+  public record Listing(
+      Revision revision, @Nullable String recoveryIdentity, boolean recoveryStored, List<EffectiveAccess.Person> people) {}
+
+  public record Details(Revision revision, EffectiveAccess.Details access) {}
+
+  public CompletableFuture<Listing> list() {
+    return read(
+        (revision, snapshot) ->
+            new Listing(
+                revision, configuredAdmin, configuredAdmin != null && snapshot.users().containsKey(configuredAdmin),
+                EffectiveAccess.people(snapshot, configuredAdmin)));
+  }
+
+  /** Empty if there's nobody with that id. */
+  public CompletableFuture<Optional<Details>> person(String userId) {
+    return read(
+        (revision, snapshot) ->
+            EffectiveAccess.of(snapshot, userId, configuredAdmin).map(access -> new Details(revision, access)));
+  }
+
+  private <T> CompletableFuture<T> read(BiFunction<Revision, Snapshot, T> what) {
+    return read(what, 3);
+  }
+
+  private <T> CompletableFuture<T> read(BiFunction<Revision, Snapshot, T> what, int tries) {
+    return database
+        .transaction(db -> read(db, what))
+        .exceptionallyCompose(
+            error -> {
+              Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+              return cause instanceof ChangedException && tries > 1
+                  ? read(what, tries - 1)
+                  : CompletableFuture.failedFuture(cause);
+            });
+  }
+
+  /** The revision before and after everything else, as an export reads it: if it's the same, so is what's between. */
+  private static <T> Future<T> read(SqlClient db, BiFunction<Revision, Snapshot, T> what) {
+    return Configuration.read(db)
+        .compose(
+            first ->
+                Snapshot.read(db)
+                    .compose(
+                        snapshot ->
+                            Configuration.read(db)
+                                .compose(
+                                    last ->
+                                        last.equals(first)
+                                            ? Future.succeededFuture(what.apply(first.revision(), snapshot))
+                                            : Future.failedFuture(new ChangedException()))));
+  }
+
+  /** Changed while it was read, as only on Galera it can be. */
+  private static final class ChangedException extends RuntimeException {
+    ChangedException() {
+      super("The configuration changed while it was read");
+    }
+  }
+}

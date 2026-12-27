@@ -114,6 +114,8 @@ interface TerminalProcess {
 | `GET /api/v1/recordings/{id}/content` | The recording, for replay |
 | `GET /api/v1/recordings/{id}/download` | The recording, to keep as a file |
 | `POST /api/v1/recordings/{id}/deletion` | Delete it, only for admins |
+| `GET /api/v1/admin/people` | Everyone, with roles and admin status, and the revision. Only for admins |
+| `GET /api/v1/admin/people/{id}` | What someone may launch and replay, and why. Only for admins |
 
 A client never sends a command string. It sends a tool ID and named parameters:
 
@@ -204,6 +206,8 @@ The start page, the preview and the launch all use the same code for this, `Acce
 - **The import needs the same setting.** It adds that user if the file does not have them, without any roles, and refuses a file that disables them. The gateway never writes users: if the user is not in the database yet, it says so in its log at the start.
 - **An identity cannot begin or end with a space**, neither in the settings nor in the file, and has at most 512 characters. The database ignores spaces at the end, so another user could otherwise take the place of this admin.
 - **To remove this admin, change the setting and restart the gateway.** Disabling the user in the file is not enough.
+- **The Admin pages are for admins only, checked on the server.** Every `/api/v1/admin` request first looks at whether the caller is an admin, as their certificate's user is read again for each request, and answers 403 otherwise, whatever it asks for, so that nobody else learns even whether someone exists. Revoking admin refuses the very next request. The page at `/admin` is only a page; the start page links to it only for admins. When it gets a 403, it takes away what it showed.
+- **People shows what someone may do and why, from the same rules as the gateway.** `EffectiveAccess` reads the configuration as the export does, one revision, and asks `Access`, which the gateway's own checks go through, for its explanations: for each tool a role has a setting for, whether it allows it, where from (the tool, its system or its zone) and with which limits; a nearer `none` that takes the place of a grant further out; a grant of the zone or system that an explicit-launch or Podman tool doesn't take; limits that don't suit the tool; and whether another role allows it without limits, which makes the others' narrow nothing. An inherited `none` that only repeats nothing isn't listed. For recordings: each zone and system, also retired, with the person's own and others' levels and where they come from, the zone's own-replay default included, and each tool, also retired, that a role of theirs has a setting for, as that counts wherever a recording was launched, while what it inherits goes by where each was launched. Admin and Manage terminals are shown apart, and so is the recovery admin, with why. Never a definition, and never limits of a parameter that is sensitive or no longer there.
 
 Tools and roles are stored in the database. In the first version an administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction. Admin screens can come later. The format:
 
@@ -319,6 +323,7 @@ A **zone**, such as ClickHouse, is a team's area, and a **system** in it, such a
 - **The page makes the groups** from the tools the user may run, so its tabs and sections have only groups the user has something in.
 - **Terminals and recordings keep the path of their launch**, as `ClickHouse → Recovery → Verify backup`, with the names of that time. It stays the same if the tool moves, is renamed or is retired. The arrow beside it goes to the tool where it is now, and is disabled if the user may not run it.
 - **What is no longer in the file is retired, not deleted**: zones, systems and tools. If the same ID comes back, it is the same zone, system or tool again, and a tool's versions continue. The import's summary says what was retired and what came back.
+- **A tool in a retired system or zone cannot be launched**, even if the tool itself is not retired. An import never leaves it so, but the database may. The gateway, People and the import's report all go by this, and by whether the tool's row is in its own scope. Recordings made there stay as they were.
 - **Roles keep their entries for what is retired.** If it comes back, the file's entries count again. The import names each kept entry that the file no longer has, as it is then inherited. It also names each zone whose `ownReplay` was off and is now on, as that is for earlier recordings too. Its summary goes to the audit log too, cut off after 60,000 characters. A role that is not in the file is deleted, with everything it had: another one with the same ID starts with only what the file says.
 - **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 

@@ -131,6 +131,29 @@ async function mayDownload(page) {
 }
 
 /** What has to be there before the page starts, by check. */
+
+/** Someone, as GET /admin/people has them. */
+const person = (name, identity, more) => ({
+  id: name.toLowerCase(), certIdentity: identity, displayName: name, enabled: true, signsIn: true, roles: [], admin: false,
+  recoveryAdmin: false, adminRoles: [], manageTerminals: false, manageRoles: [], ...more,
+});
+const ALICE = person('Alice', 'alice@example.com', { roles: ['staff'], admin: true, recoveryAdmin: true, manageTerminals: true, manageRoles: ['staff'] });
+const BOB = person('Bob', 'Bob@Example.com', { roles: ['support'] });
+const PEOPLE = { revision: '13-87ec6580', recoveryAdmin: { certIdentity: 'alice@example.com', stored: true }, items: [ALICE, BOB] };
+const GENERAL = { kind: 'ZONE', id: 'general', zone: 'general', name: 'General', retired: false };
+const accessOf = (who, more) => ({ revision: '13-87ec6580', person: who, launches: [], recordings: [], ...more });
+
+async function openAdmin(page, people = PEOPLE) {
+  (await page.request('GET', '/me')).answer(200, { id: 'alice', displayName: 'Alice', roles: [], admin: true });
+  (await page.request('GET', '/admin/people')).answer(200, people);
+  await page.until('the people', () => document.querySelectorAll('#people > li').length);
+}
+
+const personItem = (name) => [...document.querySelectorAll('#people > li')].find((li) => li.querySelector('strong').textContent === name);
+const accessButton = (name) => personItem(name).querySelector('button');
+const expanded = (name) => accessButton(name).getAttribute('aria-expanded');
+const details = (name) => personItem(name).querySelectorAll('.person');
+
 export const prepare = {
   'player: plays the file chosen on the start page'() {
     window.opener = { openedFiles: new Map([['', { file: new File([asciicast(RECORDED)], 'chosen.cast') }]]) };
@@ -1454,6 +1477,125 @@ export const checks = {
     page.equal(page.screen, 'a');
     // It has asked the gateway for nothing
     page.equal(page.waiting('GET', '/'), false);
+  },
+
+  async 'list: links to Admin for admins'(page) {
+    (await page.request('GET', '/me')).answer(200, { id: 'u1', displayName: 'Alice', roles: [], admin: true });
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    const link = await page.until('the link', () => document.querySelector('header a[href="/admin"]'));
+    page.equal(link.textContent, 'Admin');
+  },
+
+  async 'list: has no Admin link for others'(page) {
+    (await page.request('GET', '/me')).answer(200, { id: 'u2', displayName: 'Bob', roles: [], admin: false });
+    (await page.request('GET', '/tools')).answer(200, { items: [] });
+    await list(page);
+    page.equal(document.querySelector('a[href="/admin"]'), null);
+  },
+
+  async 'admin: lists people, finds them by name or identity, and marks the recovery admin'(page) {
+    await openAdmin(page, { ...PEOPLE, recoveryAdmin: { certIdentity: 'carol@example.com', stored: false } });
+    page.equal(page.text('people').includes('recovery admin'), true);
+    page.equal(page.text('recovery').includes("carol@example.com as an admin, but there's no user with that identity"), true);
+    const find = document.getElementById('find');
+    find.value = 'bob@EXAMPLE';
+    find.dispatchEvent(new Event('input'));
+    page.equal(document.querySelectorAll('#people > li').length, 1);
+    page.equal(personItem('Bob') !== undefined, true);
+    find.value = 'ALI';
+    find.dispatchEvent(new Event('input'));
+    page.equal(personItem('Alice') !== undefined && document.querySelectorAll('#people > li').length === 1, true);
+  },
+
+  async 'admin: says what each role gives'(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    const purge = { kind: 'TOOL', id: 'purge', zone: 'general', name: 'Purge', retired: false };
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
+      launches: [{
+        tool: purge, zone: { id: 'general', name: 'General' }, allowed: false, unlimited: false, ownPermission: 'EXPLICIT_LAUNCH',
+        problems: [], sources: [{ role: 'support', outcome: 'NEEDS_OWN', scope: GENERAL }],
+      }],
+      recordings: [{
+        scope: GENERAL, own: 'NONE', others: 'DOWNLOAD', ownSources: [], settings: [],
+        othersSources: [{ role: 'auditor', scope: GENERAL, level: 'DOWNLOAD' }, { role: 'everyone', scope: GENERAL, level: 'REPLAY' }],
+      }],
+    }));
+    await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
+    const text = personItem('Bob').textContent;
+    page.equal(text.includes('Replay and download through auditor, on zone General.'), true);
+    page.equal(text.includes('Replay through everyone, on zone General.'), true);
+    page.equal(text.includes('support allows zone General, but that isn\'t enough: this tool needs an Allow of its own'), true);
+  },
+
+  async 'admin: Access clicked again while it loads closes it, and its answer is ignored'(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    accessButton('Bob').click();
+    page.equal(expanded('Bob'), 'false');
+    page.equal(details('Bob').length, 0);
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB));
+    await page.sleep(50);
+    page.equal(details('Bob').length, 0);
+    page.equal(expanded('Bob'), 'false');
+    // Open again: once
+    accessButton('Bob').click();
+    page.equal(expanded('Bob'), 'true');
+    page.equal(details('Bob')[0].textContent, 'Loading');
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB));
+    await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
+    page.equal(details('Bob').length, 1);
+    accessButton('Bob').click();
+    page.equal(details('Bob').length, 0);
+    page.equal(expanded('Bob'), 'false');
+  },
+
+  async 'admin: opening one person leaves another as it is'(page) {
+    await openAdmin(page);
+    accessButton('Alice').click();
+    const alice = await page.request('GET', '/admin/people/alice');
+    accessButton('Bob').click();
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB));
+    alice.answer(200, accessOf(ALICE));
+    await page.until('both', () => personItem('Alice').querySelector('.person h3') && personItem('Bob').querySelector('.person h3'));
+    page.equal(expanded('Alice'), 'true');
+    page.equal(expanded('Bob'), 'true');
+    page.equal(details('Alice').length + details('Bob').length, 2);
+  },
+
+  async 'admin: an answer for someone the search has taken away changes nothing'(page) {
+    await openAdmin(page);
+    accessButton('Alice').click();
+    const alice = await page.request('GET', '/admin/people/alice');
+    const find = document.getElementById('find');
+    find.value = 'bob';
+    find.dispatchEvent(new Event('input'));
+    accessButton('Bob').click();
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB));
+    await page.until('his details', () => personItem('Bob').querySelector('.person h3'));
+    alice.answer(500, { title: 'Internal Server Error', status: 500, code: 'internal_error', detail: 'Alice failed' });
+    await page.sleep(50);
+    page.equal(document.getElementById('error').hidden, true);
+    page.equal(details('Bob').length, 1);
+    page.equal(expanded('Bob'), 'true');
+  },
+
+  async 'admin: a 403 clears the page, also of an older request, and nothing comes back'(page) {
+    await openAdmin(page);
+    accessButton('Alice').click();
+    const alice = await page.request('GET', '/admin/people/alice');
+    accessButton('Bob').click();
+    (await page.request('GET', '/admin/people/bob')).answer(403, { title: 'Forbidden', status: 403, code: 'denied', detail: 'Only admins may do this' });
+    await page.until('the refusal', () => !document.getElementById('error').hidden);
+    page.equal(page.text('error'), 'Only admins may do this');
+    page.equal(document.getElementById('people-page').hidden, true);
+    page.equal(document.querySelectorAll('#people > li').length, 0);
+    alice.answer(200, accessOf(ALICE));
+    await page.sleep(50);
+    page.equal(document.getElementById('people-page').hidden, true);
+    page.equal(document.querySelectorAll('#people li').length, 0);
+    page.equal(document.body.textContent.includes('alice@example.com'), false);
+    page.equal(page.text('error'), 'Only admins may do this');
   },
 
   async 'player: can be saved, and then plays files by itself'(page) {

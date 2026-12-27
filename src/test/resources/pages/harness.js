@@ -129,12 +129,12 @@ async function runOne() {
   prepare[name]?.();
   // Its own await may need the check's answers
   const path = window.location.pathname;
-  import(path === '/' ? '/index.js' : path.startsWith('/terminals/') ? '/terminal.js' : '/replay.js');
+  import(path === '/' ? '/index.js' : path === '/admin' ? '/admin.js' : path.startsWith('/terminals/') ? '/terminal.js' : '/replay.js');
   await checks[name](page);
 }
 
 /** The page for each check, by the start of its name. */
-const PATHS = { list: '/', terminal: '/terminals/1', replay: '/recordings/1', xterm: '/recordings/1', player: '/replay.html' };
+const PATHS = { list: '/', terminal: '/terminals/1', replay: '/recordings/1', xterm: '/recordings/1', player: '/replay.html', admin: '/admin' };
 
 async function runAll() {
   const failed = await Promise.all(

@@ -1333,6 +1333,8 @@ class GatewayIT {
             DEFINITION + "'nonsense' WHERE t.id = 'b-restore'",
             DEFINITION + "'null' WHERE t.id = 'b-restore'",
             "UPDATE tools SET scope_id = 'tool:b-other' WHERE id = 'b-restore'",
+            // Its own scope is still there, but the tool isn't in it
+            "UPDATE tools SET scope_id = 'system:b/b5' WHERE id = 'b-restore'",
             "UPDATE scopes SET parent_id = 'zone:a' WHERE id = 'system:b/b5'");
     try {
       for (String change : changes) {
@@ -1353,10 +1355,45 @@ class GatewayIT {
         assertTrue(offered(bob).startsWith("a-status a-verify"), change);
         assertMayLaunch(false, "b-restore", null);
         assertMayLaunch(false, "b-other", null);
+        // People says the same, and still explains the others
+        JsonNode access = get(alice, "/admin/people/" + userId("bob@example.com"));
+        for (JsonNode launch : access.get("launches")) {
+          String id = launch.get("tool").get("id").asString();
+          assertFalse((id.equals("b-restore") || id.equals("b-other")) && launch.get("allowed").asBoolean(), change);
+        }
+        assertTrue(launchOf(access, "a-verify").get("allowed").asBoolean(), change);
+        if (change.contains("WHERE id = 'system:b/b5'")) {
+          // B5 itself is damaged, so b-report in it can't be launched either
+          assertFalse(offered(bob).contains("b-report"), change);
+          for (JsonNode launch : access.get("launches")) {
+            assertNotEquals("b-report", launch.get("tool").get("id").asString(), change);
+          }
+        } else {
+          assertTrue(launchOf(access, "b-report").get("allowed").asBoolean(), change);
+        }
+        assertFalse(access.toString().contains("Exception"), change);
       }
       // Importing it again is enough
       importTools(withSupport(support));
       String others = "a-status a-verify b-report";
+      assertEquals(support.equals(SUPPORT) ? others : others + " b-restore", offered(bob));
+
+      // Not in a system or zone that's retired, which an import never leaves so, and People agrees. What was recorded
+      // there can still be replayed
+      String recorded = record(bob, "b-report", "{}");
+      for (String scope : List.of("system:b/b5", "zone:b")) {
+        strings("UPDATE scopes SET retired = 1 WHERE id = ?", scope);
+        try {
+          assertEquals("a-status a-verify", offered(bob), scope);
+          assertMayLaunch(false, "b-report", null);
+          for (JsonNode launch : get(alice, "/admin/people/" + userId("bob@example.com")).get("launches")) {
+            assertNotEquals("b", launch.get("zone").get("id").asString(), scope);
+          }
+          assertTrue(actions(bob, recorded).contains("REPLAY"), scope);
+        } finally {
+          strings("UPDATE scopes SET retired = 0 WHERE id = ?", scope);
+        }
+      }
       assertEquals(support.equals(SUPPORT) ? others : others + " b-restore", offered(bob));
 
       // Unless that can't tell which zone it was in
@@ -2146,6 +2183,165 @@ class GatewayIT {
       assertTrue(yaml.contains("displayName: Robert"), yaml);
     } finally {
       release.tryComplete();
+      importTools(tools);
+    }
+  }
+
+  private static String userId(String identity) {
+    return strings("SELECT id FROM users WHERE cert_identity = ?", identity).get(0);
+  }
+
+  private static int status(HttpClient client, String path) throws Exception {
+    return send(client, "GET", "/api/v1" + path, null, false).statusCode();
+  }
+
+  private static JsonNode named(JsonNode items, String field, String value) {
+    for (JsonNode item : items) {
+      if (item.get(field).asString().equals(value)) {
+        return item;
+      }
+    }
+    throw new AssertionError(value + " isn't in " + items);
+  }
+
+  private static JsonNode launchOf(JsonNode access, String tool) {
+    for (JsonNode launch : access.get("launches")) {
+      if (launch.get("tool").get("id").asString().equals(tool)) {
+        return launch;
+      }
+    }
+    throw new AssertionError(tool + " isn't in " + access.get("launches"));
+  }
+
+  /** Only admins, whoever asks for whom: and from the next request on, once they no longer are. */
+  @Test
+  void onlyAdminsSeePeople() throws Exception {
+    String aliceId = userId("alice@example.com");
+    String bobId = userId("bob@example.com");
+    for (String path : List.of("/admin/people", "/admin/people/" + aliceId, "/admin/people/nobody")) {
+      HttpResponse<String> refused = send(bob, "GET", "/api/v1" + path, null, false);
+      assertEquals(403, refused.statusCode(), path + ": " + refused.body());
+      assertFalse(refused.body().contains("Alice"), refused.body());
+    }
+    assertEquals(404, status(alice, "/admin/people/nobody"));
+    // The page is only a page: it has nothing of the configuration in it
+    HttpResponse<String> page = send(bob, "GET", "/admin", null, false);
+    assertEquals(200, page.statusCode());
+    assertTrue(page.body().contains("/admin.js") && !page.body().contains("Alice"), page.body());
+
+    // Alice is an admin as the settings name her: her role called admin only lets her manage terminals
+    JsonNode people = get(alice, "/admin/people");
+    assertEquals(strings("SELECT CONCAT(revision, '-', revision_id) FROM configuration").get(0), people.get("revision").asString());
+    assertEquals("alice@example.com", people.get("recoveryAdmin").get("certIdentity").asString());
+    assertTrue(people.get("recoveryAdmin").get("stored").asBoolean());
+    JsonNode shown = named(people.get("items"), "certIdentity", "alice@example.com");
+    assertTrue(shown.get("admin").asBoolean() && shown.get("recoveryAdmin").asBoolean(), shown.toString());
+    assertEquals(0, shown.get("adminRoles").size(), shown.toString());
+    assertTrue(shown.get("manageTerminals").asBoolean(), shown.toString());
+    assertEquals("admin", shown.get("manageRoles").get(0).asString(), shown.toString());
+    JsonNode bobShown = named(people.get("items"), "certIdentity", "bob@example.com");
+    assertFalse(bobShown.get("admin").asBoolean() || bobShown.get("recoveryAdmin").asBoolean(), bobShown.toString());
+
+    String admins = tools.replaceFirst("(?m)^roles:\n", "roles:\n  admins: { admin: true }\n");
+    try {
+      importTools(admins.replace("displayName: Bob, roles: [staff]", "displayName: Bob, roles: [staff, admins]"));
+      assertTrue(get(bob, "/me").get("admin").asBoolean());
+      assertEquals("admins", named(get(bob, "/admin/people").get("items"), "id", bobId).get("adminRoles").get(0).asString());
+      assertEquals(200, status(bob, "/admin/people/" + aliceId));
+
+      // The same client, with the same connection: what it may do is looked up again
+      importTools(admins);
+      assertEquals(403, status(bob, "/admin/people"));
+      assertEquals(403, status(bob, "/admin/people/" + aliceId));
+      assertFalse(get(bob, "/me").get("admin").asBoolean());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** Each grant and where it comes from, the denials that matter, and limits: as the gateway has them. */
+  @Test
+  void explainsBobsAccess() throws Exception {
+    String reviewers =
+        REVIEWERS.replace("  operators:\n", "  checkers:\n    access:\n      - { tool: a-verify, launch: allow }\n  operators:\n");
+    try {
+      importTools(withSupport(reviewers).replace("roles: [staff, support]", "roles: [staff, support, checkers]"));
+      JsonNode access = get(alice, "/admin/people/" + userId("bob@example.com"));
+      assertEquals(List.of("checkers", "staff", "support"),
+          strings("SELECT role_id FROM user_roles WHERE user_id = ? ORDER BY role_id", userId("bob@example.com")));
+
+      // Allowed through Support with its limit, and through checkers without
+      JsonNode verify = launchOf(access, "a-verify");
+      assertTrue(verify.get("allowed").asBoolean() && verify.get("unlimited").asBoolean(), verify.toString());
+      assertEquals("a3", verify.get("system").get("id").asString());
+      JsonNode support = named(verify.get("sources"), "role", "support");
+      assertEquals("ALLOWED", support.get("outcome").asString());
+      assertEquals("TOOL", support.get("scope").get("kind").asString());
+      JsonNode limit = support.get("limits").get(0);
+      assertEquals("database", limit.get("parameter").asString());
+      assertFalse(limit.get("hidden").asBoolean());
+      assertEquals("reporting", limit.get("values").get(0).asString());
+      assertNull(named(verify.get("sources"), "role", "checkers").get("limits"));
+
+      // Support takes away what it gives for B5
+      JsonNode restore = launchOf(access, "b-restore");
+      assertFalse(restore.get("allowed").asBoolean());
+      support = named(restore.get("sources"), "role", "support");
+      assertEquals("DENIED", support.get("outcome").asString());
+      assertEquals("SYSTEM", support.get("overrides").get("kind").asString());
+      assertEquals("b5", support.get("overrides").get("id").asString());
+
+      // What Support gives for zone A isn't enough
+      JsonNode explicit = launchOf(access, "a-explicit");
+      assertFalse(explicit.get("allowed").asBoolean());
+      assertEquals("EXPLICIT_LAUNCH", explicit.get("ownPermission").asString());
+      support = named(explicit.get("sources"), "role", "support");
+      assertEquals("NEEDS_OWN", support.get("outcome").asString());
+      assertEquals("ZONE", support.get("scope").get("kind").asString());
+
+      // As the gateway has it
+      assertEquals("a-status a-verify b-report", offered(bob));
+
+      // Others' recordings of B5, but not of Restore, which is the tool's own setting wherever it was launched
+      JsonNode b5 = null;
+      JsonNode restoring = null;
+      for (JsonNode each : access.get("recordings")) {
+        String id = each.get("scope").get("id").asString();
+        b5 = id.equals("b5") ? each : b5;
+        restoring = id.equals("b-restore") ? each : restoring;
+      }
+      assertEquals("REPLAY", b5.get("others").asString(), access.get("recordings").toString());
+      assertEquals("support", b5.get("othersSources").get(0).get("role").asString());
+      assertEquals("NONE", restoring.get("others").asString(), restoring.toString());
+      assertEquals("b5", restoring.get("system").get("id").asString());
+      assertEquals("NONE", restoring.get("settings").get(0).get("others").asString(), restoring.toString());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** In what the browser gets: not a value of a sensitive parameter, also of limits that are stored though broken. */
+  @Test
+  void peopleNeverShowSensitiveValues() throws Exception {
+    try {
+      strings(
+          "UPDATE role_permissions SET limits = '{\"token\":{\"values\":[\"dummy-leaked\"]}}'"
+              + " WHERE role_id = 'staff' AND scope_id = 'tool:login'");
+      HttpResponse<String> response =
+          send(alice, "GET", "/api/v1/admin/people/" + userId("bob@example.com"), null, false);
+      assertEquals(200, response.statusCode(), response.body());
+      assertFalse(response.body().contains("dummy-leaked"), response.body());
+      assertFalse(response.body().contains("demo-token"), response.body());
+      JsonNode login = launchOf(Json.MAPPER.readTree(response.body()), "login");
+      assertFalse(login.get("allowed").asBoolean(), login.toString());
+      JsonNode staff = named(login.get("sources"), "role", "staff");
+      assertEquals("BROKEN_LIMITS", staff.get("outcome").asString());
+      assertTrue(staff.get("limits").get(0).get("hidden").asBoolean(), staff.toString());
+      assertNull(staff.get("limits").get(0).get("values"), staff.toString());
+      assertTrue(staff.get("problem").asString().contains("sensitive"), staff.toString());
+      // Nor any definition
+      assertFalse(response.body().contains("/bin/echo") || response.body().contains("runAs"), response.body());
+    } finally {
       importTools(tools);
     }
   }

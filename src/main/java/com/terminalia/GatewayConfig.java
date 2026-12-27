@@ -3,6 +3,7 @@ package com.terminalia;
 import com.terminalia.db.Audit;
 import com.terminalia.db.Database;
 import com.terminalia.db.GatewayClaim;
+import com.terminalia.db.People;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
 import com.terminalia.db.UserStore;
@@ -83,6 +84,11 @@ public class GatewayConfig {
       LOGGER.warn("The admin in the settings, {}, can't sign in yet. Import the tools file with the same setting", admin);
     }
     return users;
+  }
+
+  @Bean
+  People people(TerminaliaProperties config, Database database) {
+    return new People(database, config.identity().admin());
   }
 
   @Bean

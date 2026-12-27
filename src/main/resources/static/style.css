@@ -133,3 +133,9 @@ body.over .bar .soft, body.over .bar .warning { color: inherit; }
 body.over #terminal { box-shadow: inset 0 0 0 3px var(--over); }
 body.over #terminal > * { opacity: .65; }
 #over { text-transform: uppercase; margin-right: .5rem; }
+/* Admin */
+.title label { flex: 1; min-width: 12rem; }
+.person { margin: .5rem 0 0 1.2rem; overflow-wrap: anywhere; }
+.person p { margin: .2rem 0; }
+.person h3 { font-size: 1em; margin: 1.25rem 0 .4rem; color: var(--accent); }
+.person .list > li:last-child { border-bottom: 0; }

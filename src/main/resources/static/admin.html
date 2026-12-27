@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin · Terminalia</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/admin.js"></script>
+</head>
+<body>
+<main>
+  <header class="page">
+    <h1>Admin</h1>
+    <a href="/">Terminalia</a>
+    <span id="user" class="soft"></span>
+  </header>
+  <nav class="tabs" aria-label="Admin">
+    <button type="button" aria-selected="true">People</button>
+  </nav>
+  <p id="error" class="error" role="alert" hidden></p>
+  <div id="people-page" hidden>
+    <p class="soft">What people may do, and why. To change it, export the configuration, edit the file and import it.</p>
+    <p id="recovery" class="error" hidden></p>
+    <div class="title">
+      <label class="grow">Find <input id="find" type="search" placeholder="Name or identity" autocomplete="off"></label>
+    </div>
+    <ul id="people" class="list"></ul>
+  </div>
+</main>
+</body>
+</html>
