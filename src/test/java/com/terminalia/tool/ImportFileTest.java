@@ -341,6 +341,7 @@ class ImportFileTest {
         "\"\"", "13", "\"13\"", "13-", "-87ec6580-4a48-4430-a8dc-7b697df2f592", "013-87ec6580-4a48-4430-a8dc-7b697df2f592",
         "13-87EC6580-4A48-4430-A8DC-7B697DF2F592", "13-87ec6580-4a48-4430-a8dc-7b697df2f59", "13 87ec6580-4a48-4430-a8dc-7b697df2f592",
         "1000000000000000000-87ec6580-4a48-4430-a8dc-7b697df2f592", "[13]", "null", "\"13-87ec6580-4a48-4430-a8dc-7b697df2f592 \"",
+        "~", "Null", "NULL", "", "!!null ''",
       })
   void refusesRevisionsThatArentAnExports(String revision) {
     assertThrows(RuntimeException.class, () -> ImportFile.parse("revision: " + revision + "\n" + FILE));

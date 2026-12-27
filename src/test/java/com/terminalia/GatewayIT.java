@@ -12,6 +12,7 @@ import com.terminalia.api.model.TerminalState;
 import com.terminalia.db.Audit;
 import com.terminalia.db.Configuration;
 import com.terminalia.db.Database;
+import com.terminalia.db.Export;
 import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.Json;
 import com.terminalia.db.TerminalStore;
@@ -2007,8 +2008,17 @@ class GatewayIT {
       assertTrue(again.contains("    - tool: b-restore\n      launch: none\n      othersRecordings: none\n"), again);
       assertEquals("Already current", importTools(again));
 
-      // Without only the exception: it inherits again, but stays retired
-      String summary = importTools(again.replace("      othersRecordings: none\n", ""));
+      // Without only the exception: it inherits again, but stays retired. The preview says so, and changes nothing
+      String withoutException = again.replace("      othersRecordings: none\n", "");
+      List<String> preview = previewed(withoutException);
+      assertEquals("0", preview.get(0), preview.get(1));
+      assertTrue(
+          preview.get(1).contains("support on tool:b-restore: othersRecordings none, now replay from system:b/b5"),
+          preview.get(1));
+      String count = "Recordings of others that someone may now replay or download, and couldn't before: ";
+      assertTrue(preview.get(1).contains(count) && !preview.get(1).contains(count + "none"), preview.get(1));
+      assertActions("none", restore);
+      String summary = importTools(withoutException);
       assertTrue(
           summary.contains("Dropped permissions of what's retired, as the file doesn't have them:"
               + " support on tool:b-restore (othersRecordings: none)"),
@@ -2136,6 +2146,296 @@ class GatewayIT {
       assertTrue(yaml.contains("displayName: Robert"), yaml);
     } finally {
       release.tryComplete();
+      importTools(tools);
+    }
+  }
+
+  /** What {@link ImportCommand#preview} says: its exit code, and what it printed. */
+  private static List<String> previewed(Database database, String yaml, boolean create) {
+    return previewed(database, yaml, null, create);
+  }
+
+  private static List<String> previewed(Database database, String yaml, @Nullable String admin, boolean create) {
+    var out = new java.io.ByteArrayOutputStream();
+    var print = new java.io.PrintStream(out, true, StandardCharsets.UTF_8);
+    int code = ImportCommand.preview(database, ImportFile.parse(yaml), admin, create, print, print);
+    return List.of(String.valueOf(code), out.toString(StandardCharsets.UTF_8));
+  }
+
+  private static List<String> previewed(String yaml) {
+    return previewed(context.getBean(Database.class), yaml, false);
+  }
+
+  /** What a preview mustn't change, nor an import that's refused. */
+  private static List<String> written(Database database) {
+    List<String> written = new ArrayList<>();
+    for (String sql :
+        List.of(
+            "SELECT CONCAT(revision, '-', revision_id, '-', admin_edited) FROM configuration",
+            "SELECT COUNT(*) FROM configuration_revisions", "SELECT COUNT(*) FROM configuration_changes",
+            "SELECT COUNT(*) FROM audit_events", "SELECT COUNT(*) FROM tool_versions",
+            "SELECT GROUP_CONCAT(CONCAT(cert_identity, ':', display_name, ':', enabled) ORDER BY cert_identity) FROM users",
+            "SELECT GROUP_CONCAT(CONCAT(user_id, ':', role_id) ORDER BY user_id, role_id) FROM user_roles")) {
+      written.addAll(rows(database, sql));
+    }
+    return written;
+  }
+
+  private static String person(String identity, String name) {
+    return "users: [{ certIdentity: " + identity + ", displayName: " + name + " }]";
+  }
+
+  /** Not the tables either, which an import would create. */
+  @Test
+  void aPreviewWritesNothing() throws Exception {
+    String name = "terminalia_preview_" + ProcessHandle.current().pid();
+    String tables = "SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.tables WHERE table_schema = ?";
+    createDatabase(name);
+    try (Database database = database(name)) {
+      String sam = person("sam@example.com", "Sam");
+      List<String> refused = previewed(database, sam, false);
+      assertEquals("1", refused.get(0), refused.get(1));
+      assertTrue(refused.get(1).startsWith("Compared with an empty database:\n"), refused.get(1));
+      assertTrue(refused.get(1).contains("People added: sam@example.com"), refused.get(1));
+      assertTrue(refused.get(1).contains("create-schema isn't set"), refused.get(1));
+      List<String> would = previewed(database, sam, true);
+      assertEquals("0", would.get(0), would.get(1));
+      assertTrue(would.get(1).contains("Importing the file would do that, after creating the tables"), would.get(1));
+      assertEquals(List.of("0"), strings(tables, name));
+
+      database.prepare(true).join();
+      assertEquals("0", load(database, sam).get(0));
+      List<String> before = written(database);
+      List<String> renamed = previewed(database, person("sam@example.com", "Samuel"), true);
+      assertEquals("0", renamed.get(0), renamed.get(1));
+      assertTrue(renamed.get(1).startsWith("Compared with revision " + state(database).revision() + ":\n"), renamed.get(1));
+      assertTrue(renamed.get(1).contains("People changed: sam@example.com (displayName)"), renamed.get(1));
+      assertTrue(renamed.get(1).contains("Nothing has been changed."), renamed.get(1));
+      assertEquals(before, written(database));
+      assertEquals(
+          List.of("0", "Already current: importing it would change nothing. Revision: " + state(database).revision() + "\n"),
+          previewed(database, sam, true));
+      assertEquals(before, written(database));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+
+    // Nor does it take a database that's another's
+    createDatabase(name);
+    try (Database database = database(name)) {
+      strings("CREATE TABLE " + name + ".other (id INT)");
+      List<String> refused = previewed(database, person("sam@example.com", "Sam"), true);
+      assertEquals("1", refused.get(0), refused.get(1));
+      assertTrue(refused.get(1).startsWith("Nothing can be previewed: "), refused.get(1));
+      assertTrue(refused.get(1).contains("has tables, but not a version of Terminalia's"), refused.get(1));
+      assertEquals(List.of("1"), strings(tables, name));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /**
+   * Files without a revision while only imports change anything, a file from elsewhere for a new installation, and
+   * otherwise only the current revision, all of it: the same number in another database isn't the same.
+   */
+  @Test
+  void anImportNeedsTheRevisionItWasMadeFor() throws Exception {
+    long pid = ProcessHandle.current().pid();
+    List<String> names = List.of("terminalia_rev_a_" + pid, "terminalia_rev_b_" + pid, "terminalia_rev_c_" + pid);
+    names.forEach(GatewayIT::createDatabase);
+    try (Database first = database(names.get(0));
+        Database second = database(names.get(1));
+        Database fresh = database(names.get(2))) {
+      for (Database each : List.of(first, second, fresh)) {
+        each.prepare(true).join();
+      }
+      for (String name : List.of("Sam", "Samuel")) {
+        assertEquals("0", load(first, person("sam@example.com", name)).get(0), name);
+      }
+      for (String name : List.of("Jo", "Joe")) {
+        assertEquals("0", load(second, person("jo@example.com", name)).get(0), name);
+      }
+      Configuration.Revision exportedAt = state(first).revision();
+      assertEquals(2, exportedAt.number());
+      assertEquals(2, state(second).revision().number());
+      assertNotEquals(exportedAt, state(second).revision());
+      String file = Export.of(first).join();
+      assertTrue(file.startsWith("revision: " + exportedAt + "\n"), file);
+
+      // Another database at the same number
+      List<String> before = written(second);
+      List<String> preview = previewed(second, file, true);
+      assertEquals("1", preview.get(0), preview.get(1));
+      assertTrue(preview.get(1).contains("People added: sam@example.com"), preview.get(1));
+      assertTrue(preview.get(1).contains("People disabled: jo@example.com"), preview.get(1));
+      assertTrue(preview.get(1).contains("the configuration has changed since revision " + exportedAt), preview.get(1));
+      List<String> other = load(second, file);
+      assertEquals("1", other.get(0), other.get(1));
+      assertTrue(other.get(1).contains("the configuration has changed since revision " + exportedAt), other.get(1));
+      assertTrue(other.get(1).contains("export FILE"), other.get(1));
+      assertEquals(before, written(second));
+
+      // A new one takes it, and has its own numbers
+      assertEquals("0", load(fresh, file).get(0));
+      assertEquals(1, state(fresh).revision().number());
+      assertEquals(List.of("Samuel"), rows(fresh, "SELECT display_name FROM users"));
+      List<String> retaken = load(fresh, file);
+      assertTrue(retaken.get(1).startsWith("Already current"), retaken.get(1));
+
+      // Too late, once something else has changed it
+      String edited = file.replace("displayName: Samuel", "displayName: Sammy");
+      assertNotEquals(file, edited);
+      assertEquals("0", load(first, person("sam@example.com", "Samson")).get(0));
+      before = written(first);
+      List<String> stale = load(first, edited);
+      assertEquals("1", stale.get(0), stale.get(1));
+      assertTrue(stale.get(1).contains("the configuration has changed since revision " + exportedAt), stale.get(1));
+      assertEquals(before, written(first));
+      assertEquals(List.of("Samson"), rows(first, "SELECT display_name FROM users"));
+
+      // But what it would do is done already: then it's taken, old as it is, as after a lost connection
+      assertEquals("0", load(first, person("sam@example.com", "Samuel")).get(0));
+      before = written(first);
+      List<String> retried = load(first, file);
+      assertEquals("0", retried.get(0), retried.get(1));
+      assertTrue(retried.get(1).startsWith("Already current"), retried.get(1));
+      assertEquals(before, written(first));
+
+      // Once the configuration has been changed in the browser, a file needs its revision, for good
+      rows(first, "UPDATE configuration SET admin_edited = 1");
+      before = written(first);
+      List<String> unversioned = load(first, person("sam@example.com", "Samantha"));
+      assertEquals("1", unversioned.get(0), unversioned.get(1));
+      assertTrue(unversioned.get(1).contains("the file has no revision"), unversioned.get(1));
+      assertEquals("1", previewed(first, person("sam@example.com", "Samantha"), true).get(0));
+      assertEquals(before, written(first));
+      assertTrue(load(first, person("sam@example.com", "Samuel")).get(1).startsWith("Already current"));
+      String current = Export.of(first).join();
+      List<String> versioned = load(first, current.replace("displayName: Samuel", "displayName: Samantha"));
+      assertEquals("0", versioned.get(0), versioned.get(1));
+      assertTrue(state(first).adminEdited());
+      assertEquals(List.of("Samantha"), rows(first, "SELECT display_name FROM users"));
+    } finally {
+      names.forEach(name -> strings("DROP DATABASE " + name));
+    }
+  }
+
+  /** A preview holds nothing: what changes after it counts. */
+  @Test
+  void whatWasPreviewedIsRefusedOnceSomethingElseChanged() throws Exception {
+    String name = "terminalia_previewed_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    try (Database database = database(name)) {
+      database.prepare(true).join();
+      String two = "users: [{ certIdentity: sam@example.com, displayName: Sam }, { certIdentity: jo@example.com, displayName: Jo }]";
+      assertEquals("0", load(database, two).get(0));
+      Configuration.Revision exportedAt = state(database).revision();
+      String edited = Export.of(database).join().replace("displayName: Sam\n", "displayName: Samuel\n");
+      List<String> preview = previewed(database, edited, true);
+      assertEquals("0", preview.get(0), preview.get(1));
+      assertTrue(preview.get(1).contains("People changed: sam@example.com (displayName)"), preview.get(1));
+
+      assertEquals("0", load(database, two.replace("Jo }", "Joe }")).get(0));
+      List<String> before = written(database);
+      List<String> applied = load(database, edited);
+      assertEquals("1", applied.get(0), applied.get(1));
+      assertTrue(applied.get(1).contains("the configuration has changed since revision " + exportedAt), applied.get(1));
+      assertEquals(before, written(database));
+      List<String> again = previewed(database, edited, true);
+      assertEquals("1", again.get(0), again.get(1));
+      assertTrue(again.get(1).contains("The import would refuse it"), again.get(1));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /** Support with more for zone x, which this alone records in: so many of Alice's that only Bob may see. */
+  private static String exposing(String support, String auditors) {
+    String places = "  c: { name: Zone C, systems: { c1: { name: System C1 } } }\n";
+    String reviewers =
+        REVIEWERS
+            .replace(
+                "      - { tool: b-restore, launch: none, othersRecordings: none }\n",
+                "      - { tool: b-restore, launch: none, othersRecordings: none }\n" + support)
+            .replace("  operators:\n", "  auditors:" + (auditors.isEmpty() ? "\n" : "\n    access:\n" + auditors) + "  operators:\n");
+    String file =
+        withReviewers(reviewers)
+            .replace("  admin:\n", "  admin:\n    admin: true\n")
+            .replace(places, places + "  x: { name: Zone X }\n")
+            .replaceFirst("(?m)^(  - \\{ id: c-tool.*\n)", "$1  - { id: x-tool, zone: x, runAs: someone, executable: /bin/echo }\n")
+            .replace("displayName: Bob, roles: [staff, support]", "displayName: Bob, roles: [staff, support, auditors]");
+    assertTrue(file.contains("id: x-tool") && file.contains("x: { name: Zone X }") && file.contains("auditors]"), file);
+    return file;
+  }
+
+  /** Each once, by where it was launched, and only what can be replayed: not deleted, not expired. */
+  @Test
+  void aPreviewCountsRecordingsOfOthersThatBecomeVisible() throws Exception {
+    String replay = "      - { zone: x, othersRecordings: replay }\n";
+    try {
+      importTools(exposing("", ""));
+      String base = record(alice, "b-report", "{}");
+      String numbers = "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 50)";
+      strings(
+          "INSERT INTO terminals " + numbers + " SELECT CONCAT('exposed-', (a.i - 1) * 50 + b.i), user_id, 'x-tool',"
+              + " 'zone:x', 'Zone X', NULL, 'x-tool', (SELECT version FROM tools WHERE id = 'x-tool'), backend, host,"
+              + " command, state, termination_reason, exit_code, recording_required, recorded, created_at, ended_at"
+              + " FROM terminals t, n a, n b WHERE (a.i - 1) * 50 + b.i <= 1002"
+              + " AND t.id = (SELECT terminal_id FROM recordings WHERE id = ?)",
+          base);
+      strings(
+          "INSERT INTO recordings (id, user_id, tool_id, parent_id, terminal_id, input_recorded, state, size_bytes,"
+              + " duration_millis, started_at, expires_at) SELECT t.id, t.user_id, t.tool_id, t.parent_id, t.id, 0, r.state,"
+              + " r.size_bytes, r.duration_millis, t.created_at, r.expires_at FROM terminals t, recordings r"
+              + " WHERE t.id LIKE 'exposed-%' AND r.id = ?",
+          base);
+      strings("UPDATE recordings SET deleted_at = NOW(3) WHERE id = 'exposed-1001'");
+      strings("UPDATE recordings SET expires_at = '2020-01-01' WHERE id = 'exposed-1002'");
+      String count = "Recordings of others that someone may now replay or download, and couldn't before: ";
+
+      List<String> preview = previewed(exposing(replay, ""));
+      assertEquals("0", preview.get(0), preview.get(1));
+      assertTrue(preview.get(1).contains(count + "1000. "), preview.get(1));
+      strings("UPDATE recordings SET deleted_at = NULL WHERE id = 'exposed-1001'");
+      preview = previewed(exposing(replay, ""));
+      assertTrue(preview.get(1).contains(count + "more than 1000. "), preview.get(1));
+
+      // Two of Bob's roles that give the same count once
+      strings("UPDATE recordings SET deleted_at = NOW(3) WHERE id LIKE 'exposed-%' AND CAST(SUBSTRING(id, 9) AS UNSIGNED) > 10");
+      preview = previewed(exposing(replay, replay));
+      assertTrue(preview.get(1).contains(count + "10. "), preview.get(1));
+
+      // Downloads, of what could be replayed already
+      importTools(exposing(replay, ""));
+      preview = previewed(exposing(replay.replace("replay", "download"), ""));
+      assertTrue(preview.get(1).contains(count + "10. "), preview.get(1));
+      // And nothing if it's only another role that lets Bob replay them
+      preview = previewed(exposing(replay, replay));
+      assertTrue(preview.get(1).contains(count + "none"), preview.get(1));
+      assertEquals(
+          List.of("0", "Already current: importing it would change nothing. Revision: "
+              + strings("SELECT CONCAT(revision, '-', revision_id) FROM configuration").get(0) + "\n"),
+          previewed(exposing(replay, "")));
+
+      // Bob, disabled, but named as an admin in the settings: he may sign in, so he'd see them
+      Database database = context.getBean(Database.class);
+      importTools(exposing("", "").replace("auditors]", "auditors], enabled: false"));
+      String auditing = exposing("", replay).replace("auditors]", "auditors], enabled: false");
+      assertTrue(previewed(auditing).get(1).contains(count + "none"));
+      preview = previewed(database, auditing, "bob@example.com", false);
+      assertTrue(preview.get(1).contains(count + "10. "), preview.get(1));
+      List<String> applied = load(database, auditing, "bob@example.com");
+      assertEquals("0", applied.get(0), applied.get(1));
+      assertTrue(applied.get(1).contains(count + "10. "), applied.get(1));
+      // And Alice is an admin as well then, with the role or without
+      String noAdmin = auditing.replace("roles: [staff, admin, operators]", "roles: [staff, operators]");
+      assertNotEquals(auditing, noAdmin);
+      assertTrue(previewed(noAdmin).get(1).contains("People who are no longer admins: alice@example.com"));
+      preview = previewed(database, noAdmin, "alice@example.com", false);
+      assertFalse(preview.get(1).contains("admins: alice@example.com"), preview.get(1));
+    } finally {
+      strings("DELETE FROM recordings WHERE id LIKE 'exposed-%'");
+      strings("DELETE FROM terminals WHERE id LIKE 'exposed-%'");
       importTools(tools);
     }
   }

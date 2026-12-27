@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
@@ -143,7 +144,7 @@ public final class ToolStore {
   }
 
   /** Null if it's inherited. Like {@link #launch}, what can't be understood allows nothing. */
-  private static Access.@Nullable Level level(String role, String scope, @Nullable String level) {
+  static Access.@Nullable Level level(String role, String scope, @Nullable String level) {
     if (level == null) {
       return null;
     }
@@ -218,7 +219,7 @@ public final class ToolStore {
   }
 
   /** Null if it's inherited. What can't be understood allows nothing, rather than what would be inherited. */
-  private static Access.@Nullable Launch launch(
+  static Access.@Nullable Launch launch(
       String role, String scope, @Nullable String launch, @Nullable String limits) {
     if (launch == null && limits == null) {
       return null;
@@ -337,12 +338,72 @@ public final class ToolStore {
    *
    * @param revision of the configuration, now
    * @param summary null if there was nothing to change. Then nothing was written either
+   * @param report what {@link ImportPlan#report} says of it, null as the summary is
    */
-  public record Imported(Revision revision, @Nullable String summary) {}
+  public record Imported(Revision revision, @Nullable String summary, @Nullable String report) {}
 
-  /** Like the other, whatever the revision is. */
+  /** Like the other, for the revision the file has, if it has one. */
   public CompletableFuture<Imported> replaceAll(ImportFile file) {
     return replaceAll(file, null);
+  }
+
+  /**
+   * What importing the file would do now, with a report even if it would refuse it. Writes nothing, and holds no lock
+   * once it's done. Only for a database that has the tables: see {@link ImportPlan#ofEmpty}.
+   *
+   * @param exposure of the report: -1 if it isn't counted, as there's nothing to do
+   */
+  public record Preview(ImportPlan plan, int exposure) {
+    public String report() {
+      return plan.report(exposure);
+    }
+  }
+
+  public CompletableFuture<Preview> preview(ImportFile file) {
+    return preview(file, 3);
+  }
+
+  private CompletableFuture<Preview> preview(ImportFile file, int tries) {
+    return database
+        .transaction(conn -> preview(conn, file))
+        .exceptionallyCompose(
+            error -> {
+              Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+              return cause instanceof ChangedException && tries > 1
+                  ? preview(file, tries - 1)
+                  : CompletableFuture.failedFuture(cause);
+            });
+  }
+
+  /** As committed, and the same before and after: only on Galera can it change meanwhile, which this then repeats. */
+  private static Future<Preview> preview(SqlClient db, ImportFile file) {
+    return Configuration.read(db)
+        .compose(
+            first ->
+                Snapshot.read(db)
+                    .compose(
+                        before -> {
+                          ImportPlan plan = ImportPlan.of(first, before, file, null);
+                          Future<Integer> exposure =
+                              plan.verdict() == ImportPlan.Verdict.CURRENT
+                                  ? Future.succeededFuture(-1)
+                                  : TerminalStore.count(db, plan.exposure());
+                          return exposure.compose(
+                              counted ->
+                                  Configuration.read(db)
+                                      .compose(
+                                          last ->
+                                              last.equals(first)
+                                                  ? Future.succeededFuture(new Preview(plan, counted))
+                                                  : Future.failedFuture(new ChangedException())));
+                        }));
+  }
+
+  /** Changed while it was read, as only on Galera it can be. */
+  private static final class ChangedException extends RuntimeException {
+    ChangedException() {
+      super("The configuration changed while it was read");
+    }
   }
 
   /**
@@ -414,36 +475,20 @@ public final class ToolStore {
     }
 
     private Future<Imported> replace(Configuration.State current, Snapshot before) {
-      List<String> problems = new ArrayList<>(movedToOtherZones(before.scopes()));
-      // Only if it's so already: that's how an export has them
-      file.disabledAdmin()
-          .filter(
-              admin -> {
-                Snapshot.User stored = before.users().get(admin.certIdentity());
-                return stored == null || stored.enabled() != 0;
-              })
-          .ifPresent(
-              admin ->
-                  problems.add(
-                      "user " + admin.certIdentity() + " can't be disabled, as the settings name them as an admin"
-                          + " (terminalia.identity.admin). Change that first"));
-      if (!problems.isEmpty()) {
-        return Future.failedFuture(new RejectedImportException(problems));
+      ImportPlan plan = ImportPlan.of(current, before, file, expected);
+      if (plan.verdict() == ImportPlan.Verdict.REFUSED) {
+        return Future.failedFuture(new RejectedImportException(plan.problems()));
       }
-      Snapshot after = before.replacedBy(file);
-      List<Configuration.Change> changes = Configuration.changes(before.items(), after.items());
-      if (changes.isEmpty()) {
-        return Future.succeededFuture(new Imported(current.revision(), null));
+      if (plan.verdict() == ImportPlan.Verdict.CURRENT) {
+        return Future.succeededFuture(new Imported(current.revision(), null, null));
       }
-      if (expected != null && !expected.equals(current.revision())) {
-        return Future.failedFuture(
-            new RejectedImportException(
-                List.of(
-                    "the configuration has changed since revision " + expected + ". It's now " + current.revision())));
-      }
-      return write(before, after)
-          .compose(x -> Configuration.commit(db, current, Configuration.Source.IMPORT, null, changes))
-          .map(revision -> new Imported(revision, summary(before, after)));
+      return TerminalStore.count(db, plan.exposure())
+          .compose(
+              exposure ->
+                  write(plan.before(), plan.after())
+                      .compose(
+                          x -> Configuration.commit(db, current, Configuration.Source.IMPORT, null, plan.changes()))
+                      .map(revision -> new Imported(revision, plan.summary(), plan.report(exposure))));
     }
 
     /** Only what's different, but for roles, memberships and permissions: they're few, and refer to each other. */
@@ -509,116 +554,6 @@ public final class ToolStore {
                   : "UPDATE tools SET scope_id = ?, version = ?, updated_at = ? WHERE id = ?",
               tool.scope(), tool.version(), now, tool.id()))
           .mapEmpty();
-    }
-
-    /**
-     * What roles had for scopes that were retired, but the file doesn't have though it names them: it's inherited again.
-     * Of those in {@code scopes}.
-     */
-    private static List<String> dropped(
-        Snapshot before, Set<String> scopes, Map<List<String>, Permission> now, Set<String> roles) {
-      return before.permissions().stream()
-          .filter(p -> roles.contains(p.role()) && scopes.contains(p.scope()))
-          .filter(p -> Objects.requireNonNull(before.scopes().get(p.scope())).isRetired())
-          .flatMap(p -> p.dropped(now.get(List.of(p.role(), p.scope()))))
-          .toList();
-    }
-
-    /** Its recordings would then belong to two zones, whose users have different rights. */
-    private List<String> movedToOtherZones(Map<String, Snapshot.Scope> stored) {
-      List<String> problems = new ArrayList<>();
-      file.paths()
-          .forEach(
-              (tool, path) -> {
-                Snapshot.Scope before = stored.get(ToolPath.toolId(tool));
-                if (before != null && (before.parent() == null || !ToolPath.isParentId(before.parent()))) {
-                  problems.add(
-                      "tool " + tool + " isn't in a zone or system in the database, so its zone isn't known. Correct"
-                          + " parent_id of " + ToolPath.toolId(tool) + " in scopes first");
-                } else if (before != null && before.parent() != null) {
-                  String zone = ToolPath.of(before.parent(), "", "").zone();
-                  if (!zone.equals(path.zone())) {
-                    String also = before.isRetired() ? ", also while it's retired" : "";
-                    problems.add(
-                        "tool " + tool + " belongs to zone " + zone + also + ". Give the one in zone " + path.zone()
-                            + " another id");
-                  }
-                }
-              });
-      return problems;
-    }
-
-    private String summary(Snapshot before, Snapshot after) {
-      Set<String> active =
-          after.scopes().values().stream()
-              .filter(scope -> !scope.isRetired())
-              .map(Snapshot.Scope::id)
-              .collect(Collectors.toSet());
-      Map<List<String>, Permission> now =
-          after.permissions().stream()
-              .collect(Collectors.toMap(p -> List.of(p.role(), p.scope()), Function.identity()));
-      List<String> dropped = dropped(before, active, now, after.roles().keySet());
-      Set<String> stillRetired =
-          Snapshot.scopesOf(file).stream()
-              .filter(Snapshot.Scope::isRetired)
-              .map(Snapshot.Scope::id)
-              .collect(Collectors.toSet());
-      List<String> droppedRetired = dropped(before, stillRetired, now, after.roles().keySet());
-      long changedTools =
-          after.tools().values().stream().filter(tool -> !tool.equals(before.tools().get(tool.id()))).count();
-      Set<String> admins = admins(after);
-      Set<String> adminsBefore = admins(before);
-      List<String> retired = new ArrayList<>();
-      List<String> back = new ArrayList<>();
-      before.scopes().forEach(
-          (id, scope) -> {
-            if (scope.isRetired() && active.contains(id)) {
-              back.add(id);
-            } else if (!scope.isRetired() && !active.contains(id)) {
-              retired.add(id);
-            }
-          });
-      List<String> ownReplay =
-          file.zones().stream()
-              .filter(ImportFile.Zone::ownReplay)
-              .map(zone -> ToolPath.zoneId(zone.id()))
-              .filter(
-                  id -> {
-                    Snapshot.Scope scope = before.scopes().get(id);
-                    // As recordingAccess() has it: anything else is off, also NULL
-                    return scope != null && !Integer.valueOf(1).equals(scope.ownReplay());
-                  })
-              .toList();
-      // Of those retired earlier, it was said then
-      List<String> keptNow =
-          after.permissions().stream().filter(p -> retired.contains(p.scope())).flatMap(Permission::named).toList();
-      return String.format(
-              "%d roles, %d users, %d zones, %d tools (%d new or changed), %d permissions",
-              file.roles().size(), file.users().size(), file.zones().size(), file.tools().size(), changedTools,
-              file.permissions().size())
-          + named("Roles whose users are now admins", without(admins, adminsBefore))
-          + named("Roles whose users are no longer admins", without(adminsBefore, admins))
-          + named("Dropped permissions of what's back, as the file doesn't have them", dropped)
-          + named("Dropped permissions of what's retired, as the file doesn't have them", droppedRetired)
-          + named("All users may now replay their own recordings, also earlier ones, in", ownReplay)
-          + named("Retired", retired)
-          + named("Back again", back)
-          + named("Kept permissions of what's retired", keptNow);
-    }
-
-    private static Set<String> admins(Snapshot snapshot) {
-      return snapshot.roles().values().stream()
-          .filter(Snapshot.Role::isAdmin)
-          .map(Snapshot.Role::id)
-          .collect(Collectors.toSet());
-    }
-
-    private static List<String> without(Set<String> ids, Set<String> others) {
-      return ids.stream().filter(id -> !others.contains(id)).sorted().toList();
-    }
-
-    private static String named(String what, List<String> ids) {
-      return ids.isEmpty() ? "" : ". " + what + ": " + String.join(", ", ids);
     }
   }
 }

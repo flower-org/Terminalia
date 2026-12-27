@@ -37,7 +37,7 @@ public record Tool(
     boolean explicitLaunch) {
 
   /** Always so for Podman. */
-  boolean needsExplicitLaunch() {
+  public boolean needsExplicitLaunch() {
     return explicitLaunch || backend == Backend.PODMAN;
   }
 

@@ -109,6 +109,14 @@ public final class Access {
   public record Visible(Set<String> tools, Map<Set<String>, Set<String>> places) {}
 
   public Visible visible(boolean own) {
+    return visible(own, Level.REPLAY);
+  }
+
+  /** Like the other, for those that may be downloaded too, if {@code atLeast} is that. */
+  public Visible visible(boolean own, Level atLeast) {
+    if (atLeast == Level.NONE) {
+      throw new IllegalArgumentException("All recordings are seen at least so");
+    }
     Set<String> shown = new TreeSet<>();
     // Of each role, the tools that it takes away from what it gives for their zone or system
     Map<String, Set<String>> hidden = new HashMap<>();
@@ -120,7 +128,7 @@ public final class Access {
                     scope -> {
                       Levels levels = Objects.requireNonNull(settings.get(scope));
                       Level level = own ? levels.own() : levels.others();
-                      if (level == Level.NONE) {
+                      if (level != null && level.compareTo(atLeast) < 0) {
                         hidden.computeIfAbsent(role, id -> new TreeSet<>()).add(ToolPath.toolOf(scope));
                       } else if (level != null) {
                         shown.add(ToolPath.toolOf(scope));
@@ -130,9 +138,10 @@ public final class Access {
     for (String place : places) {
       String zoneId = ToolPath.zoneIdOf(place);
       // Hidden there is only what each role that gives something for the place hides
-      Set<String> hiddenHere = own && ownReplay.contains(zoneId) ? new TreeSet<>() : null;
+      Set<String> hiddenHere =
+          own && atLeast == Level.REPLAY && ownReplay.contains(zoneId) ? new TreeSet<>() : null;
       for (Map.Entry<String, Map<String, Levels>> role : recordings.entrySet()) {
-        if (nearest(role.getValue(), own, place, zoneId) != Level.NONE) {
+        if (nearest(role.getValue(), own, place, zoneId).compareTo(atLeast) >= 0) {
           Set<String> hides = hidden.getOrDefault(role.getKey(), Set.of());
           if (hiddenHere == null) {
             hiddenHere = new TreeSet<>(hides);
@@ -158,28 +167,64 @@ public final class Access {
   public Launches launches(Tool tool, ToolPath path) {
     List<Map<String, Limit>> permissions = new ArrayList<>();
     List<String> problems = new ArrayList<>();
-    Map<String, Launch> own = launches.getOrDefault(ToolPath.toolId(tool.id()), Map.of());
-    // Each role's nearest one: what's nearer takes the place of what isn't. By role, so that it's always the same order
-    Map<String, Launch> nearest = new TreeMap<>();
-    if (!tool.needsExplicitLaunch()) {
-      nearest.putAll(launches.getOrDefault(ToolPath.zoneId(path.zone()), Map.of()));
-      nearest.putAll(launches.getOrDefault(path.parentId(), Map.of()));
+    nearest(tool, path)
+        .forEach(
+            (role, found) -> {
+              if (found.problem() == null) {
+                permissions.add(found.launch().limits() == null ? Map.of() : found.launch().limits());
+              } else {
+                problems.add("role " + role + " doesn't allow it, as its limits don't suit it: " + found.problem());
+              }
+            });
+    return new Launches(permissions, problems);
+  }
+
+  /**
+   * Where a role allows a tool: the id of the tool, its system or its zone.
+   *
+   * @param limited whether it has limits
+   */
+  public record Source(String scope, boolean limited) {}
+
+  /** Each role that allows the tool, by its id, with where it does: what {@link #launches} counts, by role. */
+  public Map<String, Source> allowing(Tool tool, ToolPath path) {
+    Map<String, Source> allowing = new TreeMap<>();
+    nearest(tool, path)
+        .forEach(
+            (role, found) -> {
+              if (found.problem() == null) {
+                allowing.put(role, new Source(found.scope(), found.launch().limits() != null));
+              }
+            });
+    return allowing;
+  }
+
+  /** A role's nearest setting that allows the tool, and why it doesn't after all, if it doesn't. */
+  private record Found(String scope, Launch launch, @Nullable String problem) {}
+
+  /** By role, so that it's always the same order. Only those that allow it, or would but for their limits. */
+  private Map<String, Found> nearest(Tool tool, ToolPath path) {
+    String toolId = ToolPath.toolId(tool.id());
+    List<String> scopes =
+        tool.needsExplicitLaunch()
+            ? List.of(toolId)
+            : List.of(ToolPath.zoneId(path.zone()), path.parentId(), toolId);
+    // What's nearer takes the place of what isn't
+    Map<String, Map.Entry<String, Launch>> nearest = new TreeMap<>();
+    for (String scope : scopes) {
+      launches.getOrDefault(scope, Map.of()).forEach((role, launch) -> nearest.put(role, Map.entry(scope, launch)));
     }
-    nearest.putAll(own);
+    Map<String, Found> found = new TreeMap<>();
     nearest.forEach(
-        (role, found) -> {
-          if (!found.allowed()) {
-            return;
-          }
-          // One that's broken allows nothing. What it narrowed doesn't take its place
-          String problem = found.limits() == null ? null : problem(tool, found.limits(), own.containsKey(role));
-          if (problem == null) {
-            permissions.add(found.limits() == null ? Map.of() : found.limits());
-          } else {
-            problems.add("role " + role + " doesn't allow it, as its limits don't suit it: " + problem);
+        (role, entry) -> {
+          Launch launch = entry.getValue();
+          if (launch.allowed()) {
+            // One that's broken allows nothing. What it narrowed doesn't take its place
+            String problem = launch.limits() == null ? null : problem(tool, launch.limits(), entry.getKey().equals(toolId));
+            found.put(role, new Found(entry.getKey(), launch, problem));
           }
         });
-    return new Launches(permissions, problems);
+    return found;
   }
 
   private static @Nullable String problem(Tool tool, Map<String, Limit> limits, boolean own) {

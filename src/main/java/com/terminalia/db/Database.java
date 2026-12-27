@@ -151,27 +151,52 @@ public final class Database implements AutoCloseable {
         || error instanceof VertxException;
   }
 
+  /** What {@link #inspect} finds: no tables at all, or this version's. */
+  public enum Schema {
+    EMPTY,
+    READY
+  }
+
+  /**
+   * Whether the database has no tables, or says it has those of this version in {@code schema_version}. Fails if it has
+   * tables but not that one, or an older or newer version. Writes nothing. It doesn't find tables that are missing, or
+   * that this account can't see: what reads or writes them fails then, as an import does, which then changes nothing.
+   */
+  public CompletableFuture<Schema> inspect() {
+    return completing(schema());
+  }
+
+  private Future<Schema> schema() {
+    return retried(() -> pool.query(TABLES).execute())
+        .compose(
+            rows -> {
+              Set<String> tables = new HashSet<>();
+              rows.forEach(row -> tables.add(row.getString(0)));
+              if (tables.isEmpty()) {
+                return Future.succeededFuture(Schema.EMPTY);
+              }
+              if (!tables.contains("schema_version")) {
+                return refused("has tables, but not a version of Terminalia's. Use an empty one");
+              }
+              return checkVersion().map(Schema.READY);
+            });
+  }
+
   /**
    * Checks that the database has the tables of this version, and otherwise fails before anything is changed. Creates
    * them if it's empty and {@code create} is set.
    */
   public CompletableFuture<Void> prepare(boolean create) {
     Future<Void> prepared =
-        retried(() -> pool.query(TABLES).execute())
+        schema()
             .compose(
-                rows -> {
-                  Set<String> tables = new HashSet<>();
-                  rows.forEach(row -> tables.add(row.getString(0)));
-                  if (tables.isEmpty() && create) {
-                    return createSchema();
+                schema -> {
+                  if (schema == Schema.READY) {
+                    return Future.succeededFuture();
                   }
-                  if (!tables.contains("schema_version")) {
-                    return refused(
-                        tables.isEmpty()
-                            ? "is empty. Set terminalia.database.create-schema to create the tables"
-                            : "has tables, but not a version of Terminalia's. Use an empty one");
-                  }
-                  return checkVersion();
+                  return create
+                      ? createSchema()
+                      : refused("is empty. Set terminalia.database.create-schema to create the tables");
                 });
     return completing(prepared);
   }
@@ -191,7 +216,7 @@ public final class Database implements AutoCloseable {
             });
   }
 
-  private Future<Void> refused(String why) {
+  private <T> Future<T> refused(String why) {
     return Future.failedFuture(new IllegalStateException("The database " + config.name() + " " + why));
   }
 

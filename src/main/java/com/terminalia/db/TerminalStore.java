@@ -428,8 +428,26 @@ public final class TerminalStore {
   /** From a place, which a recording is unless the database is damaged. */
   private static final String ANYWHERE = "(r.parent_id LIKE 'zone:%' OR r.parent_id LIKE 'system:%/%')";
 
+  /** At most this many are counted, so that exactly 1,000 and more than 1,000 differ. */
+  static final int COUNTED = 1_001;
+
+  /**
+   * How many recordings that can still be replayed meet any of these conditions, up to {@link #COUNTED}: each once, as
+   * conditions on {@code r}, such as from {@link #condition}.
+   */
+  static Future<Integer> count(SqlClient db, List<String> conditions) {
+    if (conditions.isEmpty()) {
+      return Future.succeededFuture(0);
+    }
+    String sql =
+        "SELECT COUNT(*) FROM (SELECT r.id FROM recordings r JOIN terminals t ON " + AVAILABLE
+            + " WHERE r.state <> 'FAILED' AND r.deleted_at IS NULL AND (" + String.join(" OR ", conditions) + ")"
+            + " LIMIT " + COUNTED + ") counted";
+    return db.preparedQuery(sql).execute(Tuple.of(now())).map(rows -> rows.iterator().next().getInteger(0));
+  }
+
   /** In parentheses. The ids are in the text, as a statement can't have more than 65,535 parameters. */
-  private static String condition(Access.Visible visible) {
+  static String condition(Access.Visible visible) {
     List<String> either = new ArrayList<>();
     if (!visible.tools().isEmpty()) {
       either.add(
@@ -445,7 +463,7 @@ public final class TerminalStore {
   }
 
   /** Ids are ASCII. The import allows only plain ones; anything else is written as a number, so it can't be SQL. */
-  private static String list(Set<String> ids) {
+  static String list(Set<String> ids) {
     return ids.stream()
         .map(
             id ->

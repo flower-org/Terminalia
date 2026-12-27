@@ -78,7 +78,20 @@ public final class Configuration {
 
   /** Waits until no other transaction changes the configuration, and keeps others waiting until this one ends. */
   public static Future<State> lock(SqlClient db) {
-    return db.query("SELECT revision, revision_id, admin_edited FROM configuration WHERE id = 1 FOR UPDATE")
+    return state(db, "FOR UPDATE");
+  }
+
+  /**
+   * As it's committed, waiting for a change that's being made. Others may change it after this, until this transaction
+   * ends, but not on another Galera node: read it again after the rest to know whether it's still the same. Needs only
+   * SELECT, but on MySQL 8.0.21.
+   */
+  static Future<State> read(SqlClient db) {
+    return state(db, "LOCK IN SHARE MODE");
+  }
+
+  private static Future<State> state(SqlClient db, String lock) {
+    return db.query("SELECT revision, revision_id, admin_edited FROM configuration WHERE id = 1 " + lock)
         .execute()
         .compose(
             rows -> {
