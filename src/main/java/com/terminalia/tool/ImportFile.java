@@ -9,6 +9,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -53,7 +54,13 @@ public record ImportFile(
     List<Tool> tools,
     /* Where each tool is, by its id */
     Map<String, ToolPath> paths,
-    List<Permission> permissions) {
+    List<Permission> permissions,
+    /* The ids of the tools that the file has as retired */
+    Set<String> retired,
+    /* The revision the file was exported from, if it says */
+    @Nullable String revision,
+    /* The user that the settings name as an admin, if there's one */
+    @Nullable String admin) {
   public record Role(
       String id,
       @Nullable String description,
@@ -72,21 +79,57 @@ public record ImportFile(
    *
    * @param recordingOptional whether its tools may do without a recording
    * @param ownReplay whether all users may replay their own recordings of its tools
+   * @param retired whether it's kept, but can't be used. So are its systems and tools then
    */
   public record Zone(
-      String id, String name, boolean recordingOptional, boolean ownReplay, List<SystemGroup> systems) {}
+      String id, String name, boolean recordingOptional, boolean ownReplay, List<SystemGroup> systems,
+      boolean retired) {}
 
-  public record SystemGroup(String id, String name) {}
+  public record SystemGroup(String id, String name, boolean retired) {}
+
+  /** How a revision is written: its number, and the UUID that tells it from others of the same number. */
+  public static final Pattern REVISION =
+      Pattern.compile("(0|[1-9][0-9]{0,17})-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
 
   /** What's wrong with the file, all of it at once. */
   public static class InvalidFileException extends RuntimeException {
+    private final List<Location> locations;
+
     InvalidFileException(List<String> errors) {
+      this(errors, List.of());
+    }
+
+    InvalidFileException(List<String> errors, List<Location> locations) {
       super(String.join("\n", errors));
+      this.locations = List.copyOf(locations);
+    }
+
+    /**
+     * What has the errors, without what they say, which may quote the file's values. Empty if the file couldn't be read
+     * as far as its items.
+     */
+    public List<Location> locations() {
+      return locations;
+    }
+  }
+
+  /**
+   * An item of the file, as its id is written there.
+   *
+   * @param kind tool, role, user or zone; or file for what isn't one item's, such as an id that's there twice
+   */
+  public record Location(String kind, String id) {
+    public static final Location FILE = new Location("file", "");
+
+    @Override
+    public String toString() {
+      return kind.equals("file") ? "the file as a whole" : kind + " " + id;
     }
   }
 
   // The file as written: everything may be missing
   private record RawFile(
+      @Nullable String revision,
       @Nullable Map<String, RawRole> roles,
       @Nullable List<RawUser> users,
       @Nullable Map<String, RawZone> zones,
@@ -112,9 +155,9 @@ public record ImportFile(
 
   private record RawZone(
       @Nullable String name, @Nullable Boolean recordingOptional, @Nullable Boolean ownReplay,
-      @Nullable Map<String, RawSystem> systems) {}
+      @Nullable Map<String, RawSystem> systems, @Nullable Boolean retired) {}
 
-  private record RawSystem(@Nullable String name) {}
+  private record RawSystem(@Nullable String name, @Nullable Boolean retired) {}
 
   private record RawMount(@Nullable String source, @Nullable String target, @Nullable Boolean writable) {}
 
@@ -221,7 +264,8 @@ public record ImportFile(
       @Nullable Boolean showCommand,
       @Nullable Boolean explicitLaunch,
       @Nullable String zone,
-      @Nullable String system) {}
+      @Nullable String system,
+      @Nullable Boolean retired) {}
 
   private static final YAMLMapper YAML =
       YAMLMapper.builder()
@@ -288,22 +332,23 @@ public record ImportFile(
 
   /**
    * With the user that the settings name as an admin, if there's one, who may be missing in the file. They can sign in
-   * whatever it says, so it mustn't look as if it disabled them.
+   * whatever it says, so it mustn't look as if it disabled them. The file may only have them disabled if they already
+   * are in the database, as an export of it would: the import checks that.
    */
   public ImportFile withAdmin(@Nullable String identity) {
-    Optional<User> listed = users.stream().filter(user -> user.certIdentity().equals(identity)).findFirst();
-    if (listed.isPresent() && !listed.get().enabled()) {
-      throw new InvalidFileException(
-          List.of(
-              "user " + identity + " can't be disabled, as the settings name them as an admin"
-                  + " (terminalia.identity.admin). Change that first"));
-    }
-    if (identity == null || listed.isPresent()) {
+    if (identity == null) {
       return this;
     }
     List<User> all = new ArrayList<>(users);
-    all.add(new User(identity, nameOf(identity), List.of(), true));
-    return new ImportFile(roles, all, zones, tools, paths, permissions);
+    if (users.stream().noneMatch(user -> user.certIdentity().equals(identity))) {
+      all.add(new User(identity, nameOf(identity), List.of(), true));
+    }
+    return new ImportFile(roles, all, zones, tools, paths, permissions, retired, revision, identity);
+  }
+
+  /** The user the settings name as an admin, if the file disables them. */
+  public Optional<User> disabledAdmin() {
+    return users.stream().filter(user -> user.certIdentity().equals(admin) && !user.enabled()).findFirst();
   }
 
   public static ImportFile parse(String yaml) {
@@ -373,7 +418,24 @@ public record ImportFile(
   }
 
   private static final class Validator {
-    private final List<String> errors = new ArrayList<>();
+    private final Errors errors = new Errors();
+    /** What's being looked at, for each error. */
+    private Location at = Location.FILE;
+
+    /** Each with the item it's about. */
+    private final class Errors {
+      final List<String> messages = new ArrayList<>();
+      final Set<Location> locations = new LinkedHashSet<>();
+
+      void add(String message) {
+        messages.add(message);
+        locations.add(at);
+      }
+
+      boolean isEmpty() {
+        return messages.isEmpty();
+      }
+    }
 
     private void require(boolean condition, String error) {
       if (!condition) {
@@ -387,10 +449,14 @@ public record ImportFile(
     }
 
     ImportFile validate(RawFile raw) {
+      require(
+          raw.revision() == null || REVISION.matcher(raw.revision()).matches(),
+          "revision isn't valid: it's a number and a UUID, as an export writes it. Leave it out if it isn't known");
       List<Role> roles = new ArrayList<>();
       or(raw.roles(), Map.<String, RawRole>of())
           .forEach(
               (id, role) -> {
+                at = new Location("role", id);
                 matching(id, ID, "role id");
                 roles.add(
                     role == null
@@ -398,11 +464,13 @@ public record ImportFile(
                         : new Role(
                             id, role.description(), or(role.manageTerminals(), false), or(role.admin(), false)));
               });
+      at = Location.FILE;
       Set<String> roleIds = roles.stream().map(Role::id).collect(Collectors.toSet());
 
       List<User> users = new ArrayList<>();
       for (RawUser user : or(raw.users(), List.<RawUser>of())) {
         String identity = or(user.certIdentity(), "");
+        at = new Location("user", identity);
         String problem = identityProblem(identity);
         require(problem == null, "user " + identity + ": certIdentity " + problem);
         require(
@@ -414,34 +482,43 @@ public record ImportFile(
         userRoles.forEach(r -> require(roleIds.contains(r), "user " + identity + ": no role " + r));
         users.add(new User(identity, or(user.displayName(), nameOf(identity)), userRoles, or(user.enabled(), true)));
       }
+      at = Location.FILE;
       unique(users, User::certIdentity, "user");
 
       List<Zone> zones = zones(or(raw.zones(), Map.<String, RawZone>of()));
       List<Tool> tools = new ArrayList<>();
       Map<String, ToolPath> paths = new LinkedHashMap<>();
+      Set<String> retired = new HashSet<>();
       for (RawTool rawTool : or(raw.tools(), List.<RawTool>of())) {
+        at = new Location("tool", or(rawTool.id(), ""));
         Tool tool = tool(rawTool);
         tools.add(tool);
+        if (or(rawTool.retired(), false)) {
+          retired.add(tool.id());
+        }
         ToolPath path = path(tool, rawTool, zones);
         if (path != null) {
           paths.put(tool.id(), path);
         }
       }
+      at = Location.FILE;
       unique(tools, Tool::id, "tool");
       List<Permission> permissions = new ArrayList<>();
       or(raw.roles(), Map.<String, RawRole>of())
           .forEach(
               (role, settings) -> {
+                at = new Location("role", role);
                 if (settings != null) {
                   or(settings.access(), List.<@Nullable RawAccess>of())
                       .forEach(access -> add(permissions, role, access, zones, tools));
                 }
               });
+      at = Location.FILE;
       unique(permissions, p -> p.role() + " for " + p.scope(), "access of role");
       if (!errors.isEmpty()) {
-        throw new InvalidFileException(errors);
+        throw new InvalidFileException(errors.messages, List.copyOf(errors.locations));
       }
-      return new ImportFile(roles, users, zones, tools, paths, permissions);
+      return new ImportFile(roles, users, zones, tools, paths, permissions, Set.copyOf(retired), raw.revision(), null);
     }
 
     private void add(
@@ -579,10 +656,16 @@ public record ImportFile(
 
     private List<Zone> zones(Map<String, RawZone> raw) {
       List<Zone> zones = new ArrayList<>();
-      raw.forEach((id, zone) -> zones.add(zone(id, zone)));
+      raw.forEach(
+          (id, zone) -> {
+            at = new Location("zone", id);
+            zones.add(zone(id, zone));
+          });
       if (!raw.containsKey(ToolPath.GENERAL)) {
+        at = new Location("zone", ToolPath.GENERAL);
         zones.add(zone(ToolPath.GENERAL, null));
       }
+      at = Location.FILE;
       // Users only see the names
       unique(zones, Zone::name, "a zone named");
       return zones;
@@ -592,20 +675,23 @@ public record ImportFile(
       String where = "zone " + matching(id, ID, "zone id");
       String fallback = id.equals(ToolPath.GENERAL) ? "General" : id;
       if (raw == null) {
-        return new Zone(id, fallback, false, true, List.of());
+        return new Zone(id, fallback, false, true, List.of(), false);
       }
+      boolean retired = or(raw.retired(), false);
       List<SystemGroup> systems = new ArrayList<>();
       or(raw.systems(), Map.<String, RawSystem>of())
           .forEach(
               (systemId, system) -> {
                 String what = where + ": system " + matching(systemId, ID, where + ": system id");
                 String name = system == null ? null : system.name();
-                systems.add(new SystemGroup(systemId, groupName(what, name, systemId)));
+                boolean systemRetired = system != null && or(system.retired(), false);
+                require(systemRetired || !retired, what + ": the zone is retired, so the system must be as well");
+                systems.add(new SystemGroup(systemId, groupName(what, name, systemId), systemRetired));
               });
       unique(systems, SystemGroup::name, where + ": a system named");
       return new Zone(
           id, groupName(where, raw.name(), fallback), or(raw.recordingOptional(), false), or(raw.ownReplay(), true),
-          systems);
+          systems, retired);
     }
 
     /** Null if there's no such place. */
@@ -618,9 +704,12 @@ public record ImportFile(
         errors.add(where + "there's no zone " + zoneId + " in zones");
         return null;
       }
+      // One that's retired is checked when it's back: its zone's policy may be stricter than it was
+      boolean retired = or(raw.retired(), false);
       require(
-          tool.recording() == Tool.Recording.REQUIRED || zone.recordingOptional(),
+          retired || tool.recording() == Tool.Recording.REQUIRED || zone.recordingOptional(),
           where + "it has to be recorded, unless zone " + zoneId + " has recordingOptional: true");
+      require(retired || !zone.retired(), where + "zone " + zoneId + " is retired, so the tool must be as well");
       if (systemId == null) {
         return new ToolPath(zone.id(), zone.name(), null, null);
       }
@@ -630,6 +719,9 @@ public record ImportFile(
         errors.add(where + "zone " + zoneId + " has no system " + systemId);
         return null;
       }
+      require(
+          retired || !system.retired() || zone.retired(),
+          where + "system " + systemId + " is retired, so the tool must be as well");
       return new ToolPath(zone.id(), zone.name(), system.id(), system.name());
     }
 

@@ -1,6 +1,7 @@
 package com.terminalia.tool;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonValue;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -109,6 +110,8 @@ public record Tool(
     }
   }
 
+  /** Stored with what {@link #isNumeric} says, which isn't read back: it follows from the type. */
+  @JsonIgnoreProperties(value = "numeric", allowGetters = true)
   public record Param(
       String name,
       @Nullable String label,

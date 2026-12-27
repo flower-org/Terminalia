@@ -43,6 +43,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -1367,6 +1368,8 @@ class GatewayIT {
     } finally {
       strings("UPDATE scopes SET parent_id = 'system:b/b5' WHERE id = 'tool:b-restore'");
       importTools(tools);
+      // Made here, without a tool: no export would work with it there
+      strings("DELETE FROM scopes WHERE id = 'tool:b-other'");
     }
   }
 
@@ -1848,8 +1851,16 @@ class GatewayIT {
       String disabled = tools.replace("displayName: Alice,", "displayName: Alice, enabled: false,");
       List<String> refused = load(database, disabled, "alice@example.com");
       assertEquals("1", refused.get(0));
-      assertTrue(refused.get(1).contains("Nothing was imported: user alice@example.com can't be disabled"), refused.get(1));
+      assertTrue(refused.get(1).contains("nothing was changed: user alice@example.com can't be disabled"), refused.get(1));
       assertEquals(List.of("1"), strings("SELECT CAST(enabled AS CHAR) FROM users WHERE id = ?", id));
+      // Unless she is already, as an export of the database then says
+      importTools(disabled);
+      assertEquals(List.of("0"), strings("SELECT CAST(enabled AS CHAR) FROM users WHERE id = ?", id));
+      List<String> kept = load(database, disabled, "alice@example.com");
+      assertEquals("0", kept.get(0), kept.get(1));
+      assertTrue(kept.get(1).startsWith("Already current"), kept.get(1));
+      assertTrue(get(alice, "/me").get("admin").asBoolean());
+      importTools(tools);
 
       // Even the longest ones fit, whose names don't
       for (int length : List.of(256, 512)) {
@@ -1974,6 +1985,157 @@ class GatewayIT {
       importTools(withReviewers("roles:\n  support: { access: [{ zone: b, launch: allow }] }\n  operators:\n"));
       assertActions("none", report);
     } finally {
+      importTools(tools);
+    }
+  }
+
+  /** The same, with Restore in the file as retired: it's the file's exceptions that count then. */
+  @Test
+  void keepsRightsToRecordingsOfWhatIsListedAsRetired() throws Exception {
+    try {
+      importTools(withReviewers(REVIEWERS));
+      String restore = record(alice, "b-restore", "{}");
+      String file = exported();
+      String retired = file.replaceFirst("(- id: b-restore\n(  .*\n)*?  system: b5\n)", "$1  retired: true\n");
+      assertNotEquals(file, retired);
+      assertTrue(importTools(retired).contains("Retired: tool:b-restore"));
+      assertActions("none", restore);
+      assertEquals("none", group(bob, "b-restore"));
+      // Exported, it's there as it is, and again it changes nothing
+      String again = exported();
+      assertTrue(again.contains("  system: b5\n  retired: true\n"), again);
+      assertTrue(again.contains("    - tool: b-restore\n      launch: none\n      othersRecordings: none\n"), again);
+      assertEquals("Already current", importTools(again));
+
+      // Without only the exception: it inherits again, but stays retired
+      String summary = importTools(again.replace("      othersRecordings: none\n", ""));
+      assertTrue(
+          summary.contains("Dropped permissions of what's retired, as the file doesn't have them:"
+              + " support on tool:b-restore (othersRecordings: none)"),
+          summary);
+      assertActions("REPLAY", restore);
+      assertEquals(List.of("1"), strings("SELECT CAST(retired AS CHAR) FROM scopes WHERE id = 'tool:b-restore'"));
+      assertEquals("none", group(bob, "b-restore"));
+      assertEquals(403, post(alice, "b-restore", "{}").statusCode());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  private static List<String> export(Path file) {
+    var out = new java.io.ByteArrayOutputStream();
+    var print = new java.io.PrintStream(out, true, StandardCharsets.UTF_8);
+    int code = ExportCommand.export(context.getBean(Database.class), file, print, print);
+    return List.of(String.valueOf(code), out.toString(StandardCharsets.UTF_8));
+  }
+
+  /** What's in the database now, as a file. */
+  private static String exported() throws IOException {
+    Path file = directory.resolve("export-" + UUID.randomUUID() + ".yaml");
+    List<String> done = export(file);
+    assertEquals("0", done.get(0), done.get(1));
+    return Files.readString(file);
+  }
+
+  @Test
+  void exportsWhatAnImportTakesBackUnchanged() throws Exception {
+    importTools(tools);
+    Path file = directory.resolve("export-" + UUID.randomUUID() + ".yaml");
+    List<String> done = export(file);
+    assertEquals("0", done.get(0), done.get(1));
+    String revision = strings("SELECT CONCAT(revision, '-', revision_id) FROM configuration").get(0);
+    assertEquals("Exported revision: " + revision + " to " + file + "\n", done.get(1));
+    assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
+    String yaml = Files.readString(file);
+    assertTrue(yaml.startsWith("revision: " + revision + "\n"), yaml);
+    // Referred to, never resolved
+    String secret = Files.readString(directory.resolve("dev/secrets/demo-token")).strip();
+    assertTrue(yaml.contains("{secret:demo-token}"), yaml);
+    assertFalse(yaml.contains(secret), yaml);
+    for (String admin : List.of("", "alice@example.com")) {
+      List<String> again = load(context.getBean(Database.class), yaml, admin.isEmpty() ? null : admin);
+      assertEquals("0", again.get(0), again.get(1));
+      assertEquals("Already current: nothing was changed. Revision: " + revision + "\n", again.get(1));
+    }
+
+    // Never over a file, nor where a link goes
+    assertEquals(List.of("1", file + " exists already. Nothing was exported\n"), export(file));
+    assertEquals(yaml, Files.readString(file));
+    Path target = directory.resolve("target-" + UUID.randomUUID());
+    Path link = Files.createSymbolicLink(directory.resolve("link-" + UUID.randomUUID()), target);
+    assertEquals("1", export(link).get(0));
+    assertFalse(Files.exists(target));
+  }
+
+  @Test
+  void exportsNothingThatsDamaged() throws Exception {
+    Map<String, String> damage =
+        Map.of(
+            DEFINITION + "'nonsense' WHERE t.id = 'digest'", "tool digest: its definition can't be read",
+            "UPDATE scopes SET own_replay = 2 WHERE id = 'zone:general'", "ownReplay is 2",
+            "UPDATE role_permissions SET limits = 'nonsense' WHERE scope_id = 'tool:script'", "its limits can't be read",
+            "UPDATE tools SET scope_id = 'zone:general' WHERE id = 'digest'", "tool tool:digest");
+    try {
+      for (Map.Entry<String, String> each : damage.entrySet()) {
+        importTools(tools);
+        strings(each.getKey());
+        Path file = directory.resolve("export-" + UUID.randomUUID() + ".yaml");
+        List<String> refused = export(file);
+        assertEquals("1", refused.get(0), each.getKey());
+        assertTrue(refused.get(1).startsWith("Nothing was exported: "), refused.get(1));
+        assertTrue(refused.get(1).contains(each.getValue()), refused.get(1));
+        assertFalse(Files.exists(file));
+      }
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** It waits for a change that's being made, and has all of it. */
+  @Test
+  void exportsOneRevision() throws Exception {
+    importTools(tools);
+    Database database = context.getBean(Database.class);
+    String bob = strings("SELECT id FROM users WHERE cert_identity = 'bob@example.com'").get(0);
+    Promise<Void> release = Promise.promise();
+    CountDownLatch holding = new CountDownLatch(1);
+    try {
+      var edit =
+          database.transaction(
+              c ->
+                  Configuration.lock(c)
+                      .compose(
+                          locked ->
+                              c.preparedQuery("UPDATE users SET display_name = 'Robert' WHERE id = ?")
+                                  .execute(Tuple.of(bob))
+                                  .map(locked))
+                      .compose(
+                          locked -> {
+                            holding.countDown();
+                            return release.future().map(locked);
+                          })
+                      .compose(
+                          locked ->
+                              Configuration.commit(
+                                  c, locked, Configuration.Source.IMPORT, null,
+                                  List.of(
+                                      new Configuration.Change(
+                                          new Configuration.Item("USER", bob),
+                                          "{\"displayName\":{\"before\":\"Bob\",\"after\":\"Robert\"}}")))));
+      assertTrue(holding.await(10, TimeUnit.SECONDS));
+      Path file = directory.resolve("export-" + UUID.randomUUID() + ".yaml");
+      var exporting = CompletableFuture.supplyAsync(() -> export(file));
+      Thread.sleep(1500);
+      assertFalse(exporting.isDone());
+      release.complete();
+      Configuration.Revision revision = edit.join();
+      List<String> done = exporting.get(20, TimeUnit.SECONDS);
+      assertEquals("0", done.get(0), done.get(1));
+      String yaml = Files.readString(file);
+      assertTrue(yaml.startsWith("revision: " + revision + "\n"), yaml);
+      assertTrue(yaml.contains("displayName: Robert"), yaml);
+    } finally {
+      release.tryComplete();
       importTools(tools);
     }
   }
@@ -2335,6 +2497,13 @@ class GatewayIT {
         }
       }
     } finally {
+      // Only what this made, which an import would keep as retired, damaged as it is: no export would work then
+      for (String id : stored.keySet()) {
+        strings("DELETE FROM role_permissions WHERE role_id = 'staff' AND scope_id = ?", "tool:" + id);
+        strings("DELETE FROM tools WHERE id = ?", id);
+        strings("DELETE FROM tool_versions WHERE tool_id = ?", id);
+        strings("DELETE FROM scopes WHERE id = ?", "tool:" + id);
+      }
       importTools(tools);
     }
   }

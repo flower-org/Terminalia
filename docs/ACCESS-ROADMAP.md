@@ -1,6 +1,6 @@
 # Terminalia access and administration roadmap
 
-**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.2 complete**
+**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.2 complete · 4.3 awaiting review**
 
 [Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.3, YAML export and explicit retirement**.
 

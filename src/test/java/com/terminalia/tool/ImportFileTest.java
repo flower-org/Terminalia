@@ -317,10 +317,64 @@ class ImportFileTest {
     assertEquals(new ImportFile.User("sam@example.com", "sam@example.com", List.of(), true), with.users().get(1));
     assertEquals(2, with.users().size());
     assertEquals(with, with.withAdmin("sam@example.com"));
-    // The file disables Bob
-    var refused = assertThrows(ImportFile.InvalidFileException.class, () -> file.withAdmin("CN=bob"));
-    assertTrue(String.valueOf(refused.getMessage()).contains("CN=bob can't be disabled"), refused.getMessage());
+    assertTrue(with.disabledAdmin().isEmpty());
+    // The file disables Bob, which the import only takes if he is already
+    assertEquals("CN=bob", file.withAdmin("CN=bob").disabledAdmin().orElseThrow().certIdentity());
+    assertEquals(1, file.withAdmin("CN=bob").users().size());
     assertTrue(ImportFile.parse(FILE.replace("manageTerminals: false\n    admin: false", "admin: true")).roles().get(0).admin());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "0-87ec6580-4a48-4430-a8dc-7b697df2f592", "13-87ec6580-4a48-4430-a8dc-7b697df2f592",
+        "999999999999999999-00000000-0000-0000-0000-000000000000",
+      })
+  void takesTheRevisionOfAnExport(String revision) {
+    assertEquals(revision, ImportFile.parse("revision: " + revision + "\n" + FILE).revision());
+    assertEquals(null, ImportFile.parse(FILE).revision());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "\"\"", "13", "\"13\"", "13-", "-87ec6580-4a48-4430-a8dc-7b697df2f592", "013-87ec6580-4a48-4430-a8dc-7b697df2f592",
+        "13-87EC6580-4A48-4430-A8DC-7B697DF2F592", "13-87ec6580-4a48-4430-a8dc-7b697df2f59", "13 87ec6580-4a48-4430-a8dc-7b697df2f592",
+        "1000000000000000000-87ec6580-4a48-4430-a8dc-7b697df2f592", "[13]", "null", "\"13-87ec6580-4a48-4430-a8dc-7b697df2f592 \"",
+      })
+  void refusesRevisionsThatArentAnExports(String revision) {
+    assertThrows(RuntimeException.class, () -> ImportFile.parse("revision: " + revision + "\n" + FILE));
+  }
+
+  @Test
+  void keepsWhatsRetired() {
+    ImportFile file =
+        ImportFile.parse(
+            FILE.replace("systems: { s: { name: S } }", "systems: { s: { name: S, retired: true } }")
+                .replace("  - id: t\n", "  - id: t\n    retired: true\n")
+                .replace("recordingOptional: true", "recordingOptional: false"));
+    assertTrue(file.zones().get(0).systems().get(0).retired());
+    assertFalse(file.zones().get(0).retired());
+    assertEquals(java.util.Set.of("t"), file.retired());
+    assertEquals(
+        java.util.Set.of(),
+        ImportFile.parse(FILE.replace("  - id: t\n", "  - id: t\n    retired: false\n")).retired());
+  }
+
+  /** What's in something retired can't be used either. */
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "{ s: { name: S } } | { s: { name: S, retired: true } } | system s is retired, so the tool must be as well",
+        "ownReplay: false, | ownReplay: false, retired: true, | zone a: system s: the zone is retired",
+        "{ s: { name: S } } | { s: { name: S, retired: false } }, retired: true | zone a is retired, so the tool must",
+      })
+  void refusesWhatsInUseInWhatsRetired(String from, String to, String expected) {
+    String changed = FILE.replace(from, to);
+    assertFalse(changed.equals(FILE), from);
+    var error = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(changed));
+    assertTrue(String.valueOf(error.getMessage()).contains(expected), error.getMessage());
   }
 
   /** The database ignores spaces at the end, so such a user would keep the one without them out. */
@@ -370,5 +424,37 @@ class ImportFileTest {
 
   private static String quoted(String text) {
     return '"' + text.replace("\t", "\\t").replace("\n", "\\n") + '"';
+  }
+
+  /** What has the errors, without what they say, for messages that mustn't quote the file. */
+  @Test
+  void saysWhichItemsHaveErrors() {
+    String yaml =
+        """
+        roles:
+          ops: { access: [{ zone: nowhere, launch: allow }] }
+        users:
+          - { certIdentity: CN=bob, displayName: "", roles: [ops] }
+          - { certIdentity: CN=bob }
+        zones:
+          z: { name: Z, systems: { s: { name: "  S" } } }
+        tools:
+          - id: t
+            runAs: me
+            executable: /bin/echo
+            args: ["dummy-value-{word}"]
+            params: { word: { type: string, optional: true } }
+          - { id: fine, runAs: me, executable: /bin/true }
+        """;
+    var error = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(yaml));
+    assertTrue(error.getMessage().contains("dummy-value-{word}"), error.getMessage());
+    assertEquals(
+        List.of(
+            new ImportFile.Location("user", "CN=bob"), ImportFile.Location.FILE, new ImportFile.Location("zone", "z"),
+            new ImportFile.Location("tool", "t"), new ImportFile.Location("role", "ops")),
+        error.locations());
+    assertFalse(error.locations().toString().contains("dummy-value"), error.locations().toString());
+    assertTrue(
+        assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse("a: [")).locations().isEmpty());
   }
 }

@@ -46,6 +46,8 @@ java -jar build/libs/Terminalia-0.1.0.jar import dev/tools.yaml
 java -jar build/libs/Terminalia-0.1.0.jar
 ```
 
+To get the configuration back as a file that `import` takes unchanged, with its revision: `java -jar build/libs/Terminalia-0.1.0.jar export tools.yaml`. Only you can read the file. It has whatever credentials are written into definitions, so look at it before putting it in Git.
+
 In your browser, import `dev/alice.p12` (password `terminalia`) as your certificate and `dev/server-ca.crt` as an authority. Then open <https://localhost:8443>. Remove both when you're done.
 
 ## Tools and roles
@@ -71,6 +73,7 @@ Linux is the supported platform for production, with cgroups v2 and a kernel fro
 All settings, with their defaults, are in [TerminaliaProperties](src/main/java/com/terminalia/TerminaliaProperties.java). In production:
 
 - Give the import its own database account. The gateway's needs no write access to `schema_version`, `users`, `roles`, `user_roles`, `scopes`, `tools` or `role_permissions`, and only `SELECT` and `INSERT` on `audit_events`.
+- An export needs only `SELECT` on `schema_version`, which it checks first, and on `configuration`, `users`, `user_roles`, `roles`, `scopes`, `tools`, `tool_versions` and `role_permissions`. On MySQL 8.0.21 it also needs `UPDATE`, `DELETE` or `LOCK TABLES` on `configuration`, as its locking read there does; from 8.0.22 on, and on MariaDB, it doesn't.
 - Name yourself in `TERMINALIA_IDENTITY_ADMIN`, as in your certificate, for the gateway and for the import. You can then always sign in as an admin, whatever has been imported. See [Admins](docs/DESIGN.md#admins).
 - With systemd, set `Delegate=yes` in the gateway's unit, and `TERMINALIA_LOCAL_REQUIRECGROUPS=true`. Otherwise some of what a tool starts can keep running after its terminal has ended: see [Terminals](docs/DESIGN.md#terminal-lifecycle).
 - Leave `TERMINALIA_LOCAL_ALLOWGATEWAYACCOUNT` off, and allow the tools' accounts in `sudoers`.

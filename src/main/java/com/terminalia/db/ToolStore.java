@@ -35,6 +35,7 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -51,6 +52,14 @@ public final class ToolStore {
           .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
           .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+          .build();
+
+  /** Numbers as they're written, not rounded to a double. */
+  private static final JsonMapper EXACT =
+      Json.MAPPER
+          .rebuild()
+          .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+          .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
           .build();
 
   /** Of the 65,535 bytes the column has. */
@@ -246,6 +255,59 @@ public final class ToolStore {
         .readValue(definition);
   }
 
+  /**
+   * Like {@link #tool}, but fails unless the definition is just as it would be written again: for an export, which
+   * mustn't write a tool other than as it's stored. So no field may be there twice, or not be a tool's, or have a value
+   * that's only taken for the one it's read as, such as a number for a choice, null for false or 9.0 for 9. A field that
+   * is missing is allowed if it would be written as false, 0, null or empty, as earlier versions didn't write the fields
+   * that are new since, and those are read so.
+   */
+  static Tool strictTool(String definition) {
+    Tool tool =
+        STRICT.readerFor(Tool.class).without(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES).readValue(definition);
+    if (!isAsWritten(EXACT.readTree(definition), EXACT.readTree(Json.write(tool)))) {
+      throw new IllegalArgumentException("Not as it would be written");
+    }
+    return tool;
+  }
+
+  private static boolean isAsWritten(JsonNode stored, JsonNode written) {
+    if (stored.isObject() && written.isObject()) {
+      for (String name : stored.propertyNames()) {
+        if (!written.has(name)) {
+          return false;
+        }
+      }
+      for (Map.Entry<String, JsonNode> field : written.properties()) {
+        JsonNode value = stored.get(field.getKey());
+        if (value == null ? !isAsIfMissing(field.getValue()) : !isAsWritten(value, field.getValue())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (stored.isArray() && written.isArray()) {
+      if (stored.size() != written.size()) {
+        return false;
+      }
+      for (int i = 0; i < stored.size(); i++) {
+        if (!isAsWritten(stored.get(i), written.get(i))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    // Of the same type, and also as numbers written the same: 9 isn't 9.0
+    return stored.getNodeType() == written.getNodeType() && stored.equals(written);
+  }
+
+  private static boolean isAsIfMissing(JsonNode written) {
+    return written.isNull()
+        || (written.isBoolean() && !written.booleanValue())
+        || (written.isIntegralNumber() && written.bigIntegerValue().signum() == 0)
+        || (written.isContainer() && written.isEmpty());
+  }
+
   /** The accounts Podman tools run as, retired tools included: they may have left containers. */
   public CompletableFuture<List<String>> podmanAccounts() {
     return database
@@ -352,7 +414,19 @@ public final class ToolStore {
     }
 
     private Future<Imported> replace(Configuration.State current, Snapshot before) {
-      List<String> problems = movedToOtherZones(before.scopes());
+      List<String> problems = new ArrayList<>(movedToOtherZones(before.scopes()));
+      // Only if it's so already: that's how an export has them
+      file.disabledAdmin()
+          .filter(
+              admin -> {
+                Snapshot.User stored = before.users().get(admin.certIdentity());
+                return stored == null || stored.enabled() != 0;
+              })
+          .ifPresent(
+              admin ->
+                  problems.add(
+                      "user " + admin.certIdentity() + " can't be disabled, as the settings name them as an admin"
+                          + " (terminalia.identity.admin). Change that first"));
       if (!problems.isEmpty()) {
         return Future.failedFuture(new RejectedImportException(problems));
       }
@@ -437,11 +511,14 @@ public final class ToolStore {
           .mapEmpty();
     }
 
-    /** What roles had for scopes that are back, but the file doesn't have: it's inherited again. */
+    /**
+     * What roles had for scopes that were retired, but the file doesn't have though it names them: it's inherited again.
+     * Of those in {@code scopes}.
+     */
     private static List<String> dropped(
-        Snapshot before, Set<String> active, Map<List<String>, Permission> now, Set<String> roles) {
+        Snapshot before, Set<String> scopes, Map<List<String>, Permission> now, Set<String> roles) {
       return before.permissions().stream()
-          .filter(p -> roles.contains(p.role()) && active.contains(p.scope()))
+          .filter(p -> roles.contains(p.role()) && scopes.contains(p.scope()))
           .filter(p -> Objects.requireNonNull(before.scopes().get(p.scope())).isRetired())
           .flatMap(p -> p.dropped(now.get(List.of(p.role(), p.scope()))))
           .toList();
@@ -481,6 +558,12 @@ public final class ToolStore {
           after.permissions().stream()
               .collect(Collectors.toMap(p -> List.of(p.role(), p.scope()), Function.identity()));
       List<String> dropped = dropped(before, active, now, after.roles().keySet());
+      Set<String> stillRetired =
+          Snapshot.scopesOf(file).stream()
+              .filter(Snapshot.Scope::isRetired)
+              .map(Snapshot.Scope::id)
+              .collect(Collectors.toSet());
+      List<String> droppedRetired = dropped(before, stillRetired, now, after.roles().keySet());
       long changedTools =
           after.tools().values().stream().filter(tool -> !tool.equals(before.tools().get(tool.id()))).count();
       Set<String> admins = admins(after);
@@ -516,6 +599,7 @@ public final class ToolStore {
           + named("Roles whose users are now admins", without(admins, adminsBefore))
           + named("Roles whose users are no longer admins", without(adminsBefore, admins))
           + named("Dropped permissions of what's back, as the file doesn't have them", dropped)
+          + named("Dropped permissions of what's retired, as the file doesn't have them", droppedRetired)
           + named("All users may now replay their own recordings, also earlier ones, in", ownReplay)
           + named("Retired", retired)
           + named("Back again", back)

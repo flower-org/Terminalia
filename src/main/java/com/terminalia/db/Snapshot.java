@@ -225,8 +225,8 @@ record Snapshot(
 
   /**
    * What it is once the file is imported. Users that aren't in it are disabled, roles that aren't are gone, and scopes
-   * that aren't are retired, with the permissions of roles that are still there. What means the same stays as it's
-   * stored, so that it doesn't count as a change.
+   * that aren't are retired, with the permissions of roles that are still there. For a scope the file has, also as
+   * retired, it has all the permissions. What means the same stays as it's stored, so that it doesn't count as a change.
    */
   Snapshot replacedBy(ImportFile file) {
     Map<String, User> newUsers = new TreeMap<>();
@@ -246,8 +246,8 @@ record Snapshot(
 
     Map<String, Scope> newScopes = new TreeMap<>();
     scopes.forEach((id, scope) -> newScopes.put(id, scope.asRetired()));
-    List<Scope> active = scopesOf(file);
-    active.forEach(scope -> newScopes.put(scope.id(), scope));
+    List<Scope> named = scopesOf(file);
+    named.forEach(scope -> newScopes.put(scope.id(), scope));
 
     Map<String, StoredTool> newTools = new TreeMap<>(tools);
     Map<String, Long> newLatest = new HashMap<>(latestVersions);
@@ -264,7 +264,7 @@ record Snapshot(
       }
     }
 
-    Set<String> activeIds = active.stream().map(Scope::id).collect(Collectors.toSet());
+    Set<String> namedIds = named.stream().map(Scope::id).collect(Collectors.toSet());
     Map<List<String>, Permission> stored =
         permissions.stream().collect(Collectors.toMap(p -> List.of(p.role(), p.scope()), p -> p));
     List<Permission> newPermissions = new ArrayList<>();
@@ -272,27 +272,32 @@ record Snapshot(
         .map(Permission::of)
         .forEach(p -> newPermissions.add(p.like(stored.get(List.of(p.role(), p.scope())))));
     permissions.stream()
-        .filter(p -> newRoles.containsKey(p.role()) && !activeIds.contains(p.scope()) && !p.isEmpty())
+        .filter(p -> newRoles.containsKey(p.role()) && !namedIds.contains(p.scope()) && !p.isEmpty())
         .forEach(newPermissions::add);
     return new Snapshot(newUsers, newRoles, newScopes, newTools, newLatest, newPermissions);
   }
 
-  private static List<Scope> scopesOf(ImportFile file) {
+  /** All that the file has, also as retired. */
+  static List<Scope> scopesOf(ImportFile file) {
     List<Scope> scopes = new ArrayList<>();
     for (ImportFile.Zone zone : file.zones()) {
       String zoneId = ToolPath.zoneId(zone.id());
       scopes.add(
           new Scope(
-              zoneId, "ZONE", null, zone.name(), 0, number(zone.recordingOptional()), number(zone.ownReplay())));
+              zoneId, "ZONE", null, zone.name(), number(zone.retired()), number(zone.recordingOptional()),
+              number(zone.ownReplay())));
       zone.systems()
           .forEach(
               s ->
                   scopes.add(
-                      new Scope(ToolPath.systemId(zone.id(), s.id()), "SYSTEM", zoneId, s.name(), 0, null, null)));
+                      new Scope(
+                          ToolPath.systemId(zone.id(), s.id()), "SYSTEM", zoneId, s.name(), number(s.retired()), null,
+                          null)));
     }
     for (Tool tool : file.tools()) {
       String parent = Objects.requireNonNull(file.paths().get(tool.id())).parentId();
-      scopes.add(new Scope(ToolPath.toolId(tool.id()), "TOOL", parent, tool.name(), 0, null, null));
+      int retired = number(file.retired().contains(tool.id()));
+      scopes.add(new Scope(ToolPath.toolId(tool.id()), "TOOL", parent, tool.name(), retired, null, null));
     }
     return scopes;
   }

@@ -82,6 +82,10 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-validation'
     implementation 'org.springframework.boot:spring-boot-starter-log4j2'
     implementation 'tools.jackson.dataformat:jackson-dataformat-yaml'
+    constraints {
+        // 3.0.1, which Jackson asks for, fails on a character outside the Basic Plane where it stops reading
+        implementation('org.snakeyaml:snakeyaml-engine:3.1.1') { because 'StreamReader overran its buffer before 3.1' }
+    }
 
     // Brings the Vert.x MySQL client
     implementation project(':flower-mysql-transactions')
