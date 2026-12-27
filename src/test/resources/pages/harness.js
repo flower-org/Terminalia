@@ -137,19 +137,37 @@ async function runOne() {
 /** The page for each check, by the start of its name. */
 const PATHS = { list: '/', terminal: '/terminals/1', replay: '/recordings/1', xterm: '/recordings/1', player: '/replay.html', admin: '/admin' };
 
+/**
+ * Runs every check in a frame of its own, eight at a time: each has 20 seconds from when its frame starts, also when
+ * the machine is busy. A frame is removed once its check is done.
+ */
 async function runAll() {
-  const failed = await Promise.all(
-    Object.keys(checks).map(
-      (check) =>
-        new Promise((done) => {
-          const frame = document.createElement('iframe');
-          window.addEventListener('message', ({ source, data }) => source === frame.contentWindow && done(data));
-          setTimeout(() => done(`${check}: no result`), 20000);
-          frame.src = `${PATHS[check.split(':')[0]]}?check=${encodeURIComponent(check)}`;
-          document.body.append(frame);
-        }),
-    ),
-  );
+  const names = Object.keys(checks);
+  const failed = [];
+  let next = 0;
+  async function worker() {
+    while (next < names.length) {
+      const i = next++;
+      const check = names[i];
+      failed[i] = await new Promise((done) => {
+        const frame = document.createElement('iframe');
+        function finish(result) {
+          clearTimeout(timer);
+          window.removeEventListener('message', receive);
+          frame.remove();
+          done(result);
+        }
+        function receive({ source, data }) {
+          if (source === frame.contentWindow) finish(data);
+        }
+        window.addEventListener('message', receive);
+        const timer = setTimeout(() => finish(`${check}: no result`), 20000);
+        frame.src = `${PATHS[check.split(':')[0]]}?check=${encodeURIComponent(check)}`;
+        document.body.append(frame);
+      });
+    }
+  }
+  await Promise.all(Array.from({ length: 8 }, worker));
   await fetch('/test/result', {
     method: 'POST',
     body: [`${failed.length} checks`, ...failed.filter(Boolean)].join('\n'),
