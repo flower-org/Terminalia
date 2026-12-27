@@ -18,7 +18,8 @@ public record TerminaliaProperties(
     @DefaultValue Ssh ssh,
     @DefaultValue Podman podman,
     @DefaultValue Secrets secrets,
-    @DefaultValue Recordings recordings) {
+    @DefaultValue Recordings recordings,
+    @DefaultValue Admin admin) {
 
   public enum SanType { EMAIL, URI }
 
@@ -39,6 +40,14 @@ public record TerminaliaProperties(
       }
     }
   }
+
+  /**
+   * The Admin pages.
+   *
+   * @param readOnly whether admins may only look: every change in the browser is refused, whatever the database account
+   *     may do. The import still changes the configuration, and admins may still delete recordings
+   */
+  public record Admin(@DefaultValue("false") boolean readOnly) {}
 
   /**
    * The database.

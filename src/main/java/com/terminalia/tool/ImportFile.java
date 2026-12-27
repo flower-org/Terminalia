@@ -323,8 +323,16 @@ public record ImportFile(
     return length(identity) > MAX_IDENTITY ? "has more than " + MAX_IDENTITY + " characters" : null;
   }
 
+  /** What's wrong with a user's display name, or null: as the import checks it. */
+  public static @Nullable String displayNameProblem(String name) {
+    if (name.isBlank()) {
+      return "is empty";
+    }
+    return length(name) > MAX_NAME ? "has more than " + MAX_NAME + " characters" : null;
+  }
+
   /** What a user is called who has no name. */
-  private static String nameOf(String identity) {
+  public static String nameOf(String identity) {
     return length(identity) <= MAX_NAME
         ? identity
         : identity.substring(0, identity.offsetByCodePoints(0, MAX_NAME - 1)) + "…";

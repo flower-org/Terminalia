@@ -20,11 +20,14 @@
   </nav>
   <p id="error" class="error" role="alert" hidden></p>
   <div id="people-page" hidden>
-    <p class="soft">What people may do, and why. To change it, export the configuration, edit the file and import it.</p>
+    <p id="read-only" class="soft" hidden><strong>Read-only · Change configuration by import</strong></p>
+    <p id="editable" class="soft" hidden>What people may do, and why. Add people, or change their names and roles, here. The rest still changes by import, which then needs the revision it was exported at.</p>
     <p id="recovery" class="error" hidden></p>
     <div class="title">
       <label class="grow">Find <input id="find" type="search" placeholder="Name or identity" autocomplete="off"></label>
+      <button id="add-person" type="button" hidden>+ Person</button>
     </div>
+    <div id="new-person"></div>
     <ul id="people" class="list"></ul>
   </div>
 </main>

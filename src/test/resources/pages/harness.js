@@ -72,13 +72,14 @@ const page = {
   equal(actual, expected) {
     if (actual !== expected) throw new Error(`Expected ${expected}, but was ${actual}`);
   },
-  /** The next request of that kind, once it's made. */
-  request: (method, path) =>
+  /** The next request of that kind, once it's made: to that path, or one that starts with it unless {@code exactly}. */
+  request: (method, path, exactly = false) =>
     until(`${method} ${path}`, () => {
-      const at = requests.findIndex((r) => r.method === method && r.path.startsWith(path));
+      const at = requests.findIndex((r) => r.method === method && (exactly ? r.path === path : r.path.startsWith(path)));
       return at < 0 ? null : requests.splice(at, 1)[0];
     }),
-  waiting: (method, path) => requests.some((r) => r.method === method && r.path.startsWith(path)),
+  waiting: (method, path, exactly = false) =>
+    requests.some((r) => r.method === method && (exactly ? r.path === path : r.path.startsWith(path))),
   /** The connection after {@code previous}, or the first. */
   connection: (previous) => until('a connection', () => Socket.all[Socket.all.indexOf(previous) + 1]),
 };

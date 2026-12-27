@@ -25,7 +25,7 @@ public class Errors {
   private static final Logger LOGGER = LogManager.getLogger(Errors.class);
 
   @ExceptionHandler
-  ResponseEntity<Problem> handle(Exception thrown) {
+  ResponseEntity<?> handle(Exception thrown) {
     Throwable error = thrown;
     while (error instanceof CompletionException && error.getCause() != null) {
       error = error.getCause();
@@ -34,6 +34,9 @@ public class Errors {
       return problem(
           e.status(), e.code(), e.getMessage(),
           e.fields().stream().map(f -> new FieldError(f.field(), f.message())).toList());
+    }
+    if (error instanceof AdminProblemException e) {
+      return ResponseEntity.status(e.status()).contentType(MediaType.APPLICATION_PROBLEM_JSON).body(e.problem());
     }
     if (error instanceof MethodArgumentNotValidException e) {
       return invalid(

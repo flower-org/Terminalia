@@ -3,6 +3,7 @@ package com.terminalia;
 import com.terminalia.db.Audit;
 import com.terminalia.db.Database;
 import com.terminalia.db.GatewayClaim;
+import com.terminalia.db.AdminWriter;
 import com.terminalia.db.People;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
@@ -89,6 +90,10 @@ public class GatewayConfig {
   @Bean
   People people(TerminaliaProperties config, Database database) {
     return new People(database, config.identity().admin());
+  }
+  @Bean
+  AdminWriter adminWriter(TerminaliaProperties config, Database database) {
+    return new AdminWriter(database, config.identity().admin());
   }
 
   @Bean

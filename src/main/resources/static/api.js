@@ -5,6 +5,8 @@ export class ApiError extends Error {
     super(problem?.detail ?? problem?.title ?? `The gateway answered with ${status}`);
     this.status = status;
     this.fields = problem?.errors ?? [];
+    /** The problem details as they came, such as code, and in the Admin pages currentRevision and preview. */
+    this.problem = problem ?? {};
   }
 }
 

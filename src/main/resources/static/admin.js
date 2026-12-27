@@ -1,8 +1,15 @@
-// The Admin pages: People, for now. Read-only. The API refuses anyone who isn't an admin, on every request.
-import { element, get } from '/api.js';
+// The Admin pages: People, for now. The API refuses anyone who isn't an admin, on every request, and checks every save
+// again: what the page shows of a change is only to decide by.
+import { call, element, formatTime, get } from '/api.js';
 
 const byId = (id) => document.getElementById(id);
 let people = [];
+/** As the last list had them: the roles someone can be given, and whether the configuration only changes by import. */
+let roles = [];
+let readOnly = true;
+let listRevision = '';
+/** Items of the list with an editor open, by person: kept when the list is shown again, with what was typed. */
+const editing = new Map();
 /** Once the API has said the user may no longer see this. Nothing is shown again then, whatever arrives later. */
 let cleared = false;
 /** Numbers each request for someone's access: only the latest of each person's is shown. */
@@ -16,7 +23,9 @@ function showError(error) {
   if (error?.status === 403) {
     cleared = true;
     people = [];
+    editing.clear();
     byId('people').replaceChildren();
+    byId('new-person').replaceChildren();
     byId('recovery').replaceChildren();
     byId('recovery').hidden = true;
     byId('people-page').hidden = true;
@@ -203,9 +212,371 @@ async function toggle(item, person, button) {
   }
 }
 
+const sameRoles = (a, b) => a.length === b.length && [...a].sort().every((role, i) => role === [...b].sort()[i]);
+const list = (items) => items.join(', ');
+
+/** What someone is now, said briefly: beside what was typed, when another change came first. */
+function currently(person, lastChange) {
+  const by = !lastChange ? '' : lastChange.source === 'IMPORT' ? ', by CLI import' : `, by ${lastChange.by ?? 'an admin'}`;
+  const when = lastChange ? ` at ${formatTime(lastChange.changedAt)}` : '';
+  return `Now: ${person.displayName}, ${person.enabled ? 'enabled' : 'disabled'}, roles ${list(person.roles) || 'none'}${by}${when}.`;
+}
+
+/** What a one-line input shows of a text: it leaves out line breaks, so a name that has them shows otherwise. */
+function shownAs(text) {
+  const input = document.createElement('input');
+  input.value = text;
+  return input.value;
+}
+
+/**
+ * A form to add someone, or change them. What it would do is asked for as it's filled in, and has to be confirmed where
+ * it matters; changing anything again takes back what was confirmed. Only what was changed in it is sent: what's left as
+ * it was, or changed back, stays as it is, also when someone else changed it meanwhile. A save that's refused leaves
+ * what was typed, and is never sent again by itself.
+ *
+ * @param person null to add someone
+ * @param revision what the form starts from: the one the person was shown at
+ * @param done called after it's saved or cancelled, with whether it was saved
+ */
+function editor(person, revision, done) {
+  let base = person;
+  let baseRevision = revision;
+  let roleList = roles;
+  /** The latest preview, save or refresh asked for: only its answer counts. */
+  let latest = 0;
+  let preview = null;
+  let timer = null;
+
+  const identity = element('input', { type: 'text', required: true, autocomplete: 'off', spellcheck: false });
+  const name = element('input', { type: 'text', autocomplete: 'off', value: person?.displayName ?? '' });
+  if (!person) name.placeholder = 'The certificate identity, if left empty';
+  /** What the name showed before it was typed in: as it is, it's not changed. */
+  let nameStart = name.value;
+  const enabled = element('input', { type: 'checkbox', checked: person ? person.enabled : true });
+  let enabledStart = enabled.checked;
+  // The settings' admin can't be disabled here, and may sign in disabled: their stored flag stays as it is
+  const fixedEnabled = person?.recoveryAdmin && person.enabled;
+  enabled.disabled = Boolean(fixedEnabled);
+  const roleSet = element('fieldset', { className: 'roles' });
+  /** One checkbox for each role there is; data-start says whether they had it, so that only one ticked otherwise counts. */
+  let roleBoxes = [];
+  const touched = (box) => box.checked !== (box.dataset.start === 'yes');
+
+  /**
+   * The roles there are, ticked as they have them, except those ticked otherwise in {@code kept}.
+   *
+   * @param had the roles they have
+   * @param kept the role ids ticked or not by hand, and how
+   */
+  function showRoles(had, kept) {
+    roleBoxes = roleList.map((role) => {
+      const box = element('input', { type: 'checkbox', value: role.id, checked: kept.has(role.id) ? kept.get(role.id) : had.includes(role.id) });
+      box.dataset.start = had.includes(role.id) ? 'yes' : '';
+      box.addEventListener('input', changed);
+      return box;
+    });
+    const labels = roleBoxes.map((box, i) => {
+      const role = roleList[i];
+      const marks = [role.admin ? 'admin' : null, role.manageTerminals ? 'manages terminals' : null].filter(Boolean).join(', ');
+      return element(
+        'label',
+        { className: 'check' },
+        box,
+        element('span', {}, role.id, marks ? element('span', { className: 'soft', textContent: ` (${marks})` }) : null),
+      );
+    });
+    roleSet.replaceChildren(
+      element('legend', { textContent: 'Roles' }),
+      ...(labels.length ? labels : [element('p', { className: 'soft', textContent: 'There are no roles yet' })]),
+    );
+  }
+
+  const impact = element('div', { className: 'impact' });
+  impact.setAttribute('role', 'status');
+  const notice = element('p', { className: 'error', hidden: true });
+  notice.setAttribute('role', 'alert');
+  const save = element('button', { type: 'submit', className: 'main', textContent: person ? 'Save' : 'Add', disabled: true });
+  const cancel = element('button', { type: 'button', textContent: 'Cancel' });
+
+  /** In the order roles are listed. */
+  const ordered = (ids) => [...roleList.map((role) => role.id).filter((id) => ids.has(id)), ...[...ids].filter((id) => !roleList.some((role) => role.id === id))];
+
+  /** The roles they'd have: those they have now, with those ticked otherwise added or taken away. */
+  function proposedRoles() {
+    if (!base) return ordered(new Set(roleBoxes.filter((box) => box.checked).map((box) => box.value)));
+    const changes = roleBoxes.filter(touched);
+    const removed = changes.filter((box) => !box.checked).map((box) => box.value);
+    const added = changes.filter((box) => box.checked).map((box) => box.value);
+    return ordered(new Set([...base.roles.filter((role) => !removed.includes(role)), ...added]));
+  }
+
+  /** Only what was changed here, and differs from what the person is: what's left out stays. */
+  function proposed() {
+    const change = { revision: baseRevision };
+    if (!base) {
+      change.certIdentity = identity.value.trim();
+      if (name.value.trim()) change.displayName = name.value;
+      change.enabled = enabled.checked;
+      change.roles = proposedRoles();
+      return change;
+    }
+    if (name.value !== nameStart && name.value !== base.displayName) change.displayName = name.value;
+    if (!fixedEnabled && enabled.checked !== enabledStart && enabled.checked !== base.enabled) change.enabled = enabled.checked;
+    const next = proposedRoles();
+    if (!sameRoles(next, base.roles)) change.roles = next;
+    return change;
+  }
+
+  const confirmations = () => [...impact.querySelectorAll('input[data-confirm]')];
+
+  function ready() {
+    save.disabled = !preview || !preview.changed || confirmations().some((box) => !box.checked);
+  }
+
+  function forget() {
+    preview = null;
+    impact.replaceChildren();
+    ready();
+  }
+
+  function showImpact(answer) {
+    preview = answer;
+    const shown = [];
+    const { impact: i } = answer;
+    if (!answer.changed) {
+      shown.push(element('p', { className: 'soft', textContent: 'Nothing to save: it is so already.' }));
+    }
+    const confirm = (kind, text) => {
+      const box = element('input', { type: 'checkbox' });
+      box.dataset.confirm = kind;
+      return element('label', { className: 'check' }, box, text);
+    };
+    if (i.newAdmins.length) {
+      shown.push(confirm('admin', `${list(i.newAdmins)} will be an admin: able to change everything here, also their own rights.`));
+    }
+    if (i.disabled.length) {
+      const ends = i.runningTerminals ? ` Their ${i.runningTerminals} running terminal${i.runningTerminals === 1 ? '' : 's'} will end.` : '';
+      shown.push(confirm('disable', `${list(i.disabled)} won't be able to sign in.${ends}`));
+    }
+    if (i.exposure) {
+      const count = i.exposureCapped ? `More than ${i.exposure - 1}` : String(i.exposure);
+      shown.push(confirm('recordings', `${count} of others' recordings become visible to them, also those made earlier.`));
+    }
+    if (i.lostAdmins.length) {
+      shown.push(
+        element('p', {
+          className: 'error',
+          textContent: i.ownAdminLost
+            ? 'You are taking away your own admin rights: once saved, you can no longer see or change this page.'
+            : `${list(i.lostAdmins)} will no longer be an admin.`,
+        }),
+      );
+    }
+    if (base && answer.changed && !i.disabled.length && base.roles.some((role) => !proposedRoles().includes(role))) {
+      shown.push(element('p', { className: 'soft', textContent: 'Terminals they already run keep running when a role is taken away.' }));
+    }
+    impact.replaceChildren(...shown);
+    confirmations().forEach((box) => box.addEventListener('change', ready));
+    ready();
+  }
+
+  /** Asks again what it would do. What was confirmed is taken back: it was for another change. */
+  function changed() {
+    // An answer still on its way was for what it was before
+    latest++;
+    notice.hidden = true;
+    forget();
+    clearTimeout(timer);
+    timer = setTimeout(ask, 300);
+  }
+
+  async function ask() {
+    const number = ++latest;
+    if (!base && !identity.value.trim()) return;
+    const path = base ? `/admin/people/${encodeURIComponent(base.id)}/preview` : '/admin/people/preview';
+    try {
+      const answer = await (await call('POST', path, proposed())).json();
+      if (cleared || latest !== number) return;
+      showImpact(answer);
+    } catch (error) {
+      if (error?.status === 403) {
+        showError(error);
+        return;
+      }
+      if (cleared || latest !== number) return;
+      await refused(error);
+    }
+  }
+
+  /** The person and the roles there are, as they were at one revision. */
+  async function current(number) {
+    for (let tries = 0; tries < 5; tries++) {
+      const [listing, now] = await Promise.all([
+        get('/admin/people'),
+        base ? get(`/admin/people/${encodeURIComponent(base.id)}`) : null,
+      ]);
+      if (cleared || latest !== number) return null;
+      if (!now || now.revision === listing.revision) return { listing, now };
+    }
+    throw new Error('The configuration kept changing while it was read. Try again.');
+  }
+
+  /** What was typed stays. The form starts from what's there now, and has to be saved again. */
+  async function refused(error) {
+    const code = error?.problem?.code;
+    notice.hidden = false;
+    if (code === 'confirmation_needed' && error.problem.preview) {
+      notice.textContent = 'What this does has changed since you confirmed it. Review it, and save again.';
+      showImpact(error.problem.preview);
+      return;
+    }
+    if (code === 'identity_taken') {
+      notice.textContent = 'Someone has this certificate identity already, also if they are disabled. Find them in the list.';
+      if (error.problem.currentRevision) baseRevision = error.problem.currentRevision;
+      forget();
+      return;
+    }
+    if (code !== 'revision_conflict') {
+      notice.textContent = error?.message ?? String(error);
+      forget();
+      return;
+    }
+    notice.textContent = 'Something else changed. Review the impact and save again.';
+    forget();
+    const number = ++latest;
+    let read;
+    try {
+      read = await current(number);
+    } catch (again) {
+      if (again?.status === 403) {
+        showError(again);
+        return;
+      }
+      if (cleared || latest !== number) return;
+      notice.textContent = again?.message ?? String(again);
+      return;
+    }
+    if (!read) return;
+    const { listing, now } = read;
+    roles = listing.roles;
+    roleList = listing.roles;
+    const kept = new Map(roleBoxes.filter(touched).map((box) => [box.value, box.checked]));
+    const gone = [...kept].filter(([id, checked]) => checked && !roleList.some((role) => role.id === id)).map(([id]) => id);
+    if (!base) {
+      baseRevision = listing.revision;
+      showRoles([], kept);
+    } else {
+      const was = base;
+      base = now.person;
+      baseRevision = now.revision;
+      const nameTouched = name.value !== nameStart;
+      nameStart = shownAs(base.displayName);
+      if (!nameTouched) name.value = nameStart;
+      const enabledTouched = enabled.checked !== enabledStart;
+      enabledStart = base.enabled;
+      if (!enabledTouched) enabled.checked = base.enabled;
+      showRoles(base.roles, kept);
+      const same = was.displayName === base.displayName && was.enabled === base.enabled && sameRoles(was.roles, base.roles);
+      if (!same) {
+        notice.textContent = `Someone else changed ${base.displayName} meanwhile. ${currently(base, now.lastChange)} Your changes are kept below: review them, and save again.`;
+      }
+    }
+    if (gone.length) {
+      notice.textContent += ` ${gone.length === 1 ? `The role ${gone[0]} is` : `The roles ${list(gone)} are`} gone, so it's left out.`;
+    }
+    await ask();
+  }
+
+  showRoles(person?.roles ?? [], new Map());
+  /** Everything that can be changed: disabled while a save is on its way, each keeping what it is otherwise. */
+  const fields = element(
+    'fieldset',
+    { className: 'fields' },
+    person
+      ? element('p', { className: 'soft', textContent: `Certificate identity: ${person.certIdentity}. It can't be changed.` })
+      : element('label', {}, 'Certificate identity, as in their certificate. It can\'t be changed later', identity),
+    element('label', {}, 'Display name', name),
+    element('label', { className: 'check' }, enabled, 'Enabled: may sign in'),
+    fixedEnabled
+      ? element('p', { className: 'soft', textContent: 'The settings name them as the admin (terminalia.identity.admin), so they can only be disabled there.' })
+      : null,
+    person?.recoveryAdmin && !person.enabled
+      ? element('p', { className: 'soft', textContent: 'Disabled, but they may sign in anyway, as the admin the settings name.' })
+      : null,
+    roleSet,
+    impact,
+    notice,
+    element('div', { className: 'actions' }, save, cancel),
+  );
+  const form = element('form', { className: 'editor' }, fields);
+  for (const input of [identity, name, enabled]) {
+    input.addEventListener('input', changed);
+  }
+  cancel.addEventListener('click', () => {
+    clearTimeout(timer);
+    latest++;
+    done(false);
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (save.disabled || fields.disabled) return;
+    const change = proposed();
+    const boxes = confirmations();
+    change.confirmed = {
+      admin: boxes.some((box) => box.dataset.confirm === 'admin' && box.checked),
+      disable: boxes.some((box) => box.dataset.confirm === 'disable' && box.checked),
+      recordings: boxes.some((box) => box.dataset.confirm === 'recordings' && box.checked) ? preview.impact.exposure : 0,
+    };
+    clearTimeout(timer);
+    const number = ++latest;
+    save.disabled = true;
+    fields.disabled = true;
+    try {
+      if (base) await call('PUT', `/admin/people/${encodeURIComponent(base.id)}`, change);
+      else await call('POST', '/admin/people', change);
+      if (cleared) return;
+      done(true);
+    } catch (error) {
+      if (error?.status === 403) {
+        showError(error);
+        return;
+      }
+      fields.disabled = false;
+      if (cleared || latest !== number) return;
+      await refused(error);
+    }
+  });
+  if (person) {
+    // So that Save says what it would do from the start
+    changed();
+  }
+  return form;
+}
+
+/** Shows the list again, from the server, keeping the editors that are open. */
+async function reload() {
+  try {
+    const listed = await get('/admin/people');
+    if (cleared) return;
+    showList(listed);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+/**
+ * Someone in the list. Their Edit starts from the revision they were shown at, also if the list was read again since:
+ * what it shows of them goes with that one, so a save of it can only be refused, never undo a change it didn't see.
+ * One with an editor open is kept as it is, unsaved input and all.
+ */
 function personItem(person) {
+  const kept = editing.get(person.id);
+  if (kept) return kept;
+  const shownAt = listRevision;
   const button = element('button', { type: 'button', className: 'show-tool', textContent: 'Access' });
   button.setAttribute('aria-expanded', 'false');
+  const edit = element('button', { type: 'button', className: 'show-tool', textContent: 'Edit', hidden: readOnly });
   const item = element(
     'li',
     {},
@@ -219,10 +590,25 @@ function personItem(person) {
         element('p', { className: 'soft', textContent: person.certIdentity }),
         element('p', { className: 'soft', textContent: [person.roles.join(', ') || 'no roles', marks(person)].filter(Boolean).join(' · ') }),
       ),
-      button,
+      element('div', { className: 'actions' }, edit, button),
     ),
   );
   button.addEventListener('click', () => toggle(item, person, button));
+  edit.addEventListener('click', () => {
+    if (cleared || editing.has(person.id)) return;
+    edit.disabled = true;
+    editing.set(person.id, item);
+    const form = editor(person, shownAt, (saved) => {
+      editing.delete(person.id);
+      form.remove();
+      edit.disabled = false;
+      // Cancelled, they're shown as last read, as the others are: the editors open elsewhere stay
+      if (saved) reload();
+      else showPeople();
+    });
+    item.append(form);
+    form.querySelector('input:not([disabled])')?.focus();
+  });
   return item;
 }
 
@@ -232,18 +618,39 @@ function showPeople() {
   byId('people').replaceChildren(...matching.map(personItem));
 }
 
+function showList(listed) {
+  people = listed.items;
+  roles = listed.roles;
+  readOnly = listed.readOnly;
+  listRevision = listed.revision;
+  const recovery = listed.recoveryAdmin;
+  byId('recovery').hidden = !recovery || recovery.stored;
+  if (recovery && !recovery.stored) {
+    byId('recovery').textContent = `The settings name ${recovery.certIdentity} as an admin, but there's no user with that identity, so nobody can sign in with it yet. Add them, or import a file that has that user.`;
+  }
+  byId('read-only').hidden = !readOnly;
+  byId('editable').hidden = readOnly;
+  byId('add-person').hidden = readOnly;
+  byId('people-page').hidden = false;
+  showPeople();
+}
+
+byId('add-person').addEventListener('click', () => {
+  if (cleared || byId('new-person').firstChild) return;
+  byId('add-person').disabled = true;
+  const form = editor(null, listRevision, (saved) => {
+    form.remove();
+    byId('add-person').disabled = false;
+    if (saved) reload();
+  });
+  byId('new-person').append(form);
+  form.querySelector('input')?.focus();
+});
+
 try {
   const me = await get('/me');
   byId('user').textContent = me.displayName;
-  const list = await get('/admin/people');
-  people = list.items;
-  const recovery = list.recoveryAdmin;
-  byId('recovery').hidden = !recovery || recovery.stored;
-  if (recovery && !recovery.stored) {
-    byId('recovery').textContent = `The settings name ${recovery.certIdentity} as an admin, but there's no user with that identity, so nobody can sign in with it yet. Import a file that has that user.`;
-  }
-  byId('people-page').hidden = false;
-  showPeople();
+  showList(await get('/admin/people'));
   byId('find').addEventListener('input', showPeople);
 } catch (error) {
   showError(error);

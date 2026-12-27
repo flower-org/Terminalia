@@ -395,7 +395,7 @@ public final class ImportPlan {
    * with a user in the database: without, nobody signs in.
    */
   private boolean signsIn(Snapshot.User user) {
-    return user.enabled() == 1 || isConfiguredAdmin(user);
+    return Exposure.signsIn(user, file.admin());
   }
 
   private boolean isConfiguredAdmin(Snapshot.User user) {
@@ -572,44 +572,9 @@ public final class ImportPlan {
 
 
 
-  /**
-   * Conditions on recordings {@code r}, for {@link TerminalStore#count}, that together find those of others that
-   * someone may replay or download once this is imported, but not now: by where they were launched, as rights are.
-   * People with the same roles before and after share one; it's left out if that doesn't change what they may see.
-   * Empty if nobody may see more.
-   */
+  /** For {@link TerminalStore#count}: see {@link Exposure#conditions}. */
   List<String> exposure() {
-    // By the roles before (null if the person couldn't sign in) and after, those who may sign in
-    Map<List<@Nullable Set<String>>, Set<String>> groups = new LinkedHashMap<>();
-    for (Snapshot.User user : after.users().values()) {
-      if (!signsIn(user)) {
-        continue;
-      }
-      Snapshot.User old = before.users().get(user.certIdentity());
-      Set<String> was = old == null || !signsIn(old) ? null : old.roles();
-      List<@Nullable Set<String>> key = new ArrayList<>();
-      key.add(was);
-      key.add(user.roles());
-      groups.computeIfAbsent(key, k -> new TreeSet<>()).add(user.id());
-    }
-    List<String> conditions = new ArrayList<>();
-    groups.forEach(
-        (key, people) -> {
-          Set<String> was = key.get(0);
-          Access now = after.access(Objects.requireNonNull(key.get(1)));
-          Optional<Access> then = Optional.ofNullable(was).map(roles -> before.access(roles));
-          for (Access.Level level : List.of(Access.Level.REPLAY, Access.Level.DOWNLOAD)) {
-            String is = TerminalStore.condition(now.visible(false, level));
-            String had = then.map(access -> TerminalStore.condition(access.visible(false, level))).orElse("(1 = 0)");
-            if (is.equals(had) || is.equals("(1 = 0)")) {
-              continue;
-            }
-            // Someone else's: of anyone, if there are two or more who see the same
-            String others = people.size() == 1 ? " AND r.user_id NOT IN " + TerminalStore.list(people) : "";
-            conditions.add("(" + is + " AND NOT " + had + others + ")");
-          }
-        });
-    return conditions;
+    return Exposure.conditions(before, after, file.admin());
   }
 
 

@@ -431,6 +431,17 @@ public final class TerminalStore {
   /** At most this many are counted, so that exactly 1,000 and more than 1,000 differ. */
   static final int COUNTED = 1_001;
 
+  /** How many terminals of these users haven't ended yet, which disabling them ends. */
+  static Future<Integer> running(SqlClient db, Set<String> users) {
+    if (users.isEmpty()) {
+      return Future.succeededFuture(0);
+    }
+    return db.preparedQuery(
+            "SELECT COUNT(*) FROM terminals WHERE ended_at IS NULL AND user_id IN " + list(users))
+        .execute()
+        .map(rows -> rows.iterator().next().getInteger(0));
+  }
+
   /**
    * How many recordings that can still be replayed meet any of these conditions, up to {@link #COUNTED}: each once, as
    * conditions on {@code r}, such as from {@link #condition}.

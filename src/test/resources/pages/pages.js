@@ -139,7 +139,15 @@ const person = (name, identity, more) => ({
 });
 const ALICE = person('Alice', 'alice@example.com', { roles: ['staff'], admin: true, recoveryAdmin: true, manageTerminals: true, manageRoles: ['staff'] });
 const BOB = person('Bob', 'Bob@Example.com', { roles: ['support'] });
-const PEOPLE = { revision: '13-87ec6580', recoveryAdmin: { certIdentity: 'alice@example.com', stored: true }, items: [ALICE, BOB] };
+const ROLES = [
+  { id: 'staff', admin: false, manageTerminals: true },
+  { id: 'support', admin: false, manageTerminals: false },
+  { id: 'admins', admin: true, manageTerminals: false },
+];
+const PEOPLE = {
+  revision: '13-87ec6580', readOnly: false, roles: ROLES, recoveryAdmin: { certIdentity: 'alice@example.com', stored: true },
+  items: [ALICE, BOB],
+};
 const GENERAL = { kind: 'ZONE', id: 'general', zone: 'general', name: 'General', retired: false };
 const accessOf = (who, more) => ({ revision: '13-87ec6580', person: who, launches: [], recordings: [], ...more });
 
@@ -150,9 +158,47 @@ async function openAdmin(page, people = PEOPLE) {
 }
 
 const personItem = (name) => [...document.querySelectorAll('#people > li')].find((li) => li.querySelector('strong').textContent === name);
-const accessButton = (name) => personItem(name).querySelector('button');
+const buttonOf = (name, text) => [...personItem(name).querySelectorAll('button')].find((b) => b.textContent === text);
+const accessButton = (name) => buttonOf(name, 'Access');
 const expanded = (name) => accessButton(name).getAttribute('aria-expanded');
 const details = (name) => personItem(name).querySelectorAll('.person');
+
+/** What a change does, as a preview has it. */
+const impactOf = (more) => ({
+  needs: [], newAdmins: [], lostAdmins: [], ownAdminLost: false, disabled: [], runningTerminals: 0, exposure: 0,
+  exposureCapped: false, ...more,
+});
+const previewOf = (impact, more) => ({ revision: '13-87ec6580', changed: true, impact: impactOf(impact), ...more });
+const conflict = (code, more) => ({ title: 'Conflict', status: 409, code, detail: 'Refused', ...more });
+
+const editorOf = (name) => personItem(name).querySelector('form.editor');
+const saveButton = (form) => form.querySelector('button[type=submit]');
+const boxFor = (form, kind) => form.querySelector(`input[data-confirm="${kind}"]`);
+
+function type(input, value) {
+  input.value = value;
+  input.dispatchEvent(new Event('input'));
+}
+
+function tick(box, checked = true) {
+  box.checked = checked;
+  box.dispatchEvent(new Event(box.dataset.confirm ? 'change' : 'input'));
+}
+
+const roleBox = (form, role) => form.querySelector(`fieldset input[value="${role}"]`);
+
+/** Opens Bob's editor, and answers its first preview, of no change. */
+async function editBob(page) {
+  await openAdmin(page);
+  buttonOf('Bob', 'Edit').click();
+  const first = await page.request('POST', '/admin/people/bob/preview');
+  page.equal(first.text, '{"revision":"13-87ec6580"}');
+  first.answer(200, previewOf({}, { changed: false }));
+  const form = editorOf('Bob');
+  await page.until('nothing to save', () => form.textContent.includes('Nothing to save'));
+  page.equal(saveButton(form).disabled, true);
+  return form;
+}
 
 export const prepare = {
   'player: plays the file chosen on the start page'() {
@@ -1596,6 +1642,369 @@ export const checks = {
     page.equal(document.querySelectorAll('#people li').length, 0);
     page.equal(document.body.textContent.includes('alice@example.com'), false);
     page.equal(page.text('error'), 'Only admins may do this');
+  },
+
+  async 'admin: read-only shows no way to change anything'(page) {
+    await openAdmin(page, { ...PEOPLE, readOnly: true });
+    page.equal(document.getElementById('read-only').hidden, false);
+    page.equal(page.text('read-only'), 'Read-only · Change configuration by import');
+    page.equal(document.getElementById('add-person').hidden, true);
+    page.equal(buttonOf('Bob', 'Edit').hidden, true);
+    page.equal(document.getElementById('editable').hidden, true);
+  },
+
+  async 'admin: adds someone, and confirms that they become an admin'(page) {
+    await openAdmin(page);
+    page.equal(document.getElementById('read-only').hidden, true);
+    document.getElementById('add-person').click();
+    const form = document.querySelector('#new-person form.editor');
+    type(form.querySelector('input[type=text]'), 'dave@example.com');
+    const plain = await page.request('POST', '/admin/people/preview');
+    page.equal(plain.text, '{"revision":"13-87ec6580","certIdentity":"dave@example.com","enabled":true,"roles":[]}');
+    plain.answer(200, previewOf({}));
+    await page.until('it can be added', () => !saveButton(form).disabled);
+    tick(roleBox(form, 'admins'));
+    page.equal(saveButton(form).disabled, true);
+    const admin = await page.request('POST', '/admin/people/preview');
+    page.equal(admin.body.roles.join(), 'admins');
+    admin.answer(200, previewOf({ needs: ['ADMIN'], newAdmins: ['dave@example.com'] }));
+    await page.until('the question', () => boxFor(form, 'admin'));
+    page.equal(form.textContent.includes('dave@example.com will be an admin'), true);
+    page.equal(saveButton(form).disabled, true);
+    tick(boxFor(form, 'admin'));
+    page.equal(saveButton(form).disabled, false);
+    saveButton(form).click();
+    const added = await page.request('POST', '/admin/people', true);
+    page.equal(JSON.stringify(added.body.confirmed), '{"admin":true,"disable":false,"recordings":0}');
+    page.equal(added.body.certIdentity, 'dave@example.com');
+    added.answer(200, { revision: '14-0f0f', changed: true, id: 'dave' });
+    (await page.request('GET', '/admin/people')).answer(200, { ...PEOPLE, revision: '14-0f0f', items: [ALICE, BOB, person('Dave', 'dave@example.com')] });
+    await page.until('Dave', () => personItem('Dave'));
+    page.equal(document.querySelector('#new-person form'), null);
+  },
+
+  async 'admin: only the latest preview counts, and a change takes back what was confirmed'(page) {
+    const form = await editBob(page);
+    type(form.querySelector('input[type=text]'), 'Robert');
+    const late = await page.request('POST', '/admin/people/bob/preview');
+    tick(roleBox(form, 'admins'));
+    const latest = await page.request('POST', '/admin/people/bob/preview');
+    page.equal(latest.text, '{"revision":"13-87ec6580","displayName":"Robert","roles":["support","admins"]}');
+    latest.answer(200, previewOf({ needs: ['ADMIN'], newAdmins: ['Bob@Example.com'] }));
+    await page.until('the question', () => boxFor(form, 'admin'));
+    late.answer(200, previewOf({}));
+    await page.sleep(50);
+    page.equal(boxFor(form, 'admin') !== null, true);
+    tick(boxFor(form, 'admin'));
+    page.equal(saveButton(form).disabled, false);
+    // Another change: asked again, and confirmed again
+    tick(roleBox(form, 'staff'));
+    page.equal(boxFor(form, 'admin'), null);
+    page.equal(saveButton(form).disabled, true);
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({ needs: ['ADMIN'], newAdmins: ['Bob@Example.com'] }));
+    await page.until('the question again', () => boxFor(form, 'admin'));
+    page.equal(boxFor(form, 'admin').checked, false);
+    page.equal(saveButton(form).disabled, true);
+  },
+
+  async 'admin: asked to confirm more, it shows what it does now and saves nothing by itself'(page) {
+    const form = await editBob(page);
+    tick(roleBox(form, 'staff'));
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({ needs: ['RECORDINGS'], exposure: 3 }));
+    await page.until('the question', () => boxFor(form, 'recordings'));
+    page.equal(form.textContent.includes("3 of others' recordings become visible"), true);
+    tick(boxFor(form, 'recordings'));
+    saveButton(form).click();
+    const saved = await page.request('PUT', '/admin/people/bob');
+    page.equal(JSON.stringify(saved.body), '{"revision":"13-87ec6580","roles":["staff","support"],"confirmed":{"admin":false,"disable":false,"recordings":3}}');
+    saved.answer(409, conflict('confirmation_needed', { currentRevision: '13-87ec6580', preview: previewOf({ needs: ['RECORDINGS'], exposure: 5 }) }));
+    await page.until('the new count', () => form.textContent.includes("5 of others' recordings"));
+    page.equal(form.textContent.includes('What this does has changed since you confirmed it'), true);
+    page.equal(boxFor(form, 'recordings').checked, false);
+    page.equal(saveButton(form).disabled, true);
+    await page.sleep(400);
+    page.equal(page.waiting('PUT', '/admin/people/bob'), false);
+    page.equal(roleBox(form, 'staff').checked, true);
+  },
+
+  async 'admin: after another change of someone else, what was typed stays, and has to be saved again'(page) {
+    const form = await editBob(page);
+    type(form.querySelector('input[type=text]'), 'Robert');
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('PUT', '/admin/people/bob')).answer(409, conflict('revision_conflict', { currentRevision: '14-0f0f' }));
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, { revision: '14-0f0f' }));
+    (await page.request('GET', '/admin/people', true)).answer(200, { ...PEOPLE, revision: '14-0f0f' });
+    const again = await page.request('POST', '/admin/people/bob/preview');
+    page.equal(again.text, '{"revision":"14-0f0f","displayName":"Robert"}');
+    again.answer(200, previewOf({}, { revision: '14-0f0f' }));
+    await page.until('it can be saved again', () => !saveButton(form).disabled);
+    page.equal(form.querySelector('p.error').textContent, 'Something else changed. Review the impact and save again.');
+    page.equal(form.querySelector('input[type=text]').value, 'Robert');
+    page.equal(page.waiting('PUT', '/admin/people/bob'), false);
+  },
+
+  async 'admin: after a change of the same person, it shows what they are now beside what was typed'(page) {
+    const form = await editBob(page);
+    type(form.querySelector('input[type=text]'), 'Robert');
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('PUT', '/admin/people/bob')).answer(409, conflict('revision_conflict', { currentRevision: '14-0f0f' }));
+    // An import made a role, and gave it to him
+    const bobby = { ...BOB, displayName: 'Bobby', roles: ['support', 'newer'] };
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(bobby, {
+      revision: '14-0f0f', lastChange: { revision: '14-0f0f', source: 'IMPORT', changedAt: '2026-12-27T10:00:00Z' },
+    }));
+    (await page.request('GET', '/admin/people', true)).answer(200, { ...PEOPLE, revision: '14-0f0f', roles: [...ROLES, { id: 'newer', admin: false, manageTerminals: false }] });
+    const again = await page.request('POST', '/admin/people/bob/preview');
+    // Only the name was changed here: his roles, now with the new one, stay as they are
+    page.equal(again.text, '{"revision":"14-0f0f","displayName":"Robert"}');
+    again.answer(200, previewOf({}, { revision: '14-0f0f' }));
+    await page.until('it can be saved again', () => !saveButton(form).disabled);
+    const notice = form.querySelector('p.error').textContent;
+    page.equal(notice.includes('Someone else changed Bobby meanwhile. Now: Bobby, enabled, roles support, newer, by CLI import'), true);
+    page.equal(form.querySelector('input[type=text]').value, 'Robert');
+    page.equal(roleBox(form, 'newer').checked, true);
+    page.equal(roleBox(form, 'support').checked, true);
+    page.equal(page.waiting('PUT', '/admin/people/bob'), false);
+    saveButton(form).click();
+    page.equal((await page.request('PUT', '/admin/people/bob')).text, '{"revision":"14-0f0f","displayName":"Robert","confirmed":{"admin":false,"disable":false,"recordings":0}}');
+  },
+
+  async 'admin: taking away their own rights is warned of, not asked'(page) {
+    await openAdmin(page, { ...PEOPLE, items: [{ ...ALICE, recoveryAdmin: false, roles: ['staff', 'admins'], adminRoles: ['admins'] }, BOB] });
+    buttonOf('Alice', 'Edit').click();
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}, { changed: false }));
+    const form = editorOf('Alice');
+    tick(roleBox(form, 'admins'), false);
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({ lostAdmins: ['alice@example.com'], ownAdminLost: true }));
+    await page.until('the warning', () => form.textContent.includes('You are taking away your own admin rights'));
+    page.equal(form.querySelectorAll('input[data-confirm]').length, 0);
+    page.equal(saveButton(form).disabled, false);
+  },
+
+  async 'admin: someone added the same identity first'(page) {
+    await openAdmin(page);
+    document.getElementById('add-person').click();
+    const form = document.querySelector('#new-person form.editor');
+    type(form.querySelector('input[type=text]'), 'dave@example.com');
+    (await page.request('POST', '/admin/people/preview')).answer(200, previewOf({}));
+    await page.until('it can be added', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('POST', '/admin/people', true)).answer(409, conflict('identity_taken', { currentRevision: '14-0f0f' }));
+    await page.until('the refusal', () => !form.querySelector('p.error').hidden);
+    page.equal(form.querySelector('p.error').textContent.includes('Someone has this certificate identity already'), true);
+    page.equal(saveButton(form).disabled, true);
+    page.equal(form.querySelector('input[type=text]').value, 'dave@example.com');
+    await page.sleep(400);
+    page.equal(page.waiting('POST', '/admin/people', true), false);
+    // Another identity is asked about at the current revision
+    type(form.querySelector('input[type=text]'), 'dave2@example.com');
+    page.equal((await page.request('POST', '/admin/people/preview')).body.revision, '14-0f0f');
+  },
+
+  async 'admin: disabling someone is confirmed, with the terminals that end'(page) {
+    const form = await editBob(page);
+    tick(form.querySelector('.editor input[type=checkbox]:not([value])'), false);
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({ needs: ['DISABLE'], disabled: ['Bob@Example.com'], runningTerminals: 2 }));
+    await page.until('the question', () => boxFor(form, 'disable'));
+    page.equal(form.textContent.includes("Bob@Example.com won't be able to sign in. Their 2 running terminals will end."), true);
+    page.equal(saveButton(form).disabled, true);
+    tick(boxFor(form, 'disable'));
+    saveButton(form).click();
+    const saved = await page.request('PUT', '/admin/people/bob');
+    page.equal(JSON.stringify(saved.body), '{"revision":"13-87ec6580","enabled":false,"confirmed":{"admin":false,"disable":true,"recordings":0}}');
+  },
+
+  async 'admin: roles changed here are changes to what they have now, read at one revision'(page) {
+    const form = await editBob(page);
+    tick(roleBox(form, 'staff'));
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('PUT', '/admin/people/bob')).answer(409, conflict('revision_conflict', { currentRevision: '14-0f0f' }));
+    const newer = [...ROLES, { id: 'newer', admin: false, manageTerminals: false }];
+    // Meanwhile he got the new role, and lost the one he had
+    const bobby = { ...BOB, roles: ['newer'] };
+    // Read as another change came: the two don't go together, so they're read again
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(bobby, { revision: '14-0f0f' }));
+    (await page.request('GET', '/admin/people', true)).answer(200, { ...PEOPLE, revision: '15-1a1a', roles: newer });
+    await page.sleep(50);
+    page.equal(page.waiting('POST', '/admin/people/bob/preview'), false);
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(bobby, { revision: '15-1a1a' }));
+    (await page.request('GET', '/admin/people', true)).answer(200, { ...PEOPLE, revision: '15-1a1a', roles: newer });
+    const again = await page.request('POST', '/admin/people/bob/preview');
+    page.equal(again.text, '{"revision":"15-1a1a","roles":["staff","newer"]}');
+    again.answer(200, previewOf({}, { revision: '15-1a1a' }));
+    await page.until('it can be saved again', () => !saveButton(form).disabled);
+    page.equal(roleBox(form, 'staff').checked, true);
+    page.equal(roleBox(form, 'support').checked, false);
+    page.equal(roleBox(form, 'newer').checked, true);
+    await page.sleep(400);
+    page.equal(page.waiting('PUT', '/admin/people/bob'), false);
+  },
+
+  async 'admin: a role ticked for someone new that is gone meanwhile is left out, and said so'(page) {
+    await openAdmin(page);
+    document.getElementById('add-person').click();
+    const form = document.querySelector('#new-person form.editor');
+    type(form.querySelector('input[type=text]'), 'dave@example.com');
+    tick(roleBox(form, 'support'));
+    (await page.request('POST', '/admin/people/preview')).answer(200, previewOf({}));
+    await page.until('it can be added', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('POST', '/admin/people', true)).answer(409, conflict('revision_conflict', { currentRevision: '14-0f0f' }));
+    (await page.request('GET', '/admin/people', true)).answer(200, { ...PEOPLE, revision: '14-0f0f', roles: ROLES.filter((r) => r.id !== 'support') });
+    const again = await page.request('POST', '/admin/people/preview');
+    page.equal(again.text, '{"revision":"14-0f0f","certIdentity":"dave@example.com","enabled":true,"roles":[]}');
+    page.equal(form.querySelector('p.error').textContent.includes("The role support is gone, so it's left out."), true);
+    page.equal(roleBox(form, 'support'), null);
+  },
+
+  async 'admin: what is changed back is not a change'(page) {
+    const form = await editBob(page);
+    const name = form.querySelector('input[type=text]');
+    type(name, 'Robert');
+    type(name, 'Bob');
+    tick(roleBox(form, 'support'), false);
+    tick(roleBox(form, 'support'));
+    const asked = await page.request('POST', '/admin/people/bob/preview');
+    page.equal(asked.text, '{"revision":"13-87ec6580"}');
+  },
+
+  async 'admin: an answer for what was typed before does not make it savable'(page) {
+    const form = await editBob(page);
+    const name = form.querySelector('input[type=text]');
+    type(name, 'Robert');
+    const old = await page.request('POST', '/admin/people/bob/preview');
+    type(name, ' ');
+    old.answer(200, previewOf({}));
+    await page.sleep(50);
+    page.equal(saveButton(form).disabled, true);
+    page.equal(form.textContent.includes('Nothing to save'), false);
+    (await page.request('POST', '/admin/people/bob/preview')).answer(400, { title: 'Bad Request', status: 400, code: 'invalid_change', detail: 'the display name is empty' });
+    await page.until('the refusal', () => !form.querySelector('p.error').hidden);
+    page.equal(saveButton(form).disabled, true);
+  },
+
+  async 'admin: nothing can be changed while a save is on its way, and what can not be changed stays so'(page) {
+    await openAdmin(page);
+    buttonOf('Alice', 'Edit').click();
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}, { changed: false }));
+    const form = editorOf('Alice');
+    const name = form.querySelector('input[type=text]');
+    const enabled = form.querySelector('.editor input[type=checkbox]:not([value])');
+    page.equal(enabled.matches(':disabled'), true);
+    type(name, 'Roberta');
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    const saving = await page.request('PUT', '/admin/people/alice');
+    for (const control of [name, enabled, roleBox(form, 'staff'), saveButton(form), [...form.querySelectorAll('button')].find((b) => b.textContent === 'Cancel')]) {
+      page.equal(control.matches(':disabled'), true);
+    }
+    saving.answer(400, { title: 'Bad Request', status: 400, code: 'invalid_change', detail: 'the display name is too long' });
+    await page.until('the refusal', () => !form.querySelector('p.error').hidden);
+    page.equal(name.matches(':disabled'), false);
+    page.equal(roleBox(form, 'staff').matches(':disabled'), false);
+    page.equal(enabled.matches(':disabled'), true);
+    page.equal(name.value, 'Roberta');
+  },
+
+  async 'admin: a name the input can not show is not sent unless it is typed in'(page) {
+    const lee = person('Bob\nLee', 'lee@example.com', { roles: ['support'] });
+    await openAdmin(page, { ...PEOPLE, items: [ALICE, { ...lee, id: 'lee' }] });
+    buttonOf('Bob\nLee', 'Edit').click();
+    const first = await page.request('POST', '/admin/people/lee/preview');
+    page.equal(first.text, '{"revision":"13-87ec6580"}');
+    first.answer(200, previewOf({}, { changed: false }));
+    const form = editorOf('Bob\nLee');
+    tick(roleBox(form, 'staff'));
+    page.equal((await page.request('POST', '/admin/people/lee/preview')).text, '{"revision":"13-87ec6580","roles":["staff","support"]}');
+  },
+
+  async 'admin: reopened after another save, an editor starts from what they are now'(page) {
+    const three = ['auditor', 'everyone', 'newer'].map((id) => ({ id, admin: false, manageTerminals: false }));
+    const bob = (roles, more) => ({ ...BOB, roles, ...more });
+    await openAdmin(page, { ...PEOPLE, roles: three, items: [ALICE, bob(['auditor', 'everyone', 'newer'])] });
+    buttonOf('Bob', 'Edit').click();
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({}, { changed: false }));
+    buttonOf('Alice', 'Edit').click();
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}, { changed: false }));
+    // Another admin takes everyone away from Bob; Alice is saved after the conflict that makes
+    const alice = editorOf('Alice');
+    type(alice.querySelector('input[type=text]'), 'Alicia');
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}));
+    await page.until('Alice can be saved', () => !saveButton(alice).disabled);
+    saveButton(alice).click();
+    (await page.request('PUT', '/admin/people/alice')).answer(409, conflict('revision_conflict', { currentRevision: '14-0f0f' }));
+    (await page.request('GET', '/admin/people/alice')).answer(200, accessOf(ALICE, { revision: '14-0f0f' }));
+    const without = { ...PEOPLE, revision: '14-0f0f', roles: three, items: [ALICE, bob(['auditor', 'newer'])] };
+    (await page.request('GET', '/admin/people', true)).answer(200, without);
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}, { revision: '14-0f0f' }));
+    await page.until('Alice can be saved again', () => !saveButton(alice).disabled);
+    saveButton(alice).click();
+    (await page.request('PUT', '/admin/people/alice')).answer(200, { revision: '15-2b2b', changed: true, id: 'alice' });
+    (await page.request('GET', '/admin/people', true)).answer(200, {
+      ...without, revision: '15-2b2b', items: [{ ...ALICE, displayName: 'Alicia' }, bob(['auditor', 'newer'])],
+    });
+    await page.until('the list again', () => personItem('Alicia'));
+    // Bob's editor was open all along, with what he was before
+    [...editorOf('Bob').querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+    page.equal(personItem('Bob').textContent.includes('auditor, newer'), true);
+    buttonOf('Bob', 'Edit').click();
+    const first = await page.request('POST', '/admin/people/bob/preview');
+    page.equal(first.text, '{"revision":"15-2b2b"}');
+    first.answer(200, previewOf({}, { changed: false, revision: '15-2b2b' }));
+    const form = editorOf('Bob');
+    page.equal(roleBox(form, 'everyone').checked, false);
+    tick(roleBox(form, 'newer'), false);
+    page.equal((await page.request('POST', '/admin/people/bob/preview')).text, '{"revision":"15-2b2b","roles":["auditor"]}');
+  },
+
+  async 'admin: an entry shown before the list was read again edits at the revision it was shown at'(page) {
+    await openAdmin(page);
+    buttonOf('Bob', 'Edit').click();
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({}, { changed: false }));
+    // Kept as it was, with its editor, while the list is read again after another save
+    const old = buttonOf('Bob', 'Edit');
+    buttonOf('Alice', 'Edit').click();
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}, { changed: false }));
+    const alice = editorOf('Alice');
+    type(alice.querySelector('input[type=text]'), 'Alicia');
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}));
+    await page.until('Alice can be saved', () => !saveButton(alice).disabled);
+    saveButton(alice).click();
+    (await page.request('PUT', '/admin/people/alice')).answer(200, { revision: '14-0f0f', changed: true, id: 'alice' });
+    (await page.request('GET', '/admin/people', true)).answer(200, { ...PEOPLE, revision: '14-0f0f', items: [{ ...ALICE, displayName: 'Alicia' }, BOB] });
+    await page.until('the list again', () => personItem('Alicia'));
+    [...editorOf('Bob').querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+    // That entry's Edit, as it would be if it were still shown: it goes with what it showed
+    old.click();
+    page.equal((await page.request('POST', '/admin/people/bob/preview')).text, '{"revision":"13-87ec6580"}');
+  },
+
+  async 'admin: cancelling one editor keeps the others, and what was typed in them'(page) {
+    await openAdmin(page);
+    buttonOf('Bob', 'Edit').click();
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({}, { changed: false }));
+    buttonOf('Alice', 'Edit').click();
+    (await page.request('POST', '/admin/people/alice/preview')).answer(200, previewOf({}, { changed: false }));
+    const alice = editorOf('Alice');
+    const name = alice.querySelector('input[type=text]');
+    type(name, 'Alicia');
+    tick(roleBox(alice, 'support'));
+    const pending = await page.request('POST', '/admin/people/alice/preview');
+    [...editorOf('Bob').querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+    page.equal(editorOf('Bob'), null);
+    page.equal(editorOf('Alice'), alice);
+    page.equal(name.value, 'Alicia');
+    page.equal(roleBox(alice, 'support').checked, true);
+    // Its preview on the way still counts
+    pending.answer(200, previewOf({}));
+    await page.until('Alice can be saved', () => !saveButton(alice).disabled);
   },
 
   async 'player: can be saved, and then plays files by itself'(page) {

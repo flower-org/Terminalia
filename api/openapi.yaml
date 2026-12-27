@@ -305,8 +305,155 @@ paths:
               schema: { $ref: "#/components/schemas/PeopleList" }
         "403": { $ref: "#/components/responses/Forbidden" }
         default: { $ref: "#/components/responses/UnexpectedError" }
+    post:
+      tags: [Admin]
+      operationId: addPerson
+      summary: Add someone
+      description: >
+        Against the revision the admin saw, and with what it does confirmed as `previewPerson` says. Their
+        certificate identity can't be changed after. Written to the audit log, with the configuration's history
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PersonChange" }
+      responses:
+        "200":
+          description: Saved, with the new revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSaved" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: >
+            `revision_conflict`: the configuration has changed since `revision`, which `currentRevision` names.
+            `identity_taken`: someone has that certificate identity, also if they're disabled.
+            `confirmation_needed`: what it does needs confirming, or more than was confirmed; `preview` says what
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/people/preview:
+    post:
+      tags: [Admin]
+      operationId: previewPerson
+      summary: What adding someone would do
+      description: Writes nothing. A save checks it all again
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PersonChange" }
+      responses:
+        "200":
+          description: What it would do, against the current revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: "`revision_conflict` or `identity_taken`, as for a save"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/people/{userId}/preview:
+    post:
+      tags: [Admin]
+      operationId: previewPersonChange
+      summary: What changing someone would do
+      description: Writes nothing. A save checks it all again
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PersonChange" }
+      responses:
+        "200":
+          description: What it would do, against the current revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`revision_conflict` or `identity_taken`, as for a save"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
 
   /admin/people/{userId}:
+    put:
+      tags: [Admin]
+      operationId: changePerson
+      summary: Change someone's name, whether they're enabled, or their roles
+      description: >
+        What's left out stays. Disabling someone ends their terminals; taking away what they may launch leaves
+        those running. Against the revision the admin saw, and with what it does confirmed as
+        `previewPersonChange` says
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PersonChange" }
+      responses:
+        "200":
+          description: Saved with the new revision, or nothing changed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSaved" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            `revision_conflict`: the configuration has changed since `revision`, which `currentRevision` names.
+            `identity_taken`: someone has that certificate identity, also if they're disabled.
+            `confirmation_needed`: what it does needs confirming, or more than was confirmed; `preview` says what
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
     get:
       tags: [Admin]
       operationId: getPersonAccess
@@ -799,9 +946,16 @@ components:
 
     PeopleList:
       type: object
-      required: [revision, items]
+      required: [revision, readOnly, roles, items]
       properties:
         revision: { $ref: "#/components/schemas/Revision" }
+        readOnly:
+          type: boolean
+          description: Whether the configuration can only be changed by import (terminalia.admin.read-only)
+        roles:
+          type: array
+          description: Every role, by ID, for choosing someone's
+          items: { $ref: "#/components/schemas/RoleChoice" }
         recoveryAdmin:
           allOf: [{ $ref: "#/components/schemas/RecoveryAdmin" }]
           description: Absent if the settings name nobody
@@ -853,12 +1007,146 @@ components:
           items: { type: string }
           description: Their roles that give `manageTerminals`
 
+    RoleChoice:
+      type: object
+      required: [id, admin, manageTerminals]
+      properties:
+        id: { type: string }
+        description: { type: string }
+        admin: { type: boolean }
+        manageTerminals: { type: boolean }
+
+    PersonChange:
+      type: object
+      description: To add someone, or change them. What's left out stays as it is, or for someone new is the default
+      required: [revision]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        certIdentity:
+          type: string
+          description: Only to add someone, and then needed. It can't be changed after
+        displayName:
+          type: string
+          description: The certificate identity if it's left out for someone new
+        enabled:
+          type: boolean
+          description: Enabled if it's left out for someone new
+        roles:
+          type: array
+          nullable: true
+          description: Leaving it out keeps them, which an empty list doesn't
+          items: { type: string }
+        confirmed: { $ref: "#/components/schemas/Confirmed" }
+
+    Confirmed:
+      type: object
+      description: What the admin confirmed of what the preview said, for this change at this revision
+      properties:
+        admin: { type: boolean, default: false }
+        disable: { type: boolean, default: false }
+        recordings:
+          type: integer
+          format: int32
+          minimum: 0
+          default: 0
+          description: How many recordings the admin confirmed. If there are more by the time it's saved, it's asked again
+
+    Impact:
+      type: object
+      description: What a change does that matters before it's saved
+      required: [needs, newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, exposureCapped]
+      properties:
+        needs:
+          type: array
+          description: What has to be confirmed
+          items:
+            type: string
+            enum: [ADMIN, DISABLE, RECORDINGS]
+        newAdmins:
+          type: array
+          items: { type: string }
+          description: Certificate identities of those who become admins
+        lostAdmins:
+          type: array
+          items: { type: string }
+          description: Of those who are no longer admins
+        ownAdminLost:
+          type: boolean
+          description: Whether the admin saving is one of those
+        disabled:
+          type: array
+          items: { type: string }
+          description: Of those who may no longer sign in
+        runningTerminals:
+          type: integer
+          format: int32
+          description: Of those, which end when it's saved
+        exposure:
+          type: integer
+          format: int32
+          description: Others' recordings someone may replay or download that they couldn't before
+        exposureCapped:
+          type: boolean
+          description: Whether there are more than that, which isn't counted further
+
+    AdminPreview:
+      type: object
+      required: [revision, changed, impact]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        changed:
+          type: boolean
+          description: Whether saving it would change anything
+        impact: { $ref: "#/components/schemas/Impact" }
+
+    AdminSaved:
+      type: object
+      required: [revision, changed, id]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        changed:
+          type: boolean
+          description: If not, the revision is still the same
+        id:
+          type: string
+          description: Of what was saved, such as the user
+
+    AdminProblem:
+      type: object
+      description: Problem details, with the current revision, and for `confirmation_needed` what it does now
+      required: [title, status, code]
+      properties:
+        type: { type: string, format: uri-reference, default: "about:blank" }
+        title: { type: string }
+        status: { type: integer, format: int32 }
+        detail: { type: string }
+        code: { type: string }
+        currentRevision: { $ref: "#/components/schemas/Revision" }
+        preview: { $ref: "#/components/schemas/AdminPreview" }
+
+    LastChange:
+      type: object
+      description: The last change to someone's user, by whom and when
+      required: [revision, source, changedAt]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        source:
+          type: string
+          enum: [IMPORT, ADMIN]
+        by:
+          type: string
+          description: The display name of the admin who saved it. Absent for an import
+        changedAt: { type: string, format: date-time }
+
     PersonAccess:
       type: object
       required: [revision, person, launches, recordings]
       properties:
         revision: { $ref: "#/components/schemas/Revision" }
         person: { $ref: "#/components/schemas/Person" }
+        lastChange:
+          allOf: [{ $ref: "#/components/schemas/LastChange" }]
+          description: Absent if there's no history of it
         launches:
           type: array
           description: >

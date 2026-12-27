@@ -1,6 +1,23 @@
 package com.terminalia.web;
 
+import com.terminalia.TerminaliaProperties;
 import com.terminalia.api.AdminApi;
+import com.terminalia.api.model.AdminPreview;
+import com.terminalia.api.model.AdminProblem;
+import com.terminalia.api.model.AdminSaved;
+import com.terminalia.api.model.Confirmed;
+import com.terminalia.api.model.Impact;
+import com.terminalia.api.model.LastChange;
+import com.terminalia.api.model.PersonChange;
+import com.terminalia.api.model.RoleChoice;
+import com.terminalia.db.AdminWriter;
+import com.terminalia.db.Audit;
+import com.terminalia.db.Configuration.Revision;
+import com.terminalia.db.PersonEdit;
+import jakarta.servlet.http.HttpServletRequest;
+import java.time.ZoneOffset;
+import java.util.concurrent.CompletionException;
+import org.springframework.http.HttpStatus;
 import com.terminalia.api.model.LaunchAccess;
 import com.terminalia.api.model.LaunchOutcome;
 import com.terminalia.api.model.LaunchSource;
@@ -32,22 +49,197 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * The Admin API, for installation admins only. The caller is looked up on every request, so whoever is no longer an
- * admin is refused from their next one. Nothing here writes.
+ * admin is refused from their next one. Changes go through {@link AdminWriter}, which checks that again.
  */
 @RestController
 public class AdminControllers implements AdminApi {
-  private final People people;
+  static final String READ_ONLY =
+      "Read-only: the configuration can only be changed by import (terminalia.admin.read-only)";
 
-  public AdminControllers(People people) {
+  private final People people;
+  private final AdminWriter writer;
+  private final Audit audit;
+  private final boolean readOnly;
+  private final HttpServletRequest request;
+
+  public AdminControllers(
+      People people, AdminWriter writer, Audit audit, TerminaliaProperties config, HttpServletRequest request) {
     this.people = people;
+    this.writer = writer;
+    this.audit = audit;
+    this.readOnly = config.admin().readOnly();
+    this.request = request;
+  }
+
+  private static AppUser user() {
+    return AppUser.of(Objects.requireNonNull(SecurityContextHolder.getContext().getAuthentication()));
   }
 
   /** Before anything else, so that others learn nothing, not even whether someone exists. */
   private static void requireAdmin() {
-    AppUser user = AppUser.of(Objects.requireNonNull(SecurityContextHolder.getContext().getAuthentication()));
-    if (!user.user().admin()) {
+    if (!user().user().admin()) {
       throw ApiException.denied("Only admins may do this");
     }
+  }
+
+  /**
+   * Before anything else, as {@link #requireAdmin}, and also when the pages are read-only. A save that's refused so is
+   * written to the audit log on its own: it's refused also if that fails.
+   *
+   * @param save what's saved, for the audit log, or null for a preview, which isn't logged
+   */
+  private AdminWriter.Caller writer(@Nullable String save) {
+    AppUser user = user();
+    Audit.Actor actor = user.actor(request.getRemoteAddr());
+    String refused = !user.user().admin() ? "Only admins may do this" : readOnly ? READ_ONLY : null;
+    if (refused != null) {
+      if (save != null) {
+        audit.record(new Audit.Event(Audit.Type.CONFIGURE, Audit.Outcome.DENIED, actor, null, null, save));
+      }
+      throw ApiException.denied(refused);
+    }
+    return new AdminWriter.Caller(user.user().id(), actor);
+  }
+
+  private static Revision revision(PersonChange change) {
+    return Revision.parse(change.getRevision())
+        .orElseThrow(
+            () ->
+                ApiException.invalidParameters(
+                    List.of(new ApiException.Field("revision", "isn't a revision, such as 13-<UUID>"))));
+  }
+
+  private static AdminWriter.Confirmed confirmed(PersonChange change) {
+    Confirmed c = change.getConfirmed();
+    return c == null
+        ? AdminWriter.Confirmed.NOTHING
+        : new AdminWriter.Confirmed(
+            Boolean.TRUE.equals(c.getAdmin()), Boolean.TRUE.equals(c.getDisable()),
+            Math.max(0, Objects.requireNonNullElse(c.getRecordings(), 0)));
+  }
+
+  private static PersonEdit change(String userId, PersonChange change) {
+    if (change.getCertIdentity() != null) {
+      throw ApiException.invalidParameters(
+          List.of(new ApiException.Field("certIdentity", "can't be changed: add someone with the new one instead")));
+    }
+    return PersonEdit.change(userId, change.getDisplayName(), change.getEnabled(), change.getRoles());
+  }
+
+  private static PersonEdit add(PersonChange change) {
+    return PersonEdit.add(
+        Objects.requireNonNullElse(change.getCertIdentity(), ""), change.getDisplayName(), change.getEnabled(),
+        change.getRoles());
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewPerson(PersonChange change) {
+    AdminWriter.Caller caller = writer(null);
+    return writer.preview(caller, revision(change), add(change))
+        .handle(
+            (preview, error) -> {
+              refused(error, null);
+              return ResponseEntity.ok(preview(Objects.requireNonNull(preview)));
+            });
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewPersonChange(String userId, PersonChange change) {
+    AdminWriter.Caller caller = writer(null);
+    return writer.preview(caller, revision(change), change(userId, change))
+        .handle(
+            (preview, error) -> {
+              refused(error, null);
+              return ResponseEntity.ok(preview(Objects.requireNonNull(preview)));
+            });
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> addPerson(PersonChange change) {
+    String save = "Add user " + change.getCertIdentity();
+    AdminWriter.Caller caller = writer(save);
+    return writer.save(caller, revision(change), add(change), confirmed(change))
+        .handle(
+            (saved, error) -> {
+              refused(error, new Refusal(caller, save));
+              return ResponseEntity.ok(saved(Objects.requireNonNull(saved)));
+            });
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> changePerson(String userId, PersonChange change) {
+    String save = "Change user " + userId;
+    AdminWriter.Caller caller = writer(save);
+    return writer.save(caller, revision(change), change(userId, change), confirmed(change))
+        .handle(
+            (saved, error) -> {
+              refused(error, new Refusal(caller, save));
+              return ResponseEntity.ok(saved(Objects.requireNonNull(saved)));
+            });
+  }
+
+  /** Of a save, to log it if the writer finds the caller is no longer an admin. */
+  private record Refusal(AdminWriter.Caller caller, String save) {}
+
+  /**
+   * Throws what the API reports for the error, if there is one.
+   *
+   * @param save null for a preview
+   */
+  private void refused(@Nullable Throwable error, @Nullable Refusal save) {
+    if (error == null) {
+      return;
+    }
+    Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+    if (cause instanceof AdminWriter.Denied) {
+      if (save != null) {
+        audit.record(
+            new Audit.Event(Audit.Type.CONFIGURE, Audit.Outcome.DENIED, save.caller().actor(), null, null, save.save()));
+      }
+      throw ApiException.denied("Only admins may do this");
+    }
+    if (cause instanceof AdminWriter.NotFound) {
+      throw ApiException.notFound();
+    }
+    if (cause instanceof AdminWriter.Invalid invalid) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_change", String.valueOf(invalid.getMessage()));
+    }
+    if (cause instanceof AdminWriter.Conflict conflict) {
+      throw conflict(HttpStatus.CONFLICT, "revision_conflict", String.valueOf(conflict.getMessage()), conflict.current());
+    }
+    if (cause instanceof AdminWriter.Taken taken) {
+      throw conflict(HttpStatus.CONFLICT, "identity_taken", String.valueOf(taken.getMessage()), taken.current());
+    }
+    if (cause instanceof AdminWriter.ConfirmationNeeded needed) {
+      AdminProblemException e =
+          conflict(HttpStatus.CONFLICT, "confirmation_needed", String.valueOf(needed.getMessage()), needed.preview().revision());
+      e.problem().setPreview(preview(needed.preview()));
+      throw e;
+    }
+    if (cause instanceof RuntimeException e) {
+      throw e;
+    }
+    throw new CompletionException(cause);
+  }
+
+  private static AdminProblemException conflict(HttpStatus status, String code, String detail, Revision current) {
+    AdminProblem problem = new AdminProblem(status.getReasonPhrase(), status.value(), code);
+    problem.setDetail(detail);
+    problem.setCurrentRevision(current.toString());
+    return new AdminProblemException(status, problem);
+  }
+
+  static AdminPreview preview(AdminWriter.Preview p) {
+    AdminWriter.Impact i = p.impact();
+    Impact impact =
+        new Impact(
+            i.needs().stream().map(n -> Impact.NeedsEnum.fromValue(n.name())).toList(), i.newAdmins(), i.lostAdmins(),
+            i.ownAdminLost(), i.disabled(), i.runningTerminals(), i.exposure(), i.exposureCapped());
+    return new AdminPreview(p.revision().toString(), p.changed(), impact);
+  }
+
+  private static AdminSaved saved(AdminWriter.Saved s) {
+    return new AdminSaved(s.revision().toString(), s.changed(), s.subject());
   }
 
   @Override
@@ -59,7 +251,9 @@ public class AdminControllers implements AdminApi {
             listing -> {
               PeopleList list =
                   new PeopleList(
-                      listing.revision().toString(), listing.people().stream().map(AdminControllers::person).toList());
+                      listing.revision().toString(), readOnly,
+                      listing.roles().stream().map(AdminControllers::role).toList(),
+                      listing.people().stream().map(AdminControllers::person).toList());
               if (listing.recoveryIdentity() != null) {
                 list.setRecoveryAdmin(new RecoveryAdmin(listing.recoveryIdentity(), listing.recoveryStored()));
               }
@@ -81,10 +275,27 @@ public class AdminControllers implements AdminApi {
 
   static PersonAccess access(People.Details details) {
     EffectiveAccess.Details access = details.access();
-    return new PersonAccess(
-        details.revision().toString(), person(access.person()),
-        access.launches().stream().map(AdminControllers::launch).toList(),
-        access.recordings().stream().map(AdminControllers::recordings).toList());
+    PersonAccess result =
+        new PersonAccess(
+            details.revision().toString(), person(access.person()),
+            access.launches().stream().map(AdminControllers::launch).toList(),
+            access.recordings().stream().map(AdminControllers::recordings).toList());
+    People.LastChange last = details.lastChange();
+    if (last != null) {
+      LastChange change =
+          new LastChange(
+              last.revision().toString(), LastChange.SourceEnum.fromValue(last.source().name()),
+              last.at().atOffset(ZoneOffset.UTC));
+      change.setBy(last.by());
+      result.setLastChange(change);
+    }
+    return result;
+  }
+
+  private static RoleChoice role(People.RoleChoice r) {
+    RoleChoice role = new RoleChoice(r.id(), r.admin(), r.manageTerminals());
+    role.setDescription(r.description());
+    return role;
   }
 
   private static Person person(EffectiveAccess.Person p) {

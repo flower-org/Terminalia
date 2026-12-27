@@ -1,5 +1,6 @@
 package com.terminalia.db;
 
+import com.terminalia.tool.ImportFile;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlClient;
@@ -11,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -35,6 +37,15 @@ public final class Configuration {
     @Override
     public String toString() {
       return number + "-" + id;
+    }
+
+    /** As {@link #toString} writes it; empty if it isn't. */
+    public static Optional<Revision> parse(String text) {
+      if (!ImportFile.REVISION.matcher(text).matches()) {
+        return Optional.empty();
+      }
+      int dash = text.indexOf('-');
+      return Optional.of(new Revision(Long.parseLong(text.substring(0, dash)), text.substring(dash + 1)));
     }
   }
 
