@@ -200,6 +200,73 @@ async function editBob(page) {
   return form;
 }
 
+/** A role, as GET /admin/roles has it. */
+const roleOf = (id, more) => ({ id, admin: false, manageTerminals: false, members: [], settings: [], ...more });
+const memberOf = ({ id, certIdentity, displayName }) => ({ id, certIdentity, displayName, signsIn: true });
+const VERIFY = { kind: 'TOOL', id: 'verify', zone: 'general', name: 'Verify', retired: false };
+const OLD = { kind: 'TOOL', id: 'old', zone: 'general', name: 'Old', retired: true };
+const REPORTING = { parameter: 'database', hidden: false, values: ['reporting'] };
+const ROLE_LIST = {
+  revision: '13-87ec6580', readOnly: false,
+  items: [
+    roleOf('staff', {
+      description: 'Everyone here', manageTerminals: true, members: [memberOf(ALICE)],
+      settings: [
+        { scope: GENERAL, retired: false, launch: 'ALLOW', own: 'DOWNLOAD' },
+        { scope: VERIFY, retired: false, launch: 'ALLOW', limits: [REPORTING, { parameter: 'token', hidden: true }] },
+        { scope: OLD, retired: true, launch: 'NONE', others: 'NONE' },
+      ],
+    }),
+    roleOf('support', { members: [memberOf(BOB)] }),
+    roleOf('admins', { admin: true }),
+  ],
+};
+/** What removing support takes away, as a preview has it. */
+const REMOVAL = {
+  needs: ['REMOVAL'],
+  removal: {
+    role: 'support', members: [memberOf(BOB), memberOf(ALICE)],
+    settings: [{ scope: GENERAL, retired: false, launch: 'ALLOW' }, { scope: OLD, retired: true, launch: 'NONE' }],
+    losses: [
+      {
+        member: memberOf(BOB), otherRoles: ['staff'], admin: false, manageTerminals: false,
+        launches: [
+          { tool: VERIFY, zone: { id: 'general', name: 'General' }, all: false, remaining: [{ role: 'staff', outcome: 'ALLOWED', scope: GENERAL, limits: [REPORTING] }] },
+          { tool: { ...VERIFY, id: 'purge', name: 'Purge' }, zone: { id: 'general', name: 'General' }, all: true, remaining: [] },
+        ],
+        recordings: [
+          { scope: GENERAL, zone: { id: 'general', name: 'General' }, ownBefore: 'DOWNLOAD', ownAfter: 'REPLAY', othersBefore: 'REPLAY', othersAfter: 'NONE' },
+          { scope: VERIFY, zone: { id: 'general', name: 'General' }, system: { id: 'b5', name: 'Recovery' }, ownBefore: 'DOWNLOAD', ownAfter: 'REPLAY', othersBefore: 'NONE', othersAfter: 'NONE' },
+        ],
+      },
+      { member: memberOf(ALICE), otherRoles: ['staff'], admin: false, manageTerminals: false, launches: [], recordings: [] },
+    ],
+  },
+};
+
+async function openRoles(page, listed = ROLE_LIST) {
+  await openAdmin(page);
+  document.querySelector('nav.tabs [data-tab=roles]').click();
+  (await page.request('GET', '/admin/roles', true)).answer(200, listed);
+  await page.until('the roles', () => document.querySelectorAll('#roles > li').length);
+}
+
+const roleItem = (id) => [...document.querySelectorAll('#roles > li')].find((li) => li.querySelector('strong').textContent === id);
+const roleButton = (id, text) => [...roleItem(id).querySelectorAll('.row button')].find((b) => b.textContent === text);
+const roleForm = (id) => roleItem(id).querySelector('form.editor');
+
+/** Opens a role's editor, and answers its first preview, of no change. */
+async function editRole(page, id) {
+  await openRoles(page);
+  roleButton(id, 'Edit').click();
+  const first = await page.request('POST', `/admin/roles/${id}/preview`);
+  page.equal(first.text, '{"revision":"13-87ec6580"}');
+  first.answer(200, previewOf({}, { changed: false }));
+  const form = roleForm(id);
+  await page.until('nothing to save', () => form.textContent.includes('Nothing to save'));
+  return form;
+}
+
 export const prepare = {
   'player: plays the file chosen on the start page'() {
     window.opener = { openedFiles: new Map([['', { file: new File([asciicast(RECORDED)], 'chosen.cast') }]]) };
@@ -2005,6 +2072,259 @@ export const checks = {
     // Its preview on the way still counts
     pending.answer(200, previewOf({}));
     await page.until('Alice can be saved', () => !saveButton(alice).disabled);
+  },
+
+  async 'admin: lists roles with members and permissions, marks what is retired, and shows no sensitive values'(page) {
+    await openRoles(page);
+    page.equal(document.getElementById('people-page').hidden, true);
+    page.equal(document.getElementById('roles-editable').hidden, false);
+    const staff = roleItem('staff').textContent;
+    page.equal(staff.includes('Everyone here'), true);
+    page.equal(staff.includes('manages all terminals · Members: Alice (alice@example.com)'), true);
+    page.equal(staff.includes('Zone General: launch: allow; own recordings: replay and download'), true);
+    page.equal(staff.includes('Tool Verify: launch: allow, limited to database = reporting; token: limited, not shown'), true);
+    page.equal(staff.includes("Tool Old (retired): launch: none, overriding what's inherited; others' recordings: none. Retired: its launch setting does nothing now, but its settings for recordings still count for those made earlier"), true);
+    page.equal(staff.includes('does nothing.'), false);
+    page.equal(roleItem('support').textContent.includes('No permissions of its own'), true);
+    page.equal(roleItem('admins').textContent.includes('admin · No members'), true);
+  },
+
+  async 'admin: read-only shows no way to change roles'(page) {
+    await openRoles(page, { ...ROLE_LIST, readOnly: true });
+    page.equal(document.getElementById('roles-read-only').hidden, false);
+    page.equal(document.getElementById('add-role').hidden, true);
+    page.equal(roleButton('staff', 'Edit').hidden, true);
+    page.equal(roleButton('staff', 'Remove').hidden, true);
+  },
+
+  async 'admin: a 403 for roles clears both pages'(page) {
+    await openAdmin(page);
+    document.querySelector('nav.tabs [data-tab=roles]').click();
+    (await page.request('GET', '/admin/roles')).answer(403, { title: 'Forbidden', status: 403, code: 'denied', detail: 'Only admins may do this' });
+    await page.until('the refusal', () => !document.getElementById('error').hidden);
+    page.equal(document.getElementById('roles-page').hidden, true);
+    page.equal(document.getElementById('people-page').hidden, true);
+    page.equal(document.body.textContent.includes('alice@example.com'), false);
+  },
+
+  async 'admin: adds a role, and confirms that it makes admins'(page) {
+    await openRoles(page);
+    document.getElementById('add-role').click();
+    const form = document.querySelector('#new-role form.editor');
+    const [id, description] = form.querySelectorAll('input[type=text]');
+    type(id, 'auditors');
+    type(description, 'Reads casts');
+    const plain = await page.request('POST', '/admin/roles/preview');
+    page.equal(plain.text, '{"revision":"13-87ec6580","id":"auditors","description":"Reads casts","admin":false,"manageTerminals":false}');
+    plain.answer(200, previewOf({}));
+    await page.until('it can be added', () => !saveButton(form).disabled);
+    tick(form.querySelector('input[data-flag=admin]'));
+    page.equal(saveButton(form).disabled, true);
+    (await page.request('POST', '/admin/roles/preview')).answer(200, previewOf({ needs: ['ADMIN'], newAdmins: ['carol@example.com'] }));
+    await page.until('the question', () => boxFor(form, 'admin'));
+    page.equal(form.textContent.includes('carol@example.com will be an admin'), true);
+    page.equal(saveButton(form).disabled, true);
+    tick(boxFor(form, 'admin'));
+    saveButton(form).click();
+    const added = await page.request('POST', '/admin/roles', true);
+    page.equal(added.text, '{"revision":"13-87ec6580","id":"auditors","description":"Reads casts","admin":true,"manageTerminals":false,"confirmed":{"admin":true,"disable":false,"recordings":0}}');
+    added.answer(200, { revision: '14-0f0f', changed: true, id: 'auditors' });
+    (await page.request('GET', '/admin/roles', true)).answer(200, { ...ROLE_LIST, revision: '14-0f0f', items: [...ROLE_LIST.items, roleOf('auditors', { admin: true })] });
+    await page.until('the new role', () => roleItem('auditors'));
+    page.equal(document.querySelector('#new-role form'), null);
+  },
+
+  async 'admin: someone added the same role first'(page) {
+    await openRoles(page);
+    document.getElementById('add-role').click();
+    const form = document.querySelector('#new-role form.editor');
+    type(form.querySelector('input[type=text]'), 'support');
+    (await page.request('POST', '/admin/roles/preview')).answer(409, conflict('role_taken', { currentRevision: '14-0f0f' }));
+    await page.until('the refusal', () => !form.querySelector('p.error').hidden);
+    page.equal(form.querySelector('p.error').textContent, 'There is a role with this id already. Find it in the list.');
+    page.equal(saveButton(form).disabled, true);
+    type(form.querySelector('input[type=text]'), 'support2');
+    page.equal((await page.request('POST', '/admin/roles/preview')).body.revision, '14-0f0f');
+  },
+
+  async 'admin: managing all terminals is shown, also for yourself, and not asked'(page) {
+    const form = await editRole(page, 'support');
+    tick(form.querySelector('input[data-flag=manageTerminals]'));
+    const asked = await page.request('POST', '/admin/roles/support/preview');
+    page.equal(asked.text, '{"revision":"13-87ec6580","manageTerminals":true}');
+    asked.answer(200, previewOf({ gainedManage: ['alice@example.com', 'Bob@Example.com'], you: 'alice@example.com' }));
+    await page.until('what it does', () => form.textContent.includes('will manage all terminals'));
+    page.equal(form.textContent.includes("alice@example.com (you), Bob@Example.com will manage all terminals: see and end everyone's."), true);
+    page.equal(form.querySelectorAll('input[data-confirm]').length, 0);
+    page.equal(saveButton(form).disabled, false);
+  },
+
+  async 'admin: what is changed back in a role is not a change, and only the latest preview counts'(page) {
+    const form = await editRole(page, 'staff');
+    const description = form.querySelector('input[type=text]');
+    const admin = form.querySelector('input[data-flag=admin]');
+    type(description, 'Others');
+    const old = await page.request('POST', '/admin/roles/staff/preview');
+    type(description, 'Everyone here');
+    tick(admin);
+    tick(admin, false);
+    old.answer(200, previewOf({}));
+    const latest = await page.request('POST', '/admin/roles/staff/preview');
+    page.equal(latest.text, '{"revision":"13-87ec6580"}');
+    await page.sleep(50);
+    page.equal(saveButton(form).disabled, true);
+    latest.answer(200, previewOf({}, { changed: false }));
+    await page.until('nothing to save', () => form.textContent.includes('Nothing to save'));
+    page.equal(saveButton(form).disabled, true);
+  },
+
+  async 'admin: nothing in a role can be changed while it is saved'(page) {
+    const form = await editRole(page, 'staff');
+    const description = form.querySelector('input[type=text]');
+    type(description, 'Others');
+    (await page.request('POST', '/admin/roles/staff/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    const saving = await page.request('PUT', '/admin/roles/staff');
+    for (const control of [description, form.querySelector('input[data-flag=admin]'), saveButton(form)]) page.equal(control.matches(':disabled'), true);
+    saving.answer(400, { title: 'Bad Request', status: 400, code: 'invalid_change', detail: 'the description has more than 255 characters' });
+    await page.until('the refusal', () => !form.querySelector('p.error').hidden);
+    page.equal(description.matches(':disabled'), false);
+    page.equal(description.value, 'Others');
+    page.equal(saveButton(form).disabled, true);
+  },
+
+  async 'admin: after a change of the same role, what was typed stays, beside what it is now'(page) {
+    const form = await editRole(page, 'staff');
+    type(form.querySelector('input[type=text]'), 'Others');
+    (await page.request('POST', '/admin/roles/staff/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('PUT', '/admin/roles/staff')).answer(409, conflict('revision_conflict', { currentRevision: '14-0f0f' }));
+    const changed = ROLE_LIST.items.map((r) => (r.id === 'staff' ? { ...r, admin: true } : r));
+    (await page.request('GET', '/admin/roles', true)).answer(200, { ...ROLE_LIST, revision: '14-0f0f', items: changed });
+    const again = await page.request('POST', '/admin/roles/staff/preview');
+    // Only the description was changed here: it's an admin role now, and stays so
+    page.equal(again.text, '{"revision":"14-0f0f","description":"Others"}');
+    again.answer(200, previewOf({}, { revision: '14-0f0f' }));
+    await page.until('it can be saved again', () => !saveButton(form).disabled);
+    page.equal(form.querySelector('p.error').textContent.includes('Someone else changed staff meanwhile. Now: "Everyone here", admin, manages all terminals.'), true);
+    page.equal(form.querySelector('input[data-flag=admin]').checked, true);
+    page.equal(form.querySelector('input[type=text]').value, 'Others');
+    page.equal(page.waiting('PUT', '/admin/roles/staff'), false);
+  },
+
+  async 'admin: a role removed meanwhile can not be saved'(page) {
+    const form = await editRole(page, 'support');
+    type(form.querySelector('input[type=text]'), 'Helpdesk');
+    (await page.request('POST', '/admin/roles/support/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('PUT', '/admin/roles/support')).answer(409, conflict('revision_conflict', { currentRevision: '14-0f0f' }));
+    (await page.request('GET', '/admin/roles', true)).answer(200, { ...ROLE_LIST, revision: '14-0f0f', items: ROLE_LIST.items.filter((r) => r.id !== 'support') });
+    await page.until('the notice', () => form.querySelector('p.error').textContent.includes('Someone else removed the role support meanwhile'));
+    await page.sleep(400);
+    page.equal(page.waiting('POST', '/admin/roles/support/preview'), false);
+    page.equal(saveButton(form).disabled, true);
+  },
+
+  async 'admin: removing a role lists what goes and what each member loses, and has to be confirmed'(page) {
+    await openRoles(page);
+    roleButton('support', 'Remove').click();
+    const form = roleForm('support');
+    const asked = await page.request('POST', '/admin/roles/support/deletion/preview');
+    page.equal(asked.text, '{"revision":"13-87ec6580"}');
+    asked.answer(200, previewOf(REMOVAL));
+    await page.until('the question', () => boxFor(form, 'removal'));
+    const text = form.textContent;
+    page.equal(text.includes("Remove support, with its 2 memberships and 2 permissions, 1 of them for what's retired. Adding support again gives none of them back."), true);
+    page.equal(text.includes('Bob (Bob@Example.com)'), true);
+    page.equal(text.includes('Tool Old (retired): launch: none'), true);
+    page.equal(text.includes("Verify (General): this role allowed it without limits. What's left may allow less: only through staff, limited to database = reporting."), true);
+    page.equal(text.includes('Can no longer launch Purge (General).'), true);
+    page.equal(text.includes("Recordings of zone General, of its tools without an exception: their own replay and download → replay; others' replay → none."), true);
+    page.equal(text.includes('Recordings of tool Verify launched in General / Recovery: their own replay and download → replay.'), true);
+    page.equal(text.includes('Alice (alice@example.com), you'), true);
+    page.equal(text.includes('Loses nothing: their other roles give all of it.'), true);
+    page.equal(text.includes('dummy'), false);
+    page.equal(saveButton(form).disabled, true);
+    tick(boxFor(form, 'removal'));
+    page.equal(saveButton(form).disabled, false);
+    saveButton(form).click();
+    const removed = await page.request('POST', '/admin/roles/support/deletion', true);
+    page.equal(removed.text, '{"revision":"13-87ec6580","confirmed":{"admin":false,"disable":false,"recordings":0,"removal":true}}');
+    removed.answer(200, { revision: '14-0f0f', changed: true, id: 'support' });
+    (await page.request('GET', '/admin/roles', true)).answer(200, { ...ROLE_LIST, revision: '14-0f0f', items: ROLE_LIST.items.filter((r) => r.id !== 'support') });
+    await page.until('it is gone', () => !roleItem('support'));
+  },
+
+  async 'admin: removing a role that makes you an admin is warned of'(page) {
+    await openRoles(page);
+    roleButton('admins', 'Remove').click();
+    const form = roleForm('admins');
+    (await page.request('POST', '/admin/roles/admins/deletion/preview')).answer(200, previewOf({
+      needs: ['REMOVAL'], lostAdmins: ['alice@example.com'], ownAdminLost: true, you: 'alice@example.com',
+      removal: { role: 'admins', members: [], settings: [], losses: [] },
+    }));
+    await page.until('the warning', () => form.textContent.includes('You are taking away your own admin rights'));
+    page.equal(form.querySelectorAll('input[data-confirm]').length, 1);
+  },
+
+  async 'admin: taking away your own admin rights also names the others who lose them'(page) {
+    const form = await editRole(page, 'admins');
+    tick(form.querySelector('input[data-flag=admin]'), false);
+    (await page.request('POST', '/admin/roles/admins/preview')).answer(200, previewOf({
+      lostAdmins: ['alice@example.com', 'Bob@Example.com'], ownAdminLost: true, you: 'alice@example.com',
+    }));
+    await page.until('the warning', () => form.textContent.includes('You are taking away your own admin rights'));
+    page.equal(form.textContent.includes('Bob@Example.com will no longer be an admin either.'), true);
+    page.equal(form.textContent.includes('alice@example.com will no longer'), false);
+    // Without you among them, as before
+    tick(form.querySelector('input[data-flag=manageTerminals]'));
+    (await page.request('POST', '/admin/roles/admins/preview')).answer(200, previewOf({ lostAdmins: ['Bob@Example.com'] }));
+    await page.until('the others', () => form.textContent.includes('Bob@Example.com will no longer be an admin.'));
+    page.equal(form.textContent.includes('your own admin rights'), false);
+  },
+
+  async 'admin: a role entry edits at the revision it was shown at, and other forms stay open'(page) {
+    const support = await editRole(page, 'support');
+    const old = roleButton('support', 'Edit');
+    type(support.querySelector('input[type=text]'), 'Helpdesk');
+    await page.request('POST', '/admin/roles/support/preview');
+    roleButton('staff', 'Edit').click();
+    (await page.request('POST', '/admin/roles/staff/preview')).answer(200, previewOf({}, { changed: false }));
+    const staff = roleForm('staff');
+    type(staff.querySelector('input[type=text]'), 'Others');
+    (await page.request('POST', '/admin/roles/staff/preview')).answer(200, previewOf({}));
+    await page.until('staff can be saved', () => !saveButton(staff).disabled);
+    saveButton(staff).click();
+    (await page.request('PUT', '/admin/roles/staff')).answer(200, { revision: '14-0f0f', changed: true, id: 'staff' });
+    const renamed = ROLE_LIST.items.map((r) => (r.id === 'staff' ? { ...r, description: 'Others' } : r));
+    (await page.request('GET', '/admin/roles', true)).answer(200, { ...ROLE_LIST, revision: '14-0f0f', items: renamed });
+    await page.until('the list again', () => roleItem('staff').textContent.includes('Others'));
+    page.equal(roleForm('support'), support);
+    page.equal(support.querySelector('input[type=text]').value, 'Helpdesk');
+    [...support.querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+    old.click();
+    page.equal((await page.request('POST', '/admin/roles/support/preview')).text, '{"revision":"13-87ec6580"}');
+    roleButton('support', 'Edit').click();
+  },
+
+  async 'admin: an editor open on People stays, with what was typed, while Roles is shown'(page) {
+    const form = await editBob(page);
+    type(form.querySelector('input[type=text]'), 'Robert');
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({}));
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    document.querySelector('nav.tabs [data-tab=roles]').click();
+    (await page.request('GET', '/admin/roles', true)).answer(200, ROLE_LIST);
+    await page.until('the roles', () => roleItem('staff'));
+    page.equal(document.getElementById('people-page').hidden, true);
+    document.querySelector('nav.tabs [data-tab=people]').click();
+    (await page.request('GET', '/admin/people', true)).answer(200, PEOPLE);
+    await page.until('the people', () => !document.getElementById('people-page').hidden);
+    page.equal(editorOf('Bob'), form);
+    page.equal(form.querySelector('input[type=text]').value, 'Robert');
+    page.equal(saveButton(form).disabled, false);
   },
 
   async 'player: can be saved, and then plays files by itself'(page) {

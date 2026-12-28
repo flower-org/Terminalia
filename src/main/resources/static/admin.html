@@ -16,7 +16,8 @@
     <span id="user" class="soft"></span>
   </header>
   <nav class="tabs" aria-label="Admin">
-    <button type="button" aria-selected="true">People</button>
+    <button type="button" data-tab="people" aria-selected="true">People</button>
+    <button type="button" data-tab="roles" aria-selected="false">Roles</button>
   </nav>
   <p id="error" class="error" role="alert" hidden></p>
   <div id="people-page" hidden>
@@ -29,6 +30,16 @@
     </div>
     <div id="new-person"></div>
     <ul id="people" class="list"></ul>
+  </div>
+  <div id="roles-page" hidden>
+    <p id="roles-read-only" class="soft" hidden><strong>Read-only · Change configuration by import</strong></p>
+    <p id="roles-editable" class="soft" hidden>Who has each role, and what it allows. Add roles, change their descriptions and whether they make admins or manage all terminals, or remove them, here. What they allow still changes by import.</p>
+    <div class="title">
+      <h2>Roles</h2>
+      <button id="add-role" type="button" hidden>+ Role</button>
+    </div>
+    <div id="new-role"></div>
+    <ul id="roles" class="list"></ul>
   </div>
 </main>
 </body>

@@ -14,9 +14,22 @@ import com.terminalia.db.AdminWriter;
 import com.terminalia.db.Audit;
 import com.terminalia.db.Configuration.Revision;
 import com.terminalia.db.PersonEdit;
+import com.terminalia.db.RoleEdit;
+import com.terminalia.db.RoleRemoval;
+import com.terminalia.db.RoleView;
+import com.terminalia.api.model.LostLaunch;
+import com.terminalia.api.model.LostRecordings;
+import com.terminalia.api.model.MemberLoss;
+import com.terminalia.api.model.RoleChange;
+import com.terminalia.api.model.RoleDetails;
+import com.terminalia.api.model.RoleList;
+import com.terminalia.api.model.RoleMember;
+import com.terminalia.api.model.RoleRemovalImpact;
+import com.terminalia.api.model.RoleSetting;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.ZoneOffset;
 import java.util.concurrent.CompletionException;
+import java.util.function.Supplier;
 import org.springframework.http.HttpStatus;
 import com.terminalia.api.model.LaunchAccess;
 import com.terminalia.api.model.LaunchOutcome;
@@ -102,7 +115,11 @@ public class AdminControllers implements AdminApi {
   }
 
   private static Revision revision(PersonChange change) {
-    return Revision.parse(change.getRevision())
+    return revision(change.getRevision());
+  }
+
+  private static Revision revision(String revision) {
+    return Revision.parse(revision)
         .orElseThrow(
             () ->
                 ApiException.invalidParameters(
@@ -110,12 +127,15 @@ public class AdminControllers implements AdminApi {
   }
 
   private static AdminWriter.Confirmed confirmed(PersonChange change) {
-    Confirmed c = change.getConfirmed();
+    return confirmed(change.getConfirmed());
+  }
+
+  private static AdminWriter.Confirmed confirmed(@Nullable Confirmed c) {
     return c == null
         ? AdminWriter.Confirmed.NOTHING
         : new AdminWriter.Confirmed(
             Boolean.TRUE.equals(c.getAdmin()), Boolean.TRUE.equals(c.getDisable()),
-            Math.max(0, Objects.requireNonNullElse(c.getRecordings(), 0)));
+            Math.max(0, Objects.requireNonNullElse(c.getRecordings(), 0)), Boolean.TRUE.equals(c.getRemoval()));
   }
 
   private static PersonEdit change(String userId, PersonChange change) {
@@ -178,6 +198,75 @@ public class AdminControllers implements AdminApi {
             });
   }
 
+  private static RoleEdit roleChange(String roleId, RoleChange change) {
+    if (change.getId() != null && !change.getId().equals(roleId)) {
+      throw ApiException.invalidParameters(
+          List.of(new ApiException.Field("id", "can't be changed: add a role with the new one instead")));
+    }
+    return RoleEdit.change(roleId, change.getDescription(), change.getManageTerminals(), change.getAdmin());
+  }
+
+  private static RoleEdit roleAdd(RoleChange change) {
+    return RoleEdit.add(
+        Objects.requireNonNullElse(change.getId(), ""), change.getDescription(), change.getManageTerminals(),
+        change.getAdmin());
+  }
+
+  /** Who may save is checked first, before anything of the change: {@code edit} may refuse it as invalid. */
+  private CompletableFuture<ResponseEntity<AdminPreview>> previewed(
+      String revision, Supplier<AdminWriter.Edit> edit) {
+    AdminWriter.Caller caller = writer(null);
+    return writer.preview(caller, revision(revision), edit.get())
+        .handle(
+            (preview, error) -> {
+              refused(error, null);
+              return ResponseEntity.ok(preview(Objects.requireNonNull(preview)));
+            });
+  }
+
+  private CompletableFuture<ResponseEntity<AdminSaved>> saved(
+      String save, String revision, Supplier<AdminWriter.Edit> edit, @Nullable Confirmed confirmed) {
+    AdminWriter.Caller caller = writer(save);
+    return writer.save(caller, revision(revision), edit.get(), confirmed(confirmed))
+        .handle(
+            (saved, error) -> {
+              refused(error, new Refusal(caller, save));
+              return ResponseEntity.ok(saved(Objects.requireNonNull(saved)));
+            });
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewRole(RoleChange change) {
+    return previewed(change.getRevision(), () -> roleAdd(change));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewRoleChange(String roleId, RoleChange change) {
+    return previewed(change.getRevision(), () -> roleChange(roleId, change));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewRoleRemoval(
+      String roleId, com.terminalia.api.model.RoleRemoval removal) {
+    return previewed(removal.getRevision(), () -> new RoleRemoval(roleId));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> addRole(RoleChange change) {
+    return saved("Add role " + change.getId(), change.getRevision(), () -> roleAdd(change), change.getConfirmed());
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> changeRole(String roleId, RoleChange change) {
+    return saved("Change role " + roleId, change.getRevision(), () -> roleChange(roleId, change), change.getConfirmed());
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> removeRole(
+      String roleId, com.terminalia.api.model.RoleRemoval removal) {
+    return saved("Remove role " + roleId, removal.getRevision(), () -> new RoleRemoval(roleId), removal.getConfirmed());
+  }
+
   /** Of a save, to log it if the writer finds the caller is no longer an admin. */
   private record Refusal(AdminWriter.Caller caller, String save) {}
 
@@ -210,6 +299,9 @@ public class AdminControllers implements AdminApi {
     if (cause instanceof AdminWriter.Taken taken) {
       throw conflict(HttpStatus.CONFLICT, "identity_taken", String.valueOf(taken.getMessage()), taken.current());
     }
+    if (cause instanceof AdminWriter.RoleTaken taken) {
+      throw conflict(HttpStatus.CONFLICT, "role_taken", String.valueOf(taken.getMessage()), taken.current());
+    }
     if (cause instanceof AdminWriter.ConfirmationNeeded needed) {
       AdminProblemException e =
           conflict(HttpStatus.CONFLICT, "confirmation_needed", String.valueOf(needed.getMessage()), needed.preview().revision());
@@ -234,8 +326,69 @@ public class AdminControllers implements AdminApi {
     Impact impact =
         new Impact(
             i.needs().stream().map(n -> Impact.NeedsEnum.fromValue(n.name())).toList(), i.newAdmins(), i.lostAdmins(),
-            i.ownAdminLost(), i.disabled(), i.runningTerminals(), i.exposure(), i.exposureCapped());
+            i.ownAdminLost(), i.disabled(), i.runningTerminals(), i.exposure(), i.exposureCapped(), i.gainedManage(),
+            i.lostManage());
+    if (!i.you().isEmpty()) {
+      impact.setYou(i.you());
+    }
+    RoleView.Removal removal = i.removal();
+    if (removal != null) {
+      impact.setRemoval(
+          new RoleRemovalImpact(
+              removal.role(), removal.members().stream().map(AdminControllers::member).toList(),
+              removal.settings().stream().map(AdminControllers::setting).toList(),
+              removal.losses().stream().map(AdminControllers::loss).toList()));
+    }
     return new AdminPreview(p.revision().toString(), p.changed(), impact);
+  }
+
+  private static RoleMember member(RoleView.Member m) {
+    return new RoleMember(m.id(), m.certIdentity(), m.displayName(), m.signsIn());
+  }
+
+  private static RoleSetting setting(RoleView.Setting s) {
+    RoleSetting setting = new RoleSetting(scope(s.scope()), s.retired());
+    if (s.launch() != null) {
+      setting.setLaunch(RoleSetting.LaunchEnum.fromValue(s.launch().name()));
+    }
+    setting.setLimits(limits(s.limits()));
+    setting.setOwn(s.own() == null ? null : level(s.own()));
+    setting.setOthers(s.others() == null ? null : level(s.others()));
+    setting.setProblem(s.problem());
+    return setting;
+  }
+
+  private static @Nullable List<ParameterLimit> limits(@Nullable List<EffectiveAccess.ShownLimit> limits) {
+    return limits == null ? null : limits.stream().map(AdminControllers::limit).toList();
+  }
+
+  private static MemberLoss loss(RoleView.Loss l) {
+    return new MemberLoss(
+        member(l.member()), l.otherRoles(), l.admin(), l.manageTerminals(),
+        l.launches().stream().map(AdminControllers::lostLaunch).toList(),
+        l.recordings().stream().map(AdminControllers::lostRecordings).toList());
+  }
+
+  private static LostLaunch lostLaunch(RoleView.LostLaunch l) {
+    LostLaunch launch =
+        new LostLaunch(
+            scope(l.tool()), new Place(l.path().zone(), l.path().zoneName()), l.all(),
+            l.remaining().stream().map(AdminControllers::source).toList());
+    launch.setSystem(system(l.path()));
+    launch.setLimits(limits(l.limits()));
+    return launch;
+  }
+
+  private static LostRecordings lostRecordings(RoleView.LostRecordings r) {
+    LostRecordings lost =
+        new LostRecordings(
+            scope(r.scope()), level(r.ownBefore()), level(r.ownAfter()), level(r.othersBefore()),
+            level(r.othersAfter()));
+    if (r.path() != null) {
+      lost.setZone(new Place(r.path().zone(), r.path().zoneName()));
+      lost.setSystem(system(r.path()));
+    }
+    return lost;
   }
 
   private static AdminSaved saved(AdminWriter.Saved s) {
@@ -259,6 +412,28 @@ public class AdminControllers implements AdminApi {
               }
               return ResponseEntity.ok(list);
             });
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<RoleList>> listRoles() {
+    requireAdmin();
+    return people
+        .roles()
+        .thenApply(
+            listing ->
+                ResponseEntity.ok(
+                    new RoleList(
+                        listing.revision().toString(), readOnly,
+                        listing.roles().stream().map(AdminControllers::role).toList())));
+  }
+
+  private static RoleDetails role(RoleView.Role r) {
+    RoleDetails role =
+        new RoleDetails(
+            r.id(), r.admin(), r.manageTerminals(), r.members().stream().map(AdminControllers::member).toList(),
+            r.settings().stream().map(AdminControllers::setting).toList());
+    role.setDescription(r.description());
+    return role;
   }
 
   @Override

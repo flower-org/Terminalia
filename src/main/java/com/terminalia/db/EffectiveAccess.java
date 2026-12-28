@@ -220,8 +220,8 @@ public final class EffectiveAccess {
     return Optional.of(new Launch(scope, path, allowed, own, problems, sources));
   }
 
-  /** Values only of parameters the tool has, and that aren't sensitive. */
-  private static @Nullable List<ShownLimit> shown(Tool tool, @Nullable Map<String, Limit> limits) {
+  /** Values only of parameters the tool has, and that aren't sensitive: none if its definition can't be read. */
+  static @Nullable List<ShownLimit> shown(@Nullable Tool tool, @Nullable Map<String, Limit> limits) {
     if (limits == null) {
       return null;
     }
@@ -229,7 +229,9 @@ public final class EffectiveAccess {
         .map(
             entry -> {
               Tool.Param param =
-                  tool.params().stream().filter(p -> p.name().equals(entry.getKey())).findFirst().orElse(null);
+                  tool == null
+                      ? null
+                      : tool.params().stream().filter(p -> p.name().equals(entry.getKey())).findFirst().orElse(null);
               Limit limit = entry.getValue();
               return param == null || param.sensitive()
                   ? new ShownLimit(entry.getKey(), true, null, null, null)

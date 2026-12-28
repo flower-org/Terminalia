@@ -16,6 +16,8 @@ import com.terminalia.db.Configuration;
 import com.terminalia.db.Database;
 import com.terminalia.db.Export;
 import com.terminalia.db.PersonEdit;
+import com.terminalia.db.RoleEdit;
+import com.terminalia.db.RoleRemoval;
 import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.Json;
 import com.terminalia.db.TerminalStore;
@@ -4759,6 +4761,346 @@ class GatewayIT {
 
   private static final String ADMIN_EDITED = "SELECT CONCAT(revision, '-', admin_edited) FROM configuration";
 
+  private static HttpResponse<String> roles(HttpClient client, String method, String path, String body) throws Exception {
+    return send(client, method, "/api/v1/admin/roles" + path, body, true);
+  }
+
+  private static final String ALLOWED_SAVE =
+      "SELECT COUNT(*) FROM audit_events WHERE event_type = 'CONFIGURE' AND outcome = 'ALLOWED' AND details = ?";
+
+  private static boolean managesTerminals(String userId) throws Exception {
+    return get(alice, "/admin/people/" + userId).get("person").get("manageTerminals").asBoolean();
+  }
+
+  @Test
+  void adminsChangeRolesInTheBrowser() throws Exception {
+    Database database = context.getBean(Database.class);
+    try {
+      importTools(tools);
+      String bobId = userId("bob@example.com");
+      String at = revisionNow();
+      String add = "{\"revision\":\"" + at + "\",\"id\":\"auditors\",\"description\":\"Reads casts\"}";
+      String change = "{\"revision\":\"" + at + "\",\"description\":\"Others\"}";
+      String remove = "{\"revision\":\"" + at + "\"}";
+
+      // Not by Bob, who learns nothing, not even whether the role or the revision is there. His saves are logged
+      List<String> before = configuration(database);
+      int denied = Integer.parseInt(deniedSaves(database));
+      assertEquals(403, status(bob, "/admin/roles"));
+      for (HttpResponse<String> refused :
+          List.of(
+              roles(bob, "POST", "", add), roles(bob, "PUT", "/staff", change), roles(bob, "POST", "/staff/deletion", remove),
+              roles(bob, "POST", "/preview", add), roles(bob, "POST", "/staff/preview", change),
+              roles(bob, "POST", "/nobody/deletion/preview", remove),
+              // Also a change that would be refused as invalid: whether it is, he isn't told
+              roles(bob, "PUT", "/staff", change.replace("{", "{\"id\":\"other\",")),
+              roles(bob, "POST", "/staff/preview", change.replace("{", "{\"id\":\"other\",")))) {
+        assertEquals(403, refused.statusCode(), refused.body());
+        assertFalse(refused.body().contains("evision"), refused.body());
+      }
+      await("Bob's saves are logged", () -> deniedSaves(database).equals(String.valueOf(denied + 4)));
+      assertEquals(before, configuration(database));
+      assertEquals(403, send(alice, "POST", "/api/v1/admin/roles", add, false).statusCode());
+
+      // Every role, with who has it and what it allows
+      JsonNode listed = get(alice, "/admin/roles");
+      assertEquals(at, listed.get("revision").asString());
+      JsonNode adminRole = null;
+      for (JsonNode role : listed.get("items")) {
+        if (role.get("id").asString().equals("admin")) {
+          adminRole = role;
+        }
+      }
+      assertTrue(adminRole != null && adminRole.get("manageTerminals").asBoolean(), listed.toString());
+      assertEquals("alice@example.com", adminRole.get("members").get(0).get("certIdentity").asString());
+      assertTrue(adminRole.get("settings").toString().contains("\"others\":\"DOWNLOAD\""), adminRole.toString());
+
+      JsonNode preview = body(roles(alice, "POST", "/preview", add), 200);
+      assertTrue(preview.get("changed").asBoolean());
+      assertEquals("[]", preview.get("impact").get("needs").toString());
+      assertEquals(before, configuration(database));
+      JsonNode added = body(roles(alice, "POST", "", add), 200);
+      assertEquals("auditors", added.get("id").asString());
+      String revision = added.get("revision").asString();
+      assertEquals(revision, revisionNow());
+      assertEquals(List.of("auditors Reads casts 0 0"),
+          strings("SELECT CONCAT(id, ' ', description, ' ', manage_terminals, ' ', admin) FROM roles WHERE id = 'auditors'"));
+      long number = Long.parseLong(revision.substring(0, revision.indexOf('-')));
+      assertEquals(List.of("ROLE auditors"),
+          strings("SELECT CONCAT(kind, ' ', item_id) FROM configuration_changes WHERE revision = ?", number));
+      assertEquals(List.of("1"), strings(ALLOWED_SAVE, "Added role auditors in the browser. Revision " + number));
+
+      // Another admin added it at the same time; the browser saw the old revision
+      before = configuration(database);
+      JsonNode taken = body(roles(alice, "POST", "", add.replace(at, revision)), 409);
+      assertEquals("role_taken", taken.get("code").asString());
+      assertEquals(revision, taken.get("currentRevision").asString());
+      assertEquals("revision_conflict", body(roles(alice, "PUT", "/auditors", change), 409).get("code").asString());
+      assertEquals("revision_conflict", body(roles(alice, "POST", "/auditors/deletion", remove), 409).get("code").asString());
+      String now = "{\"revision\":\"" + revision + "\"";
+      assertEquals("invalid_change", body(roles(alice, "POST", "", now + ",\"id\":\"Auditors!\"}"), 400).get("code").asString());
+      body(roles(alice, "PUT", "/auditors", now + ",\"id\":\"other\"}"), 400);
+      body(roles(alice, "PUT", "/auditors", now + ",\"description\":\"" + "x".repeat(256) + "\"}"), 400);
+      assertEquals(404, roles(alice, "PUT", "/nobody", now + ",\"description\":\"X\"}").statusCode());
+      assertEquals(404, roles(alice, "POST", "/nobody/deletion/preview", now + "}").statusCode());
+      assertEquals(404, roles(alice, "POST", "/nobody/deletion", now + ",\"confirmed\":{\"removal\":true}}").statusCode());
+      assertEquals(before, configuration(database));
+
+      // What's so already is saved as nothing
+      JsonNode unchanged = body(roles(alice, "PUT", "/auditors", now + ",\"description\":\"Reads casts\",\"admin\":false}"), 200);
+      assertFalse(unchanged.get("changed").asBoolean());
+      assertEquals(revision, unchanged.get("revision").asString());
+      assertEquals(before, configuration(database));
+
+      // Bob joins it. Managing all terminals is shown, also for him, and not asked about
+      revision = body(admin(alice, "PUT", "/" + bobId, now + ",\"roles\":[\"staff\",\"auditors\"]}"), 200).get("revision").asString();
+      now = "{\"revision\":\"" + revision + "\"";
+      JsonNode manage = body(roles(alice, "POST", "/auditors/preview", now + ",\"manageTerminals\":true}"), 200).get("impact");
+      assertEquals("[\"bob@example.com\"]", manage.get("gainedManage").toString());
+      assertEquals("[]", manage.get("needs").toString());
+      assertEquals("alice@example.com", manage.get("you").asString());
+      revision = body(roles(alice, "PUT", "/auditors", now + ",\"manageTerminals\":true}"), 200).get("revision").asString();
+      assertTrue(managesTerminals(bobId));
+      now = "{\"revision\":\"" + revision + "\"";
+
+      // Making it an admin role has to be confirmed
+      JsonNode needed = body(roles(alice, "PUT", "/auditors", now + ",\"admin\":true}"), 409);
+      assertEquals("confirmation_needed", needed.get("code").asString());
+      assertEquals("[\"bob@example.com\"]", needed.get("preview").get("impact").get("newAdmins").toString());
+      revision = body(roles(alice, "PUT", "/auditors", now + ",\"admin\":true,\"confirmed\":{\"admin\":true}}"), 200).get("revision").asString();
+      assertEquals(200, status(bob, "/admin/roles"));
+      now = "{\"revision\":\"" + revision + "\"";
+
+      // Removing it: what goes, and what Bob loses, which has to be confirmed by the server too
+      JsonNode removal = body(roles(alice, "POST", "/auditors/deletion/preview", now + "}"), 200).get("impact");
+      assertEquals("[\"REMOVAL\"]", removal.get("needs").toString());
+      assertEquals("[\"bob@example.com\"]", removal.get("lostAdmins").toString());
+      assertEquals("[\"bob@example.com\"]", removal.get("lostManage").toString());
+      JsonNode loss = removal.get("removal").get("losses").get(0);
+      assertEquals("bob@example.com", loss.get("member").get("certIdentity").asString());
+      assertEquals("[\"staff\"]", loss.get("otherRoles").toString());
+      assertTrue(loss.get("admin").asBoolean() && loss.get("manageTerminals").asBoolean(), loss.toString());
+      before = configuration(database);
+      for (String unconfirmed : List.of(now + "}", now + ",\"confirmed\":{\"admin\":true,\"disable\":true}}")) {
+        JsonNode refused = body(roles(alice, "POST", "/auditors/deletion", unconfirmed), 409);
+        assertEquals("confirmation_needed", refused.get("code").asString());
+        assertEquals("[\"REMOVAL\"]", refused.get("preview").get("impact").get("needs").toString());
+      }
+      assertEquals(before, configuration(database));
+      // Bob, still an admin, may remove it, and so his own admin rights
+      revision = body(roles(bob, "POST", "/auditors/deletion", now + ",\"confirmed\":{\"removal\":true}}"), 200).get("revision").asString();
+      assertEquals(403, status(bob, "/admin/roles"));
+      assertFalse(managesTerminals(bobId));
+      assertEquals(List.of(), strings("SELECT id FROM roles WHERE id = 'auditors'"));
+      assertEquals(List.of("staff"), strings("SELECT role_id FROM user_roles WHERE user_id = ?", bobId));
+      number = Long.parseLong(revision.substring(0, revision.indexOf('-')));
+      assertEquals(List.of("ROLE auditors", "USER " + bobId),
+          strings("SELECT CONCAT(kind, ' ', item_id) FROM configuration_changes WHERE revision = ? ORDER BY kind", number));
+      assertEquals(
+          List.of("1"),
+          strings(ALLOWED_SAVE, "Removed role auditors in the browser: 1 membership, 0 permissions. Revision " + number));
+    } finally {
+      forgetBrowserEdits();
+    }
+  }
+
+  /** A role with members, and settings also for a retired tool, which go with it. */
+  private static final String RETAINED =
+      """
+      roles:
+        admins: { admin: true }
+        support:
+          access:
+            - { zone: b, launch: allow, othersRecordings: replay }
+            - { tool: old, launch: none, othersRecordings: none }
+      users:
+        - { certIdentity: alice@example.com, displayName: Alice, roles: [admins] }
+        - { certIdentity: bob@example.com, displayName: Bob, roles: [support] }
+      zones:
+        b: { name: Production }
+      tools:
+        - { id: old, name: Old, zone: b, runAs: ops, executable: /bin/true, retired: true }
+      """;
+
+  private static List<String> roleRows(Database database) {
+    List<String> found = new ArrayList<>();
+    for (String sql :
+        List.of(
+            "SELECT GROUP_CONCAT(CONCAT(id, ':', COALESCE(description, ''), ':', manage_terminals, ':', admin) ORDER BY id) FROM roles",
+            "SELECT GROUP_CONCAT(CONCAT(role_id, ':', scope_id) ORDER BY role_id, scope_id) FROM role_permissions",
+            "SELECT GROUP_CONCAT(CONCAT(user_id, ':', role_id) ORDER BY user_id, role_id) FROM user_roles")) {
+      found.addAll(rows(database, sql));
+    }
+    return found;
+  }
+
+  private static CompletableFuture<AdminWriter.Saved> removeSupport(Database database, Configuration.Revision at) {
+    return new AdminWriter(database, null)
+        .save(caller(database, ALICE), at, new RoleRemoval("support"), new AdminWriter.Confirmed(false, false, 0, true));
+  }
+
+  /** The role, its memberships, its settings, the history and the audit entry go together, or nothing does. */
+  @Test
+  void aRoleRemovalThatCantBeAuditedRemovesNothing() throws Exception {
+    String name = "terminalia_role_unaudited_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    try (Database database = database(name)) {
+      database.prepare(true).join();
+      new ToolStore(database).replaceAll(ImportFile.parse(RETAINED)).join();
+      List<String> before = written(database);
+      List<String> rolesBefore = roleRows(database);
+      assertTrue(rolesBefore.get(1).contains("support:tool:old"), rolesBefore.toString());
+      Configuration.Revision at = state(database).revision();
+      rows(database, "RENAME TABLE audit_events TO audit_events_gone");
+      Throwable failed;
+      try {
+        failed = refusal(removeSupport(database, at));
+      } finally {
+        rows(database, "RENAME TABLE audit_events_gone TO audit_events");
+      }
+      assertTrue(String.valueOf(failed).contains("audit_events"), String.valueOf(failed));
+      assertEquals(before, written(database));
+      assertEquals(rolesBefore, roleRows(database));
+      assertFalse(state(database).adminEdited());
+      // Once it can be audited
+      removeSupport(database, at).join();
+      assertEquals(List.of("admins::0:1", "null", idIn(database, ALICE) + ":admins"), roleRows(database));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /** As README has them: what the gateway needs, and what saving in the Admin pages needs on top of that. */
+  private static void grantAsReadme(String database, String account, boolean admin) {
+    strings("GRANT SELECT ON " + database + ".* TO '" + account + "'@'%'");
+    for (String table : List.of("gateway_claims", "terminals", "recordings")) {
+      strings("GRANT INSERT, UPDATE, DELETE ON " + database + "." + table + " TO '" + account + "'@'%'");
+    }
+    for (String table : List.of("recording_storage", "audit_events")) {
+      strings("GRANT INSERT ON " + database + "." + table + " TO '" + account + "'@'%'");
+    }
+    if (admin) {
+      for (String table : List.of("users", "user_roles", "roles")) {
+        strings("GRANT INSERT, UPDATE, DELETE ON " + database + "." + table + " TO '" + account + "'@'%'");
+      }
+      strings("GRANT DELETE ON " + database + ".role_permissions TO '" + account + "'@'%'");
+      strings("GRANT UPDATE ON " + database + ".configuration TO '" + account + "'@'%'");
+      for (String table : List.of("configuration_revisions", "configuration_changes")) {
+        strings("GRANT INSERT ON " + database + "." + table + " TO '" + account + "'@'%'");
+      }
+    }
+  }
+
+  /** Every save in the Admin pages, with only the privileges README names for them. */
+  @Test
+  void theAdminPagesSaveWithThePrivilegesReadmeNames() throws Exception {
+    String suffix = String.valueOf(ProcessHandle.current().pid());
+    String name = "terminalia_grants_" + suffix;
+    String account = "terminalia_rw_" + suffix;
+    String password = "rw-" + UUID.randomUUID();
+    createDatabase(name);
+    boolean accountCreated = false;
+    try {
+      try (Database owner = database(name)) {
+        owner.prepare(true).join();
+        new ToolStore(owner).replaceAll(ImportFile.parse(RETAINED)).join();
+      }
+      try {
+        strings("CREATE USER '" + account + "'@'%' IDENTIFIED BY '" + password + "'");
+        accountCreated = true;
+      } catch (CompletionException e) {
+        assumeTrue(false, "The account may not create others: " + e.getCause());
+      }
+      grantAsReadme(name, account, true);
+      TerminaliaProperties.Database db = context.getBean(TerminaliaProperties.class).database();
+      try (Database database =
+          new Database(
+              new TerminaliaProperties.Database(db.hosts(), name, account, password, 1, false, false, db.responseTimeout()),
+              Runnable::run)) {
+        database.prepare(false).join();
+        AdminWriter writer = new AdminWriter(database, null);
+        AdminWriter.Caller alice = caller(database, ALICE);
+        AdminWriter.Confirmed all = new AdminWriter.Confirmed(true, true, Integer.MAX_VALUE, true);
+        writer.save(alice, state(database).revision(), PersonEdit.add("carol@example.com", null, null, List.of("support")), all).join();
+        writer.save(alice, state(database).revision(), PersonEdit.change(idIn(database, "bob@example.com"), "Rob", false, null), all).join();
+        writer.save(alice, state(database).revision(), RoleEdit.add("auditors", "Reads casts", true, false), all).join();
+        writer.save(alice, state(database).revision(), RoleEdit.change("auditors", "", false, true), all).join();
+        AdminWriter.Saved removed = writer.save(alice, state(database).revision(), new RoleRemoval("support"), all).join();
+        assertTrue(removed.changed());
+        assertEquals(List.of("admins::0:1,auditors::0:1", "null", idIn(database, ALICE) + ":admins"), roleRows(database));
+        assertEquals("Rob", bobsName(database));
+      }
+    } finally {
+      if (accountCreated) {
+        strings("DROP USER '" + account + "'@'%'");
+      }
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  private static CompletableFuture<AdminWriter.Saved> describeSupport(
+      Database database, Configuration.Revision at, String description) {
+    return new AdminWriter(database, ALICE)
+        .save(caller(database, ALICE), at, RoleEdit.change("support", description, null, null), AdminWriter.Confirmed.NOTHING);
+  }
+
+  private static String supportDescription(Database database) {
+    return rows(database, "SELECT description FROM roles WHERE id = 'support'").get(0);
+  }
+
+  /**
+   * As for people: once a role is saved in the browser, a file without a revision is never taken again, also after a
+   * versioned import and a restart. What's saved stays. A save against a revision an import has replaced is refused.
+   */
+  @Test
+  void aRoleSaveInTheBrowserEndsUnversionedImports() throws Exception {
+    String name = "terminalia_role_writers_" + ProcessHandle.current().pid();
+    String roleFile = "roles: { support: { description: First } }\n";
+    createDatabase(name);
+    try {
+      try (Database database = database(name)) {
+        database.prepare(true).join();
+        Configuration.Revision first =
+            new ToolStore(database).replaceAll(ImportFile.parse(roleFile + peopleYaml("Bob")).withAdmin(ALICE)).join().revision();
+        new ToolStore(database).replaceAll(ImportFile.parse(roleFile.replace("First", "Second") + peopleYaml("Bob")).withAdmin(ALICE)).join();
+        assertEquals("0", previewed(database, roleFile.replace("First", "Third") + peopleYaml("Bob"), ALICE, false).get(0));
+        // The import committed first: the browser saw the first revision
+        List<String> before = written(database);
+        assertInstanceOf(AdminWriter.Conflict.class, refusal(describeSupport(database, first, "Mine")));
+        assertEquals(before, written(database));
+        assertEquals("Second", supportDescription(database));
+
+        AdminWriter.Saved saved = describeSupport(database, state(database).revision(), "Mine").join();
+        assertTrue(saved.changed());
+        assertEquals("support", saved.subject());
+        assertEquals(new Configuration.State(saved.revision(), true), state(database));
+        // The third file isn't taken now, and what was saved stays
+        Throwable refused = refusal(new ToolStore(database).replaceAll(ImportFile.parse(roleFile.replace("First", "Third") + peopleYaml("Bob")).withAdmin(ALICE)));
+        assertTrue(String.valueOf(refused).contains("the file has no revision"), String.valueOf(refused));
+        assertEquals("Mine", supportDescription(database));
+
+        // After a versioned import, too
+        String current = Export.of(database).join();
+        assertTrue(current.contains("Mine"), current);
+        assertEquals("0", load(database, current.replace("displayName: Alice", "displayName: Alicia"), ALICE).get(0));
+        assertEquals("Mine", supportDescription(database));
+        describeSupport(database, state(database).revision(), "Ours").join();
+        assertNeedsRevision(database, "Robert");
+        assertEquals("Ours", supportDescription(database));
+      }
+      // And after a restart
+      try (Database database = database(name)) {
+        database.prepare(false).join();
+        assertTrue(state(database).adminEdited());
+        assertNeedsRevision(database, "Robert");
+        assertEquals("Ours", supportDescription(database));
+      }
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+
   /** Taking away what someone may launch leaves their terminals running. Disabling them ends those, once confirmed. */
   @Test
   void disablingSomeoneInTheBrowserEndsTheirTerminals() throws Exception {
@@ -4807,6 +5149,11 @@ class GatewayIT {
       new ToolStore(database).replaceAll(ImportFile.parse(tools).withAdmin(ALICE)).join();
       // Saved in the browser before it was read-only: that stays so
       rename(database, state(database).revision(), "bob@example.com", "Rob").join();
+      new AdminWriter(database, ALICE)
+          .save(
+              caller(database, ALICE), state(database).revision(), RoleEdit.change("staff", "Everyone", null, null),
+              AdminWriter.Confirmed.NOTHING)
+          .join();
       TerminaliaProperties.Database db = context.getBean(TerminaliaProperties.class).database();
       String user = db.user();
       String secret = db.password();
@@ -4817,14 +5164,7 @@ class GatewayIT {
         } catch (CompletionException e) {
           assumeTrue(false, "The account may not create others: " + e.getCause());
         }
-        // As README has it
-        strings("GRANT SELECT ON " + name + ".* TO '" + account + "'@'%'");
-        for (String table : List.of("gateway_claims", "terminals", "recordings")) {
-          strings("GRANT INSERT, UPDATE, DELETE ON " + name + "." + table + " TO '" + account + "'@'%'");
-        }
-        for (String table : List.of("recording_storage", "audit_events")) {
-          strings("GRANT INSERT ON " + name + "." + table + " TO '" + account + "'@'%'");
-        }
+        grantAsReadme(name, account, false);
         user = account;
         secret = password;
       }
@@ -4853,6 +5193,8 @@ class GatewayIT {
       assertTrue(people.get("readOnly").asBoolean());
       String bobId = idIn(database, "bob@example.com");
       assertEquals(200, send(there, alice, "GET", "/api/v1/admin/people/" + bobId, null, false).statusCode());
+      JsonNode listedRoles = body(send(there, alice, "GET", "/api/v1/admin/roles", null, false), 200);
+      assertTrue(listedRoles.get("readOnly").asBoolean());
       // Saving isn't, nor seeing what a save would do
       String revision = people.get("revision").asString();
       List<String> before = configuration(database);
@@ -4861,11 +5203,19 @@ class GatewayIT {
           List.of(
               send(there, alice, "PUT", "/api/v1/admin/people/" + bobId, rename, true),
               send(there, alice, "POST", "/api/v1/admin/people", "{\"revision\":\"" + revision + "\",\"certIdentity\":\"x@example.com\"}", true),
-              send(there, alice, "POST", "/api/v1/admin/people/" + bobId + "/preview", rename, true))) {
+              send(there, alice, "POST", "/api/v1/admin/people/" + bobId + "/preview", rename, true),
+              send(there, alice, "POST", "/api/v1/admin/roles", "{\"revision\":\"" + revision + "\",\"id\":\"auditors\"}", true),
+              send(there, alice, "PUT", "/api/v1/admin/roles/staff", "{\"revision\":\"" + revision + "\",\"description\":\"X\"}", true),
+              send(there, alice, "POST", "/api/v1/admin/roles/staff/deletion", "{\"revision\":\"" + revision + "\",\"confirmed\":{\"removal\":true}}", true),
+              send(there, alice, "POST", "/api/v1/admin/roles/preview", "{\"revision\":\"" + revision + "\",\"id\":\"auditors\"}", true),
+              send(there, alice, "POST", "/api/v1/admin/roles/staff/preview", "{\"revision\":\"" + revision + "\"}", true),
+              send(there, alice, "POST", "/api/v1/admin/roles/staff/deletion/preview", "{\"revision\":\"" + revision + "\"}", true),
+              send(there, alice, "PUT", "/api/v1/admin/roles/staff", "{\"revision\":\"" + revision + "\",\"id\":\"other\"}", true),
+              send(there, alice, "POST", "/api/v1/admin/roles/staff/preview", "{\"revision\":\"" + revision + "\",\"id\":\"other\"}", true))) {
         assertEquals(403, refused.statusCode(), refused.body());
         assertTrue(refused.body().contains("terminalia.admin.read-only"), refused.body());
       }
-      await("the refused saves are logged", () -> deniedSaves(database).equals("2"));
+      await("the refused saves are logged", () -> deniedSaves(database).equals("6"));
       assertEquals(before, configuration(database));
 
       // Terminals, and deleting recordings
@@ -4886,6 +5236,7 @@ class GatewayIT {
       String current = Export.of(database).join();
       assertEquals("0", load(database, current.replace("displayName: Rob", "displayName: Robert"), ALICE).get(0));
       assertEquals("Robert", bobsName(database));
+      assertEquals(List.of("Everyone"), rows(database, "SELECT description FROM roles WHERE id = 'staff'"));
       assertTrue(state(database).adminEdited());
     } finally {
       if (readOnly != null) {

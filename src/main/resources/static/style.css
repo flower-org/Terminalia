@@ -147,4 +147,9 @@ body.over #terminal > * { opacity: .65; }
 .editor legend { padding: 0 .3rem; color: var(--soft); }
 .impact { display: grid; gap: .4rem; }
 .impact p { margin: 0; }
-#new-person .editor { margin-left: 0; }
+#new-person .editor, #new-role .editor { margin-left: 0; }
+.role-settings { margin: .3rem 0 0 1.2rem; overflow-wrap: anywhere; }
+.settings { margin: .2rem 0; padding-left: 1.2rem; }
+.settings > li { margin: .15rem 0; }
+.editor h3 { font-size: 1em; margin: .75rem 0 .2rem; color: var(--accent); }
+.losses > li p { margin: .15rem 0; }

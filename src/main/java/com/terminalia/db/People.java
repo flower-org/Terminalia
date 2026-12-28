@@ -13,7 +13,7 @@ import java.util.concurrent.CompletionException;
 import java.util.function.BiFunction;
 import org.jspecify.annotations.Nullable;
 
-/** People and what they may do, for admins: as committed, with the revision it's of. Writes nothing. */
+/** People, roles and what they may do, for admins: as committed, with the revision it's of. Writes nothing. */
 public final class People {
   private final Database database;
   private final @Nullable String configuredAdmin;
@@ -60,6 +60,13 @@ public final class People {
                 snapshot.roles().values().stream()
                     .map(r -> new RoleChoice(r.id(), r.description(), r.admin() == 1, r.manageTerminals() == 1))
                     .toList()));
+  }
+
+  /** Every role, with who has it and what it allows, at one revision. */
+  public record RoleListing(Revision revision, List<RoleView.Role> roles) {}
+
+  public CompletableFuture<RoleListing> roles() {
+    return read((revision, snapshot) -> new RoleListing(revision, RoleView.roles(snapshot, configuredAdmin)));
   }
 
   /** Empty if there's nobody with that id. */

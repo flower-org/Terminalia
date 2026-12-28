@@ -331,6 +331,18 @@ public record ImportFile(
     return length(name) > MAX_NAME ? "has more than " + MAX_NAME + " characters" : null;
   }
 
+  /** What's wrong with the id of a role, or null: as the import checks it. */
+  public static @Nullable String roleIdProblem(String id) {
+    return ID.matcher(id).matches()
+        ? null
+        : "isn't valid: it's up to 64 lowercase letters, digits and dashes, and doesn't start with a dash";
+  }
+
+  /** What's wrong with a role's description, or null: the database has room for no more. */
+  public static @Nullable String descriptionProblem(String description) {
+    return length(description) > MAX_NAME ? "has more than " + MAX_NAME + " characters" : null;
+  }
+
   /** What a user is called who has no name. */
   public static String nameOf(String identity) {
     return length(identity) <= MAX_NAME

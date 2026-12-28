@@ -37,7 +37,7 @@ public final class AdminWriter {
   /** Who saves: their user, and how the audit log names them. */
   public record Caller(String userId, Audit.Actor actor) {}
 
-  /** One change in the browser: of a person, for now. */
+  /** One change in the browser: of a person, or a role. */
   public interface Edit {
     /**
      * The configuration with this change. Fails with {@link Invalid} if it can't be made, or {@link NotFound} if what it
@@ -53,6 +53,21 @@ public final class AdminWriter {
 
     /** The ID of what this changes, after it: of the user, for instance. */
     String subject(Snapshot after);
+
+    /** Whether it removes a role, which has to be confirmed with what that takes away. */
+    default boolean removesRole() {
+      return false;
+    }
+
+    /**
+     * If it removes a role, what that takes away.
+     *
+     * @param launchPaths each tool and where it was launched, as in its recordings, as {@link TerminalStore#launchPaths}
+     */
+    default RoleView.@Nullable Removal removal(
+        Snapshot before, Snapshot after, @Nullable String configuredAdmin, Set<List<String>> launchPaths) {
+      return null;
+    }
   }
 
   /** What has to be confirmed before a change is saved. */
@@ -62,7 +77,9 @@ public final class AdminWriter {
     /** Someone is disabled, which ends their terminals. */
     DISABLE,
     /** Someone may replay or download others' recordings they couldn't before. */
-    RECORDINGS
+    RECORDINGS,
+    /** A role is removed, with its memberships and all its settings. */
+    REMOVAL
   }
 
   /**
@@ -70,8 +87,12 @@ public final class AdminWriter {
    *
    * @param recordings how many newly visible recordings: if there are more by the time it's saved, it's asked again
    */
-  public record Confirmed(boolean admin, boolean disable, int recordings) {
-    public static final Confirmed NOTHING = new Confirmed(false, false, 0);
+  public record Confirmed(boolean admin, boolean disable, int recordings, boolean removal) {
+    public static final Confirmed NOTHING = new Confirmed(false, false, 0, false);
+
+    public Confirmed(boolean admin, boolean disable, int recordings) {
+      this(admin, disable, recordings, false);
+    }
   }
 
   /**
@@ -84,10 +105,20 @@ public final class AdminWriter {
    * @param runningTerminals of those, which will end
    * @param exposure others' recordings that someone may replay or download, and couldn't before, up to {@link
    *     TerminalStore#COUNTED}
+   * @param gainedManage identities of those who may manage all terminals, and couldn't before: shown, not confirmed
+   * @param lostManage of those who no longer may
+   * @param you the identity of the one saving, as these lists have it
+   * @param removal what removing a role takes away, if the change does
    */
   public record Impact(
       List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled, int runningTerminals,
-      int exposure) {
+      int exposure, List<String> gainedManage, List<String> lostManage, String you, RoleView.@Nullable Removal removal) {
+    public Impact(
+        List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled,
+        int runningTerminals, int exposure) {
+      this(newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, List.of(), List.of(), "", null);
+    }
+
     public List<Confirmation> needs() {
       List<Confirmation> needs = new ArrayList<>();
       if (!newAdmins.isEmpty()) {
@@ -98,6 +129,9 @@ public final class AdminWriter {
       }
       if (exposure > 0) {
         needs.add(Confirmation.RECORDINGS);
+      }
+      if (removal != null) {
+        needs.add(Confirmation.REMOVAL);
       }
       return needs;
     }
@@ -110,7 +144,8 @@ public final class AdminWriter {
     boolean isConfirmed(Confirmed confirmed) {
       return (newAdmins.isEmpty() || confirmed.admin())
           && (disabled.isEmpty() || confirmed.disable())
-          && confirmed.recordings() >= exposure;
+          && confirmed.recordings() >= exposure
+          && (removal == null || confirmed.removal());
     }
 
     static final Impact NONE = new Impact(List.of(), List.of(), false, List.of(), 0, 0);
@@ -129,7 +164,7 @@ public final class AdminWriter {
 
   /** Why a change isn't saved. Nothing was written. */
   public abstract static sealed class Refused extends RuntimeException
-      permits Denied, Conflict, Invalid, NotFound, Taken, ConfirmationNeeded {
+      permits Denied, Conflict, Invalid, NotFound, Taken, RoleTaken, ConfirmationNeeded {
     Refused(String message) {
       super(message, null, false, false);
     }
@@ -191,6 +226,20 @@ public final class AdminWriter {
     }
   }
 
+  /** There's a role with that id already. */
+  public static final class RoleTaken extends Refused {
+    private final Revision current;
+
+    RoleTaken(Revision current) {
+      super("There's a role with this id already");
+      this.current = current;
+    }
+
+    public Revision current() {
+      return current;
+    }
+  }
+
   /** What it does now needs confirming, which it hasn't been, or not for that much. */
   public static final class ConfirmationNeeded extends Refused {
     private final Preview preview;
@@ -208,6 +257,13 @@ public final class AdminWriter {
   /** Thrown by an {@link Edit} where the identity is taken; the revision is filled in here. */
   static final class TakenIdentity extends RuntimeException {
     TakenIdentity() {
+      super(null, null, false, false);
+    }
+  }
+
+  /** As {@link TakenIdentity}, for the id of a role. */
+  static final class TakenRole extends RuntimeException {
+    TakenRole() {
       super(null, null, false, false);
     }
   }
@@ -298,6 +354,8 @@ public final class AdminWriter {
       after = edit.apply(before);
     } catch (TakenIdentity e) {
       return Future.failedFuture(new Taken(current.revision()));
+    } catch (TakenRole e) {
+      return Future.failedFuture(new RoleTaken(current.revision()));
     }
     List<Change> changes = Configuration.changes(before.items(), after.items());
     if (changes.isEmpty()) {
@@ -326,20 +384,31 @@ public final class AdminWriter {
     List<EffectiveAccess.Person> disabled =
         is.stream().filter(p -> !p.signsIn() && signedIn.contains(p.id())).toList();
     List<String> lost = without(adminsBefore, adminsAfter);
-    return TerminalStore.running(db, disabled.stream().map(EffectiveAccess.Person::id).collect(Collectors.toSet()))
-        .compose(
-            running ->
-                TerminalStore.count(db, Exposure.conditions(before, after, configuredAdmin))
-                    .map(
-                        exposure ->
-                            new Planned(
-                                current, before, after, changes,
-                                new Preview(
-                                    current.revision(), true,
-                                    new Impact(
-                                        without(adminsAfter, adminsBefore), lost, lost.contains(own),
-                                        disabled.stream().map(EffectiveAccess.Person::certIdentity).sorted().toList(),
-                                        running, exposure)))));
+    Set<String> manageBefore = managers(was);
+    Set<String> manageAfter = managers(is);
+    // Recordings stay where they were launched, also of a tool that has moved since: a removal compares each of those
+    Future<Set<List<String>>> launchPaths =
+        edit.removesRole() ? TerminalStore.launchPaths(db) : Future.succeededFuture(Set.of());
+    return launchPaths.compose(
+        paths -> {
+          RoleView.Removal removal = edit.removal(before, after, configuredAdmin, paths);
+          return TerminalStore.running(
+                  db, disabled.stream().map(EffectiveAccess.Person::id).collect(Collectors.toSet()))
+              .compose(
+                  running ->
+                      TerminalStore.count(db, Exposure.conditions(before, after, configuredAdmin))
+                          .map(
+                              exposure ->
+                                  new Planned(
+                                      current, before, after, changes,
+                                      new Preview(
+                                          current.revision(), true,
+                                          new Impact(
+                                              without(adminsAfter, adminsBefore), lost, lost.contains(own),
+                                              disabled.stream().map(EffectiveAccess.Person::certIdentity).sorted().toList(),
+                                              running, exposure, without(manageAfter, manageBefore),
+                                              without(manageBefore, manageAfter), own, removal)))));
+        });
   }
 
   /** As the gateway has it: may sign in, and is an admin. */
@@ -351,6 +420,14 @@ public final class AdminWriter {
   static Set<String> admins(List<EffectiveAccess.Person> people) {
     return people.stream()
         .filter(p -> p.signsIn() && p.admin())
+        .map(EffectiveAccess.Person::certIdentity)
+        .collect(Collectors.toCollection(TreeSet::new));
+  }
+
+  /** Those who may sign in, and manage all terminals. */
+  private static Set<String> managers(List<EffectiveAccess.Person> people) {
+    return people.stream()
+        .filter(p -> p.signsIn() && p.manageTerminals())
         .map(EffectiveAccess.Person::certIdentity)
         .collect(Collectors.toCollection(TreeSet::new));
   }

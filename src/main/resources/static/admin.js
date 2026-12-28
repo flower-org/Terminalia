@@ -1,4 +1,4 @@
-// The Admin pages: People, for now. The API refuses anyone who isn't an admin, on every request, and checks every save
+// The Admin pages: People and Roles. The API refuses anyone who isn't an admin, on every request, and checks every save
 // again: what the page shows of a change is only to decide by.
 import { call, element, formatTime, get } from '/api.js';
 
@@ -14,6 +14,8 @@ const editing = new Map();
 let cleared = false;
 /** Numbers each request for someone's access: only the latest of each person's is shown. */
 let asked = 0;
+/** Who's signed in, as /me has it. */
+let me = null;
 
 /** Also takes away all that was shown, once the API says the user may no longer see it. */
 function showError(error) {
@@ -29,6 +31,11 @@ function showError(error) {
     byId('recovery').replaceChildren();
     byId('recovery').hidden = true;
     byId('people-page').hidden = true;
+    roleDetails = [];
+    roleEditing.clear();
+    byId('roles').replaceChildren();
+    byId('new-role').replaceChildren();
+    byId('roles-page').hidden = true;
   }
 }
 
@@ -229,11 +236,206 @@ function shownAs(text) {
   return input.value;
 }
 
+/** A list of identities, with the admin saving marked. */
+const named = (ids, you) => list(ids.map((id) => (id === you ? `${id} (you)` : id)));
+
 /**
- * A form to add someone, or change them. What it would do is asked for as it's filled in, and has to be confirmed where
- * it matters; changing anything again takes back what was confirmed. Only what was changed in it is sent: what's left as
- * it was, or changed back, stays as it is, also when someone else changed it meanwhile. A save that's refused leaves
- * what was typed, and is never sent again by itself.
+ * What a change does, as every editor shows it: those it asks to confirm, and what it only warns of. {@code confirm}
+ * makes a question that has to be ticked before it can be saved.
+ */
+function impactLines(answer, confirm) {
+  const shown = [];
+  const { impact: i } = answer;
+  if (!answer.changed) {
+    shown.push(element('p', { className: 'soft', textContent: 'Nothing to save: it is so already.' }));
+  }
+  if (i.newAdmins.length) {
+    shown.push(confirm('admin', `${list(i.newAdmins)} will be an admin: able to change everything here, also their own rights.`));
+  }
+  if (i.disabled.length) {
+    const ends = i.runningTerminals ? ` Their ${i.runningTerminals} running terminal${i.runningTerminals === 1 ? '' : 's'} will end.` : '';
+    shown.push(confirm('disable', `${list(i.disabled)} won't be able to sign in.${ends}`));
+  }
+  if (i.exposure) {
+    const count = i.exposureCapped ? `More than ${i.exposure - 1}` : String(i.exposure);
+    shown.push(confirm('recordings', `${count} of others' recordings become visible to them, also those made earlier.`));
+  }
+  if (i.ownAdminLost) {
+    shown.push(element('p', { className: 'error', textContent: 'You are taking away your own admin rights: once saved, you can no longer see or change this page.' }));
+  }
+  // Others too, also when it's taken away from you
+  const othersLost = !i.ownAdminLost ? i.lostAdmins : i.you ? i.lostAdmins.filter((id) => id !== i.you) : [];
+  if (othersLost.length) {
+    const what = !i.ownAdminLost ? 'an admin' : othersLost.length === 1 ? 'an admin either' : 'admins either';
+    shown.push(element('p', { className: 'error', textContent: `${list(othersLost)} will no longer be ${what}.` }));
+  }
+  if (i.gainedManage?.length) {
+    shown.push(element('p', { textContent: `${named(i.gainedManage, i.you)} will manage all terminals: see and end everyone's.` }));
+  }
+  if (i.lostManage?.length) {
+    shown.push(element('p', { className: 'soft', textContent: `${named(i.lostManage, i.you)} will no longer manage all terminals.` }));
+  }
+  return shown;
+}
+
+/**
+ * What every editor here has in common. What a change would do is asked for as it's made, and only the latest answer
+ * counts; it has to be confirmed where it matters, and changing anything again takes back what was confirmed. While a
+ * save is on its way nothing can be changed. A save that's refused leaves what was typed, and is never sent again by
+ * itself: after another change it starts from what's there now, and has to be saved again.
+ *
+ * @param spec.content the fields, before what it would do
+ * @param spec.previewPath where to ask, or null if there's nothing to ask about yet
+ * @param spec.proposed the change, with the revision it's against
+ * @param spec.send saves it
+ * @param spec.describe what it would do, as elements, given the answer and a way to ask for a confirmation
+ * @param spec.taken the code of a refusal as something is taken already, what to say then, and what to do with the
+ *     revision it names
+ * @param spec.refresh after another change: reads what's there now, and starts from that. Says whether to ask again
+ * @param spec.done called after it's saved or cancelled, with whether it was saved
+ */
+function editorForm(spec) {
+  /** The latest preview, save or refresh asked for: only its answer counts. */
+  let latest = 0;
+  let preview = null;
+  let timer = null;
+
+  const impact = element('div', { className: 'impact' });
+  impact.setAttribute('role', 'status');
+  const notice = element('p', { className: 'error', hidden: true });
+  notice.setAttribute('role', 'alert');
+  const save = element('button', { type: 'submit', className: 'main', textContent: spec.saveText, disabled: true });
+  const cancel = element('button', { type: 'button', textContent: 'Cancel' });
+  const confirmations = () => [...impact.querySelectorAll('input[data-confirm]')];
+
+  function ready() {
+    save.disabled = !preview || !preview.changed || confirmations().some((box) => !box.checked);
+  }
+
+  function forget() {
+    preview = null;
+    impact.replaceChildren();
+    ready();
+  }
+
+  const confirm = (kind, text) => {
+    const box = element('input', { type: 'checkbox' });
+    box.dataset.confirm = kind;
+    return element('label', { className: 'check' }, box, text);
+  };
+
+  function showImpact(answer) {
+    preview = answer;
+    impact.replaceChildren(...spec.describe(answer, confirm));
+    confirmations().forEach((box) => box.addEventListener('change', ready));
+    ready();
+  }
+
+  /** Asks again what it would do. What was confirmed is taken back: it was for another change. */
+  function changed() {
+    // An answer still on its way was for what it was before
+    latest++;
+    notice.hidden = true;
+    forget();
+    clearTimeout(timer);
+    timer = setTimeout(ask, 300);
+  }
+
+  async function ask() {
+    const number = ++latest;
+    const path = spec.previewPath();
+    if (!path) return;
+    try {
+      const answer = await (await call('POST', path, spec.proposed())).json();
+      if (cleared || latest !== number) return;
+      showImpact(answer);
+    } catch (error) {
+      if (error?.status === 403) {
+        showError(error);
+        return;
+      }
+      if (cleared || latest !== number) return;
+      await refused(error);
+    }
+  }
+
+  async function refused(error) {
+    const code = error?.problem?.code;
+    notice.hidden = false;
+    if (code === 'confirmation_needed' && error.problem.preview) {
+      notice.textContent = 'What this does has changed since you confirmed it. Review it, and save again.';
+      showImpact(error.problem.preview);
+      return;
+    }
+    if (spec.taken && code === spec.taken.code) {
+      notice.textContent = spec.taken.text;
+      if (error.problem.currentRevision) spec.taken.revision(error.problem.currentRevision);
+      forget();
+      return;
+    }
+    if (code !== 'revision_conflict') {
+      notice.textContent = error?.message ?? String(error);
+      forget();
+      return;
+    }
+    notice.textContent = 'Something else changed. Review the impact and save again.';
+    forget();
+    const number = ++latest;
+    let again;
+    try {
+      again = await spec.refresh(() => cleared || latest !== number, notice);
+    } catch (failed) {
+      if (failed?.status === 403) {
+        showError(failed);
+        return;
+      }
+      if (cleared || latest !== number) return;
+      notice.textContent = failed?.message ?? String(failed);
+      return;
+    }
+    if (again && !cleared && latest === number) await ask();
+  }
+
+  /** Everything that can be changed: disabled while a save is on its way, each keeping what it is otherwise. */
+  const fields = element('fieldset', { className: 'fields' }, ...spec.content, impact, notice, element('div', { className: 'actions' }, save, cancel));
+  const form = element('form', { className: 'editor' }, fields);
+  cancel.addEventListener('click', () => {
+    clearTimeout(timer);
+    latest++;
+    spec.done(false);
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (save.disabled || fields.disabled) return;
+    const change = spec.proposed();
+    const boxes = confirmations();
+    const ticked = (kind) => boxes.some((box) => box.dataset.confirm === kind && box.checked);
+    change.confirmed = { admin: ticked('admin'), disable: ticked('disable'), recordings: ticked('recordings') ? preview.impact.exposure : 0 };
+    if (boxes.some((box) => box.dataset.confirm === 'removal')) change.confirmed.removal = ticked('removal');
+    clearTimeout(timer);
+    const number = ++latest;
+    save.disabled = true;
+    fields.disabled = true;
+    try {
+      await spec.send(change);
+      if (cleared) return;
+      spec.done(true);
+    } catch (error) {
+      if (error?.status === 403) {
+        showError(error);
+        return;
+      }
+      fields.disabled = false;
+      if (cleared || latest !== number) return;
+      await refused(error);
+    }
+  });
+  return { form, changed, proposedNow: () => spec.proposed() };
+}
+
+/**
+ * A form to add someone, or change them. Only what was changed in it is sent: what's left as it was, or changed back,
+ * stays as it is, also when someone else changed it meanwhile.
  *
  * @param person null to add someone
  * @param revision what the form starts from: the one the person was shown at
@@ -243,10 +445,7 @@ function editor(person, revision, done) {
   let base = person;
   let baseRevision = revision;
   let roleList = roles;
-  /** The latest preview, save or refresh asked for: only its answer counts. */
-  let latest = 0;
-  let preview = null;
-  let timer = null;
+  let control = null;
 
   const identity = element('input', { type: 'text', required: true, autocomplete: 'off', spellcheck: false });
   const name = element('input', { type: 'text', autocomplete: 'off', value: person?.displayName ?? '' });
@@ -273,7 +472,7 @@ function editor(person, revision, done) {
     roleBoxes = roleList.map((role) => {
       const box = element('input', { type: 'checkbox', value: role.id, checked: kept.has(role.id) ? kept.get(role.id) : had.includes(role.id) });
       box.dataset.start = had.includes(role.id) ? 'yes' : '';
-      box.addEventListener('input', changed);
+      box.addEventListener('input', () => control.changed());
       return box;
     });
     const labels = roleBoxes.map((box, i) => {
@@ -291,13 +490,6 @@ function editor(person, revision, done) {
       ...(labels.length ? labels : [element('p', { className: 'soft', textContent: 'There are no roles yet' })]),
     );
   }
-
-  const impact = element('div', { className: 'impact' });
-  impact.setAttribute('role', 'status');
-  const notice = element('p', { className: 'error', hidden: true });
-  notice.setAttribute('role', 'alert');
-  const save = element('button', { type: 'submit', className: 'main', textContent: person ? 'Save' : 'Add', disabled: true });
-  const cancel = element('button', { type: 'button', textContent: 'Cancel' });
 
   /** In the order roles are listed. */
   const ordered = (ids) => [...roleList.map((role) => role.id).filter((id) => ids.has(id)), ...[...ids].filter((id) => !roleList.some((role) => role.id === id))];
@@ -328,136 +520,31 @@ function editor(person, revision, done) {
     return change;
   }
 
-  const confirmations = () => [...impact.querySelectorAll('input[data-confirm]')];
-
-  function ready() {
-    save.disabled = !preview || !preview.changed || confirmations().some((box) => !box.checked);
-  }
-
-  function forget() {
-    preview = null;
-    impact.replaceChildren();
-    ready();
-  }
-
-  function showImpact(answer) {
-    preview = answer;
-    const shown = [];
-    const { impact: i } = answer;
-    if (!answer.changed) {
-      shown.push(element('p', { className: 'soft', textContent: 'Nothing to save: it is so already.' }));
-    }
-    const confirm = (kind, text) => {
-      const box = element('input', { type: 'checkbox' });
-      box.dataset.confirm = kind;
-      return element('label', { className: 'check' }, box, text);
-    };
-    if (i.newAdmins.length) {
-      shown.push(confirm('admin', `${list(i.newAdmins)} will be an admin: able to change everything here, also their own rights.`));
-    }
-    if (i.disabled.length) {
-      const ends = i.runningTerminals ? ` Their ${i.runningTerminals} running terminal${i.runningTerminals === 1 ? '' : 's'} will end.` : '';
-      shown.push(confirm('disable', `${list(i.disabled)} won't be able to sign in.${ends}`));
-    }
-    if (i.exposure) {
-      const count = i.exposureCapped ? `More than ${i.exposure - 1}` : String(i.exposure);
-      shown.push(confirm('recordings', `${count} of others' recordings become visible to them, also those made earlier.`));
-    }
-    if (i.lostAdmins.length) {
-      shown.push(
-        element('p', {
-          className: 'error',
-          textContent: i.ownAdminLost
-            ? 'You are taking away your own admin rights: once saved, you can no longer see or change this page.'
-            : `${list(i.lostAdmins)} will no longer be an admin.`,
-        }),
-      );
-    }
-    if (base && answer.changed && !i.disabled.length && base.roles.some((role) => !proposedRoles().includes(role))) {
+  function describe(answer, confirm) {
+    const shown = impactLines(answer, confirm);
+    if (base && answer.changed && !answer.impact.disabled.length && base.roles.some((role) => !proposedRoles().includes(role))) {
       shown.push(element('p', { className: 'soft', textContent: 'Terminals they already run keep running when a role is taken away.' }));
     }
-    impact.replaceChildren(...shown);
-    confirmations().forEach((box) => box.addEventListener('change', ready));
-    ready();
-  }
-
-  /** Asks again what it would do. What was confirmed is taken back: it was for another change. */
-  function changed() {
-    // An answer still on its way was for what it was before
-    latest++;
-    notice.hidden = true;
-    forget();
-    clearTimeout(timer);
-    timer = setTimeout(ask, 300);
-  }
-
-  async function ask() {
-    const number = ++latest;
-    if (!base && !identity.value.trim()) return;
-    const path = base ? `/admin/people/${encodeURIComponent(base.id)}/preview` : '/admin/people/preview';
-    try {
-      const answer = await (await call('POST', path, proposed())).json();
-      if (cleared || latest !== number) return;
-      showImpact(answer);
-    } catch (error) {
-      if (error?.status === 403) {
-        showError(error);
-        return;
-      }
-      if (cleared || latest !== number) return;
-      await refused(error);
-    }
+    return shown;
   }
 
   /** The person and the roles there are, as they were at one revision. */
-  async function current(number) {
+  async function current(superseded) {
     for (let tries = 0; tries < 5; tries++) {
       const [listing, now] = await Promise.all([
         get('/admin/people'),
         base ? get(`/admin/people/${encodeURIComponent(base.id)}`) : null,
       ]);
-      if (cleared || latest !== number) return null;
+      if (superseded()) return null;
       if (!now || now.revision === listing.revision) return { listing, now };
     }
     throw new Error('The configuration kept changing while it was read. Try again.');
   }
 
-  /** What was typed stays. The form starts from what's there now, and has to be saved again. */
-  async function refused(error) {
-    const code = error?.problem?.code;
-    notice.hidden = false;
-    if (code === 'confirmation_needed' && error.problem.preview) {
-      notice.textContent = 'What this does has changed since you confirmed it. Review it, and save again.';
-      showImpact(error.problem.preview);
-      return;
-    }
-    if (code === 'identity_taken') {
-      notice.textContent = 'Someone has this certificate identity already, also if they are disabled. Find them in the list.';
-      if (error.problem.currentRevision) baseRevision = error.problem.currentRevision;
-      forget();
-      return;
-    }
-    if (code !== 'revision_conflict') {
-      notice.textContent = error?.message ?? String(error);
-      forget();
-      return;
-    }
-    notice.textContent = 'Something else changed. Review the impact and save again.';
-    forget();
-    const number = ++latest;
-    let read;
-    try {
-      read = await current(number);
-    } catch (again) {
-      if (again?.status === 403) {
-        showError(again);
-        return;
-      }
-      if (cleared || latest !== number) return;
-      notice.textContent = again?.message ?? String(again);
-      return;
-    }
-    if (!read) return;
+  /** What was typed stays. The form starts from what's there now. */
+  async function refresh(superseded, notice) {
+    const read = await current(superseded);
+    if (!read) return false;
     const { listing, now } = read;
     roles = listing.roles;
     roleList = listing.roles;
@@ -485,73 +572,51 @@ function editor(person, revision, done) {
     if (gone.length) {
       notice.textContent += ` ${gone.length === 1 ? `The role ${gone[0]} is` : `The roles ${list(gone)} are`} gone, so it's left out.`;
     }
-    await ask();
+    return true;
   }
 
   showRoles(person?.roles ?? [], new Map());
-  /** Everything that can be changed: disabled while a save is on its way, each keeping what it is otherwise. */
-  const fields = element(
-    'fieldset',
-    { className: 'fields' },
-    person
-      ? element('p', { className: 'soft', textContent: `Certificate identity: ${person.certIdentity}. It can't be changed.` })
-      : element('label', {}, 'Certificate identity, as in their certificate. It can\'t be changed later', identity),
-    element('label', {}, 'Display name', name),
-    element('label', { className: 'check' }, enabled, 'Enabled: may sign in'),
-    fixedEnabled
-      ? element('p', { className: 'soft', textContent: 'The settings name them as the admin (terminalia.identity.admin), so they can only be disabled there.' })
-      : null,
-    person?.recoveryAdmin && !person.enabled
-      ? element('p', { className: 'soft', textContent: 'Disabled, but they may sign in anyway, as the admin the settings name.' })
-      : null,
-    roleSet,
-    impact,
-    notice,
-    element('div', { className: 'actions' }, save, cancel),
-  );
-  const form = element('form', { className: 'editor' }, fields);
+  control = editorForm({
+    saveText: person ? 'Save' : 'Add',
+    content: [
+      person
+        ? element('p', { className: 'soft', textContent: `Certificate identity: ${person.certIdentity}. It can't be changed.` })
+        : element('label', {}, 'Certificate identity, as in their certificate. It can\'t be changed later', identity),
+      element('label', {}, 'Display name', name),
+      element('label', { className: 'check' }, enabled, 'Enabled: may sign in'),
+      fixedEnabled
+        ? element('p', { className: 'soft', textContent: 'The settings name them as the admin (terminalia.identity.admin), so they can only be disabled there.' })
+        : null,
+      person?.recoveryAdmin && !person.enabled
+        ? element('p', { className: 'soft', textContent: 'Disabled, but they may sign in anyway, as the admin the settings name.' })
+        : null,
+      roleSet,
+    ].filter(Boolean),
+    previewPath: () => {
+      if (!base && !identity.value.trim()) return null;
+      return base ? `/admin/people/${encodeURIComponent(base.id)}/preview` : '/admin/people/preview';
+    },
+    proposed,
+    send: (change) => (base ? call('PUT', `/admin/people/${encodeURIComponent(base.id)}`, change) : call('POST', '/admin/people', change)),
+    describe,
+    taken: {
+      code: 'identity_taken',
+      text: 'Someone has this certificate identity already, also if they are disabled. Find them in the list.',
+      revision: (current) => {
+        baseRevision = current;
+      },
+    },
+    refresh,
+    done,
+  });
   for (const input of [identity, name, enabled]) {
-    input.addEventListener('input', changed);
+    input.addEventListener('input', control.changed);
   }
-  cancel.addEventListener('click', () => {
-    clearTimeout(timer);
-    latest++;
-    done(false);
-  });
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (save.disabled || fields.disabled) return;
-    const change = proposed();
-    const boxes = confirmations();
-    change.confirmed = {
-      admin: boxes.some((box) => box.dataset.confirm === 'admin' && box.checked),
-      disable: boxes.some((box) => box.dataset.confirm === 'disable' && box.checked),
-      recordings: boxes.some((box) => box.dataset.confirm === 'recordings' && box.checked) ? preview.impact.exposure : 0,
-    };
-    clearTimeout(timer);
-    const number = ++latest;
-    save.disabled = true;
-    fields.disabled = true;
-    try {
-      if (base) await call('PUT', `/admin/people/${encodeURIComponent(base.id)}`, change);
-      else await call('POST', '/admin/people', change);
-      if (cleared) return;
-      done(true);
-    } catch (error) {
-      if (error?.status === 403) {
-        showError(error);
-        return;
-      }
-      fields.disabled = false;
-      if (cleared || latest !== number) return;
-      await refused(error);
-    }
-  });
   if (person) {
     // So that Save says what it would do from the start
-    changed();
+    control.changed();
   }
-  return form;
+  return control.form;
 }
 
 /** Shows the list again, from the server, keeping the editors that are open. */
@@ -631,7 +696,7 @@ function showList(listed) {
   byId('read-only').hidden = !readOnly;
   byId('editable').hidden = readOnly;
   byId('add-person').hidden = readOnly;
-  byId('people-page').hidden = false;
+  byId('people-page').hidden = byId('roles-page').hidden === false;
   showPeople();
 }
 
@@ -647,8 +712,335 @@ byId('add-person').addEventListener('click', () => {
   form.querySelector('input')?.focus();
 });
 
+// Roles
+
+/** As the last list of roles had them, with the revision it was of. */
+let roleDetails = [];
+let rolesRevision = '';
+/** Items of the role list with an editor open, by role: kept when the list is shown again, with what was typed. */
+const roleEditing = new Map();
+
+/** A role's own setting for a zone, system or tool, as stored. */
+function roleSettingText(setting) {
+  const parts = [];
+  if (setting.launch === 'ALLOW') {
+    parts.push(`launch: allow${setting.limits ? `, limited to ${setting.limits.map(limitText).join('; ')}` : ''}`);
+  } else if (setting.launch === 'NONE') {
+    parts.push("launch: none, overriding what's inherited");
+  }
+  if (setting.own) parts.push(`own recordings: ${LEVEL[setting.own]}`);
+  if (setting.others) parts.push(`others' recordings: ${LEVEL[setting.others]}`);
+  // While retired, nothing can be launched there; recordings made before still go by its settings for them
+  const recordings = setting.own || setting.others;
+  const retired = !setting.retired
+    ? ''
+    : setting.launch && recordings
+      ? ". Retired: its launch setting does nothing now, but its settings for recordings still count for those made earlier"
+      : setting.launch
+        ? '. Retired: kept, but its launch setting does nothing now'
+        : '. Retired: its settings for recordings still count for those made earlier';
+  const problem = setting.problem ? `. It allows nothing, as ${setting.problem}` : '';
+  return `${capital(place(setting.scope))}: ${parts.join('; ') || 'nothing of its own'}${problem}${retired}`;
+}
+
+function settingsList(settings) {
+  return settings.length
+    ? element('ul', { className: 'settings' }, ...settings.map((s) => element('li', { className: s.retired ? 'soft' : '', textContent: roleSettingText(s) })))
+    : element('p', { className: 'soft', textContent: 'No permissions of its own' });
+}
+
+const roleMarks = (role) => [role.admin ? 'admin' : null, role.manageTerminals ? 'manages all terminals' : null].filter(Boolean).join(' · ');
+const memberText = (member) => `${member.displayName} (${member.certIdentity})${member.signsIn ? '' : ', disabled'}`;
+
+/** What a role is now, said briefly: beside what was typed, when another change came first. */
+const roleNow = (role) => `Now: ${role.description ? `"${role.description}", ` : 'no description, '}${role.admin ? 'admin' : 'not admin'}, ${role.manageTerminals ? 'manages all terminals' : "doesn't manage all terminals"}.`;
+
+/**
+ * A form to add a role, or change one: its description, and whether it makes admins or manages all terminals. As for
+ * people, only what was changed here is sent.
+ *
+ * @param role null to add one
+ * @param revision what the form starts from: the one the role was shown at
+ */
+function roleEditor(role, revision, done) {
+  let base = role;
+  let baseRevision = revision;
+  const id = element('input', { type: 'text', required: true, autocomplete: 'off', spellcheck: false });
+  const description = element('input', { type: 'text', autocomplete: 'off', value: role?.description ?? '' });
+  let descriptionStart = description.value;
+  const admin = element('input', { type: 'checkbox', checked: Boolean(role?.admin) });
+  admin.dataset.flag = 'admin';
+  let adminStart = admin.checked;
+  const manage = element('input', { type: 'checkbox', checked: Boolean(role?.manageTerminals) });
+  manage.dataset.flag = 'manageTerminals';
+  let manageStart = manage.checked;
+
+  function proposed() {
+    const change = { revision: baseRevision };
+    if (!base) {
+      change.id = id.value.trim();
+      if (description.value.trim()) change.description = description.value;
+      change.admin = admin.checked;
+      change.manageTerminals = manage.checked;
+      return change;
+    }
+    if (description.value !== descriptionStart && description.value !== (base.description ?? '')) change.description = description.value;
+    if (admin.checked !== adminStart && admin.checked !== base.admin) change.admin = admin.checked;
+    if (manage.checked !== manageStart && manage.checked !== base.manageTerminals) change.manageTerminals = manage.checked;
+    return change;
+  }
+
+  async function refresh(superseded, notice) {
+    const listed = await get('/admin/roles');
+    if (superseded()) return false;
+    baseRevision = listed.revision;
+    if (!base) return true;
+    const now = listed.items.find((r) => r.id === base.id);
+    if (!now) {
+      notice.textContent = `Someone else removed the role ${base.id} meanwhile, so it can't be changed.`;
+      return false;
+    }
+    const was = base;
+    base = now;
+    const descriptionTouched = description.value !== descriptionStart;
+    descriptionStart = shownAs(now.description ?? '');
+    if (!descriptionTouched) description.value = descriptionStart;
+    const adminTouched = admin.checked !== adminStart;
+    adminStart = now.admin;
+    if (!adminTouched) admin.checked = now.admin;
+    const manageTouched = manage.checked !== manageStart;
+    manageStart = now.manageTerminals;
+    if (!manageTouched) manage.checked = now.manageTerminals;
+    if (was.description !== now.description || was.admin !== now.admin || was.manageTerminals !== now.manageTerminals) {
+      notice.textContent = `Someone else changed ${now.id} meanwhile. ${roleNow(now)} Your changes are kept below: review them, and save again.`;
+    }
+    return true;
+  }
+
+  const control = editorForm({
+    saveText: role ? 'Save' : 'Add',
+    content: [
+      role
+        ? element('p', { className: 'soft', textContent: `Role ${role.id}. Its id can't be changed.` })
+        : element('label', {}, "Id: lowercase letters, digits and dashes. It can't be changed later", id),
+      element('label', {}, 'Description', description),
+      element('label', { className: 'check' }, admin, 'Admin: its members may change everything here, also their own rights'),
+      element('label', { className: 'check' }, manage, 'Manages all terminals: its members may see and end everyone\'s'),
+      element('p', { className: 'soft', textContent: 'What it allows changes only by import, for now.' }),
+    ],
+    previewPath: () => {
+      if (!base && !id.value.trim()) return null;
+      return base ? `/admin/roles/${encodeURIComponent(base.id)}/preview` : '/admin/roles/preview';
+    },
+    proposed,
+    send: (change) => (base ? call('PUT', `/admin/roles/${encodeURIComponent(base.id)}`, change) : call('POST', '/admin/roles', change)),
+    describe: impactLines,
+    taken: {
+      code: 'role_taken',
+      text: 'There is a role with this id already. Find it in the list.',
+      revision: (current) => {
+        baseRevision = current;
+      },
+    },
+    refresh,
+    done,
+  });
+  for (const input of [id, description, admin, manage]) {
+    input.addEventListener('input', control.changed);
+  }
+  if (role) control.changed();
+  return control.form;
+}
+
+const levelChange = (before, after) => `${LEVEL[before]} → ${LEVEL[after]}`;
+
+/** What one of a role's members loses without it, compared with what their other roles still give. */
+function lossItem(loss, you) {
+  const { member } = loss;
+  const who = `${memberText(member)}${member.id === you ? ', you' : ''}`;
+  const others = loss.otherRoles.length ? `Other roles: ${list(loss.otherRoles)}` : 'No other roles';
+  const lines = [];
+  if (loss.admin) lines.push(element('p', { className: 'error', textContent: 'No longer an admin.' }));
+  if (loss.manageTerminals) lines.push(element('p', { textContent: 'No longer manages all terminals.' }));
+  for (const launch of loss.launches) {
+    const where = [launch.zone.name, launch.system?.name].filter(Boolean).join(' / ');
+    if (launch.all) {
+      lines.push(element('p', { textContent: `Can no longer launch ${launch.tool.name} (${where}).` }));
+    } else {
+      const removed = launch.limits ? `limited to ${launch.limits.map(limitText).join('; ')}` : 'without limits';
+      const left = launch.remaining.map((s) => `${s.role}${s.limits ? `, limited to ${s.limits.map(limitText).join('; ')}` : ''}`).join(' or ');
+      lines.push(element('p', { textContent: `${launch.tool.name} (${where}): this role allowed it ${removed}. What's left may allow less: only through ${left}.` }));
+    }
+  }
+  for (const lost of loss.recordings) {
+    const parts = [];
+    if (lost.ownAfter !== lost.ownBefore) parts.push(`their own ${levelChange(lost.ownBefore, lost.ownAfter)}`);
+    if (lost.othersAfter !== lost.othersBefore) parts.push(`others' ${levelChange(lost.othersBefore, lost.othersAfter)}`);
+    const where = [lost.zone?.name, lost.system?.name].filter(Boolean).join(' / ');
+    const which = lost.scope.kind === 'TOOL' ? `Recordings of ${place(lost.scope)} launched in ${where}` : `Recordings of ${place(lost.scope)}, of its tools without an exception`;
+    lines.push(element('p', { textContent: `${which}: ${parts.join('; ')}.` }));
+  }
+  if (!lines.length) lines.push(element('p', { className: 'soft', textContent: 'Loses nothing: their other roles give all of it.' }));
+  return element('li', {}, element('strong', { textContent: who }), element('p', { className: 'soft', textContent: others }), ...lines);
+}
+
+/**
+ * Asks to confirm that a role goes, with all its memberships and settings, also those kept for what's retired, and
+ * says what each member loses. The server asks for this confirmation as well.
+ */
+function removalForm(role, revision, done) {
+  let baseRevision = revision;
+  const path = `/admin/roles/${encodeURIComponent(role.id)}/deletion`;
+  const control = editorForm({
+    saveText: 'Remove',
+    content: [element('p', { textContent: `Remove the role ${role.id}? Below is what goes, and what each of its members loses.` })],
+    previewPath: () => `${path}/preview`,
+    proposed: () => ({ revision: baseRevision }),
+    send: (change) => call('POST', path, change),
+    describe: (answer, confirm) => {
+      const removal = answer.impact.removal;
+      if (!removal) return impactLines(answer, confirm);
+      const retired = removal.settings.filter((s) => s.retired).length;
+      const memberships = `${removal.members.length} membership${removal.members.length === 1 ? '' : 's'}`;
+      const permissions = `${removal.settings.length} permission${removal.settings.length === 1 ? '' : 's'}${retired ? `, ${retired} of them for what's retired` : ''}`;
+      return [
+        confirm('removal', `Remove ${removal.role}, with its ${memberships} and ${permissions}. Adding ${removal.role} again gives none of them back.`),
+        ...impactLines(answer, confirm),
+        element('h3', { textContent: 'Memberships that go' }),
+        removal.members.length
+          ? element('ul', { className: 'settings' }, ...removal.members.map((m) => element('li', { textContent: memberText(m) })))
+          : element('p', { className: 'soft', textContent: 'Nobody has it.' }),
+        element('h3', { textContent: 'Permissions that go' }),
+        settingsList(removal.settings),
+        element('h3', { textContent: 'What each member loses' }),
+        removal.losses.length
+          ? element('ul', { className: 'list losses' }, ...removal.losses.map((loss) => lossItem(loss, me?.id)))
+          : element('p', { className: 'soft', textContent: 'Nobody loses anything.' }),
+      ];
+    },
+    refresh: async (superseded, notice) => {
+      const listed = await get('/admin/roles');
+      if (superseded()) return false;
+      baseRevision = listed.revision;
+      if (!listed.items.some((r) => r.id === role.id)) {
+        notice.textContent = `Someone else removed the role ${role.id} meanwhile.`;
+        return false;
+      }
+      return true;
+    },
+    done,
+  });
+  control.changed();
+  return control.form;
+}
+
+/**
+ * A role in the list. Edit and Remove start from the revision it was shown at, as for people. One with a form open is
+ * kept as it is.
+ */
+function roleItem(role) {
+  const kept = roleEditing.get(role.id);
+  if (kept) return kept;
+  const shownAt = rolesRevision;
+  const edit = element('button', { type: 'button', className: 'show-tool', textContent: 'Edit', hidden: readOnly });
+  const remove = element('button', { type: 'button', className: 'show-tool', textContent: 'Remove', hidden: readOnly });
+  const members = role.members.length ? `Members: ${role.members.map(memberText).join(', ')}` : 'No members';
+  const item = element(
+    'li',
+    {},
+    element(
+      'div',
+      { className: 'row' },
+      element(
+        'div',
+        {},
+        element('strong', { textContent: role.id }),
+        role.description ? element('p', { textContent: role.description }) : null,
+        element('p', { className: 'soft', textContent: [roleMarks(role), members].filter(Boolean).join(' · ') }),
+      ),
+      element('div', { className: 'actions' }, edit, remove),
+    ),
+    element('div', { className: 'role-settings' }, settingsList(role.settings)),
+  );
+  const open = (make) => {
+    if (cleared || roleEditing.has(role.id)) return;
+    edit.disabled = true;
+    remove.disabled = true;
+    roleEditing.set(role.id, item);
+    const form = make(role, shownAt, (saved) => {
+      roleEditing.delete(role.id);
+      form.remove();
+      edit.disabled = false;
+      remove.disabled = false;
+      if (saved) reloadRoles();
+      else showRoles();
+    });
+    item.append(form);
+    form.querySelector('input:not([disabled]), button')?.focus();
+  };
+  edit.addEventListener('click', () => open(roleEditor));
+  remove.addEventListener('click', () => open(removalForm));
+  return item;
+}
+
+function showRoles() {
+  const shown = roleDetails.map(roleItem);
+  // A role removed meanwhile, whose form is still open, stays until it's closed
+  for (const [id, item] of roleEditing) {
+    if (!roleDetails.some((r) => r.id === id)) shown.push(item);
+  }
+  byId('roles').replaceChildren(...shown);
+}
+
+function showRoleList(listed) {
+  roleDetails = listed.items;
+  rolesRevision = listed.revision;
+  readOnly = listed.readOnly;
+  byId('roles-read-only').hidden = !readOnly;
+  byId('roles-editable').hidden = readOnly;
+  byId('add-role').hidden = readOnly;
+  showRoles();
+}
+
+async function reloadRoles() {
+  try {
+    const listed = await get('/admin/roles');
+    if (cleared) return;
+    showError(null);
+    showRoleList(listed);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+byId('add-role').addEventListener('click', () => {
+  if (cleared || byId('new-role').firstChild) return;
+  byId('add-role').disabled = true;
+  const form = roleEditor(null, rolesRevision, (saved) => {
+    form.remove();
+    byId('add-role').disabled = false;
+    if (saved) reloadRoles();
+  });
+  byId('new-role').append(form);
+  form.querySelector('input')?.focus();
+});
+
+/** People or Roles. Each is read again when it's shown, keeping what's open in it. */
+function showTab(name) {
+  if (cleared) return;
+  for (const tab of document.querySelectorAll('nav.tabs button')) tab.setAttribute('aria-selected', String(tab.dataset.tab === name));
+  byId('people-page').hidden = name !== 'people';
+  byId('roles-page').hidden = name !== 'roles';
+  if (name === 'roles') reloadRoles();
+  else reload();
+}
+
+for (const tab of document.querySelectorAll('nav.tabs button')) {
+  tab.addEventListener('click', () => showTab(tab.dataset.tab));
+}
+
 try {
-  const me = await get('/me');
+  me = await get('/me');
   byId('user').textContent = me.displayName;
   showList(await get('/admin/people'));
   byId('find').addEventListener('input', showPeople);

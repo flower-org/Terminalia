@@ -443,6 +443,21 @@ public final class TerminalStore {
   }
 
   /**
+   * Each tool and where it was launched, as in its recordings: for each, the ids of the tool and of its zone or system
+   * then. Those that can't be replayed any more count too, as long as they're there.
+   */
+  static Future<Set<List<String>>> launchPaths(SqlClient db) {
+    return db.query("SELECT DISTINCT tool_id, parent_id FROM recordings")
+        .execute()
+        .map(
+            rows -> {
+              Set<List<String>> paths = new java.util.HashSet<>();
+              rows.forEach(row -> paths.add(List.of(row.getString(0), row.getString(1))));
+              return paths;
+            });
+  }
+
+  /**
    * How many recordings that can still be replayed meet any of these conditions, up to {@link #COUNTED}: each once, as
    * conditions on {@code r}, such as from {@link #condition}.
    */

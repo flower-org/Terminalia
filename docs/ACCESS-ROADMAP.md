@@ -1,8 +1,8 @@
 # Terminalia access and administration roadmap
 
-**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.6 complete**
+**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.7 complete**
 
-[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.7, editing roles, zone defaults and installation-wide flags**.
+[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.8, the [permission model](PERMISSION-RULES.md) and its migration**. Steps 4.7–4.12 were renumbered once that model was proposed: its rules editor replaces the original permission grid and exception editor.
 
 ## Working agreements
 
@@ -75,11 +75,54 @@ Agreed order, including the four decisions in [Admin UI and configuration](ADMIN
 | 4.4 ✓ | Preview and apply with the same validator and revision rules. | Test a fresh installation, repeated YAML-only edits, equal numbers from different databases and the [retirement cases](#import-and-retirement). Reject stale changes. Allow identical retries without writes. |
 | 4.5 ✓ | Add Admin navigation, read-only People and effective access. | Deny non-admin requests directly. Show Bob's grants, limits and their sources. Mark the recovery admin. Revoke admin and verify the next request fails. |
 | 4.6 ✓ | Edit people and memberships. Add shared save, conflict, audit and read-only checks. | Race the first Admin save against an unversioned import. Test recovery, disabling a live user and preserving input on conflict. Roll back on audit failure. Verify the [writer rules](#configuration-writers) for each later page. |
-| 4.7 | Edit roles, zone defaults and installation-wide flags. | Show self-grants and affected people, including loss of admin. Test exposure at 1,000 and 1,001 casts and removal of memberships and retained permissions. |
-| 4.8 | Add system and tool exceptions and parameter limits. | Run [Bob's cases](ACCESS-AND-ADMIN.md#acceptance-cases). Show widening on reset, a competing unrestricted grant and the impact on old casts after a move. |
-| 4.9 | Manage zones, systems and recording policy. | Verify new-zone reviewer coverage, safe defaults, stable IDs on rename, retirement with children and refusal of incompatible recording policies. |
-| 4.10 | Create and edit tools, arguments and placement. | Compare browser and YAML validation. Show inherited launch access, reject broken limits, require explicit Podman grants and test copy, retirement and return. Saving never launches a process. |
-| 4.11 | Add read-only History, version inspection and safe differences. | Trace a terminal to its version. Distinguish browser actors from CLI imports. Verify redaction, authorization and auditing of explicit definition views. |
+| 4.7 ✓ | Role lifecycle, installation-wide flags and the shared editor. Today's permission semantics throughout. | Add a role with a fixed ID, change its description, Admin and Manage all terminals, and remove it with its memberships and all its settings, also those retained for retired scopes. Work out affected people from their whole set of roles: who stays an admin, or keeps a command, through another role is not listed as losing it, and a command kept only within narrower limits is a partial loss. Show self-grants and the saving admin's own loss of admin. Confirm new admins and removal on the server; show Manage all terminals without confirmation. Keep sensitive limits hidden in summaries and removal previews. An unchanged save writes nothing. Roll back the role, memberships, settings and history together when the audit entry fails. Save with exactly the privileges README names. Verify the [writer rules](#configuration-writers) with a role save. All People page checks keep passing. |
+| 4.8 | Permission model and migration, as in [Permission rules](PERMISSION-RULES.md). | See [acceptance criteria for 4.8](#48--permission-model-and-migration). |
+| 4.9 | Rules editor, replacing the original permission grid and exception editor. | Show each command's resolved rules with the deciding rule, tier and scope for each person, every matching Allow, and when default denial decides. Preview every [change that can widen access](PERMISSION-RULES.md#changes-that-can-widen-access) and switching a tier from `merge` to `replace`, on every command below the change. Mark rules with no effect today. Keep empty replacements through save, export and import. Count newly visible earlier recordings through 1,001. |
+| 4.10 | Manage zones, systems and recording policy. | Verify new-zone reviewer coverage, safe defaults, stable IDs on rename, retirement with children and refusal of incompatible recording policies. |
+| 4.11 | Create and edit tools, arguments, placement and command variants. | Compare browser and YAML validation. Show inherited launch access, test copy, retirement and return. Create a restricted variant of a command with its own grants, its recordings kept apart from the original's. Saving never launches a process. |
+| 4.12 | Add read-only History, version inspection and safe differences. | Trace a terminal to its version. Distinguish browser actors from CLI imports. Verify redaction, authorization and auditing of explicit definition views. |
+
+#### 4.8 — Permission model and migration
+
+**Decide before starting.** Each of these changes what the resolver, the migration or its report must do.
+
+- Which stable identifiers direct user rules use.
+- What happens to rules naming a deleted role. Until then, removing a role keeps today's behaviour from 4.7.
+- What admin covers beyond reviewer.
+- How existing recording permissions (own replay, and others' replay and download per role) map onto the user, reviewer and admin kinds of role.
+
+**Resolver.**
+
+- Every example in Permission rules passes as written: the mixed and merge examples, the compact view and the common configurations.
+- Test tiers, with Allow winning among roles; `merge` and `replace`, including an empty replacement and copying entries to remove one; a user Deny on the command being final; default deny; and a user rule inherited from the zone outranking a role rule on the command.
+- All backends follow the same rules, Podman included. No backend gets special handling.
+
+**Launch migration.**
+
+- Evaluating every person against every command gives the same decision before and after. Migration stops on any difference it can't explain.
+- Explicit launch, Podman's current protection included, is preserved with ordinary rules: `all: deny` and replacements keeping only the command's own entries.
+- A grant with parameter limits becomes a separate restricted command. For each split command, the original's permitted launches equal the combined launches of the command and its variants. The report names each variant, with its original command and role.
+
+**Recordings.**
+
+- A person's highest assigned kind of role decides what they see on commands they may run: a user their own recordings, a reviewer or admin everyone's, earlier ones included. Without launch permission nobody sees a command's recordings, owners and admins included. Nobody sees a retired command's recordings.
+- Earlier recordings of a split command stay with the original command. The report names everyone who loses access through the split.
+- The report names every gain and loss per person and command, for replay and download.
+
+**Exposure.**
+
+- Granting launch to a reviewer or admin, adding someone to such a role, changing a role's kind, moving a command and returning a retired command count the newly visible earlier recordings. So does switching a tier from `merge` to `replace` where it removes an inherited denial.
+- Count through 1,001, so that exactly 1,000 shows differently from “more than 1,000”.
+
+**Everything that explains access.**
+
+- The People page names the deciding rule, its tier and its scope.
+- [Bob's cases](ACCESS-AND-ADMIN.md#acceptance-cases) are rewritten for the model and pass through the API and the page.
+
+**Files and documents.**
+
+- Export and import round-trip the new format, empty replacements included, with a decided way to handle files in the old one. The [writer rules](#configuration-writers) hold for imports in the new format.
+- Access and administration, Admin UI and Design describe the new model. Permission rules changes status only with the owner's approval.
 
 #### Configuration writers
 
@@ -93,7 +136,7 @@ Create the local CA, server certificate, first admin certificate and identity ma
 
 ### 6. Zone editors
 
-First enforce admin-controlled allowlists for local accounts, SSH host/account pairs and secrets. Start empty. Then let trusted zone editors maintain local and SSH tools and grant existing roles launch rights, including their own. Test cross-zone requests, shared accounts, recording restrictions, membership changes and Podman restrictions.
+First enforce admin-controlled allowlists for local accounts, SSH host/account pairs and secrets. Start empty. Then let trusted zone editors maintain local and SSH tools and grant existing roles launch rights, including their own. Design a final Deny for groups and zones first, as [Permission rules](PERMISSION-RULES.md#final-deny) defers it to delegation. Test cross-zone requests, shared accounts, recording restrictions, membership changes and Podman restrictions.
 
 ## Implementation contract for milestone 2
 
