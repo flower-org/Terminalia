@@ -181,10 +181,25 @@ public final class Upgrade {
   private final GatewayClaim.Times times;
   private final AtomicBoolean lost = new AtomicBoolean();
   /**
-   * Told where it is, for tests that make two of them overlap: "eligible", "owned", "unmarked" (roll-back), and the name
-   * of each step it ran.
+   * Told where it is, for tests that stop it there, or make two of them overlap: "eligible", "owned", "unmarked"
+   * (roll-back), the name of each step it ran, and those below. Nothing is told otherwise: it does nothing then.
    */
   private final Consumer<String> checkpoint;
+
+  /** Once schema_upgrade is there, before the tables are marked. */
+  static final String SET_UP = "B";
+  /** In the transactions of the mark, the data and the finish, before each commits: stopped there, none of it is. */
+  static final String MARKING = "M uncommitted";
+  static final String WRITING = "D uncommitted";
+  static final String FINISHING = "F uncommitted";
+  /** Once the data is written, and committed. */
+  static final String WRITTEN = "D";
+  /** Once the validation is recorded, before the columns of version 8 are dropped. */
+  static final String VALIDATED = "V";
+  /** Once the tables are of version 9, and the lease given back. */
+  static final String FINISHED = "F";
+  /** In a roll-back, once schema_upgrade is dropped, before the claims table is renamed back. */
+  static final String DROPPED = "schema_upgrade dropped";
   private @Nullable GatewayClaim lease;
 
   public Upgrade(Database database, PrintStream out) {
@@ -202,12 +217,12 @@ public final class Upgrade {
   static final String PROCEDURE =
       """
       Before the upgrade:
-        1. Stop every gateway, and turn off automatic restarts (for example systemctl disable --now).
+        1. Stop every gateway, and turn off automatic restarts, for example with systemctl disable --now.
         2. Stop any scheduled imports.
         3. Take an export and a database backup.
         4. Install the new JAR.
-        5. Run upgrade --preview, then upgrade, with an account that can create, alter and drop tables.
-        6. Start the new gateway, and turn restarts back on.
+        5. Run upgrade --preview, then upgrade, with an account that can create, alter and drop tables in the database.
+        6. Grant the gateway's account its privileges on the renamed table, start the new gateway, and turn restarts back on.
       """;
 
   // ---------------------------------------------------------------------------------------------------------- P
@@ -356,6 +371,7 @@ public final class Upgrade {
       if (preflight.version() == FROM) {
         // B
         join(database.unretried(db -> db.query(SCHEMA_UPGRADE).execute().mapEmpty()));
+        checkpoint.accept(SET_UP);
         // M
         mark(preflight.revision());
         out.println("M: the tables are marked as being upgraded (version " + Database.UPGRADING + ")");
@@ -365,7 +381,9 @@ public final class Upgrade {
       Owned owned = own();
       Progress at = owned.progress();
       if (at == null) {
-        if (owned.renamed()) {
+        // Put back only for version 8. At version 9 another upgrade finished with this renaming, and the gateways of
+        // version 9 need the table as it is now
+        if (owned.version() == FROM && owned.renamed()) {
           undo(CLAIMS, UNDO_CLAIMS);
         }
         throw new StoppedException(
@@ -418,6 +436,10 @@ public final class Upgrade {
               .execute(Tuple.of(TO, Stage.MARKED.name(), revision, now(), now()));
         })
         .compose(x -> db.preparedQuery("UPDATE schema_version SET version = ?").execute(Tuple.of(Database.UPGRADING)))
+        .map(x -> {
+          checkpoint.accept(MARKING);
+          return x;
+        })
         .mapEmpty()));
   }
 
@@ -625,10 +647,14 @@ public final class Upgrade {
                     .compose(x -> db.preparedQuery(
                             "UPDATE schema_upgrade SET stage = ?, revision = ?, updated_at = ? WHERE id = 1")
                         .execute(Tuple.of(Stage.DATA.name(), revision.number(), now())))
-                    .map(x -> "D: the launch rules and variants are written, as revision " + revision.number()));
+                    .map(x -> {
+                      checkpoint.accept(WRITING);
+                      return "D: the launch rules and variants are written, as revision " + revision.number();
+                    }));
           });
         }))));
     out.println(done);
+    checkpoint.accept(WRITTEN);
   }
 
   // ---------------------------------------------------------------------------------------------------------- V
@@ -650,6 +676,7 @@ public final class Upgrade {
         .execute(Tuple.of(Stage.VALIDATED.name(), now()))
         .mapEmpty()));
     out.println("V: everyone may launch what they could, and nothing else");
+    checkpoint.accept(VALIDATED);
   }
 
   /**
@@ -717,9 +744,14 @@ public final class Upgrade {
           return db.preparedQuery("UPDATE schema_upgrade SET stage = ?, updated_at = ?, finished_at = ? WHERE id = 1")
               .execute(Tuple.of(Stage.FINISHED.name(), now(), now()));
         })
+        .map(x -> {
+          checkpoint.accept(FINISHING);
+          return x;
+        })
         .compose(x -> held.giveBack(db))));
     lease = null;
     out.println("F: version " + TO);
+    checkpoint.accept(FINISHED);
   }
 
   // ---------------------------------------------------------------------------------------------------------- roll-back
@@ -768,6 +800,7 @@ public final class Upgrade {
       }
       // Version 8 now, with the claims table still renamed: no upgrade can mark the tables until it's back
       join(database.unretried(db -> db.query("DROP TABLE IF EXISTS schema_upgrade").execute().mapEmpty()));
+      checkpoint.accept(DROPPED);
       undo(CLAIMS, UNDO_CLAIMS);
       out.println("Rolled back: the tables are of version " + FROM + ", as before");
     } finally {

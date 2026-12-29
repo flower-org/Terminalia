@@ -1,6 +1,8 @@
 # 4.8a plan: resolver, persistence, launch migration and equivalence check
 
-**Status:** plan revision 3, approved for implementation on 2026-12-27, with the four requirements under [Implementation requirements](#implementation-requirements). Final acceptance depends on code review and independent testing. It merges the earlier revisions and the reviews into one current plan. Where they differ, this file supersedes them.
+**Status:** plan revision 3, approved for implementation on 2026-12-27, with the four requirements under [Implementation requirements](#implementation-requirements). Accepted on 2026-12-29 after code review and independent testing. It merges the earlier revisions and the reviews into one current plan. Where they differ, this file supersedes them.
+
+**Progress:** complete. Steps 1–6 reviewed, approved and committed (0c0c358). Step 7, the integration cases and operational docs, approved on 2026-12-29 after GatewayIT, UpgradeIT and UpgradeTest passed on MariaDB 11.4.5 and MySQL 8.4.13, with the Galera cases verified earlier.
 
 Part of [4.8, Permission model and migration](ACCESS-ROADMAP.md#48--permission-model-and-migration). 4.8b covers recording visibility, role-kind migration, exposure counting and the migration report. 4.8c covers People explanations, Bob's acceptance cases and the remaining docs. [Permission rules](PERMISSION-RULES.md) stays untouched, and so does its proposal status.
 

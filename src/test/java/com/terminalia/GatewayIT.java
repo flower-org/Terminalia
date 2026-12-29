@@ -22,7 +22,9 @@ import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.Json;
 import com.terminalia.db.TerminalStore;
 import com.terminalia.db.ToolStore;
+import com.terminalia.db.Upgrade;
 import com.terminalia.db.UserStore;
+import com.terminalia.db.V8Database;
 import com.terminalia.recording.FailingFile;
 import com.terminalia.recording.RecordingFile;
 import com.terminalia.recording.RecordingReads;
@@ -33,10 +35,12 @@ import com.terminalia.terminal.TestBackends;
 import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Tool;
+import com.terminalia.tool.ToolAccess;
 import io.vertx.core.Promise;
 import io.vertx.sqlclient.Tuple;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -4446,7 +4450,15 @@ class GatewayIT {
 
   /** As the import would read it with the settings of the test: Alice is the admin they name. */
   private static ImportFile people(String bob) {
-    return ImportFile.parse(peopleYaml(bob)).withAdmin(ALICE);
+    return people(1, bob);
+  }
+
+  private static String peopleYaml(int format, String bob) {
+    return (format == 2 ? "format: 2\n" : "") + peopleYaml(bob);
+  }
+
+  private static ImportFile people(int format, String bob) {
+    return ImportFile.parse(peopleYaml(format, bob)).withAdmin(ALICE);
   }
 
   private static String idIn(Database database, String identity) {
@@ -4470,9 +4482,12 @@ class GatewayIT {
     return assertThrows(CompletionException.class, future::join).getCause();
   }
 
+  /** In both formats. */
   private static void assertNeedsRevision(Database database, String bob) {
-    Throwable refused = refusal(new ToolStore(database).replaceAll(people(bob)));
-    assertTrue(String.valueOf(refused).contains("the file has no revision"), String.valueOf(refused));
+    for (int format : new int[] {1, 2}) {
+      Throwable refused = refusal(new ToolStore(database).replaceAll(people(format, bob)));
+      assertTrue(String.valueOf(refused).contains("the file has no revision"), format + ": " + refused);
+    }
   }
 
   private static String bobsName(Database database) {
@@ -4484,15 +4499,16 @@ class GatewayIT {
    * versioned import, nor after a restart. What's saved stays. A save against a revision an import has replaced is
    * refused.
    */
-  @Test
-  void aSaveInTheBrowserEndsUnversionedImports() throws Exception {
-    String name = "terminalia_writers_" + ProcessHandle.current().pid();
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  void aSaveInTheBrowserEndsUnversionedImports(int format) throws Exception {
+    String name = "terminalia_writers_" + ProcessHandle.current().pid() + "_" + format;
     createDatabase(name);
     try {
       try (Database database = database(name)) {
         database.prepare(true).join();
-        Configuration.Revision first = new ToolStore(database).replaceAll(people("Bob")).join().revision();
-        new ToolStore(database).replaceAll(people("Bobby")).join();
+        Configuration.Revision first = new ToolStore(database).replaceAll(people(format, "Bob")).join().revision();
+        new ToolStore(database).replaceAll(people(format, "Bobby")).join();
         // The import committed first: the browser saw the first revision
         List<String> before = written(database);
         var stale = assertInstanceOf(AdminWriter.Conflict.class, refusal(rename(database, first, "bob@example.com", "Rob")));
@@ -4505,7 +4521,7 @@ class GatewayIT {
         assertFalse(unchanged.changed());
         assertEquals(at, unchanged.revision());
         assertEquals(before, written(database));
-        assertEquals("0", previewed(database, peopleYaml("Robert"), ALICE, false).get(0));
+        assertEquals("0", previewed(database, peopleYaml(format, "Robert"), ALICE, false).get(0));
 
         AdminWriter.Saved saved = rename(database, at, "bob@example.com", "Rob").join();
         assertTrue(saved.changed());
@@ -4529,9 +4545,13 @@ class GatewayIT {
             List.of(alice + " 127.0.0.1 Changed user bob@example.com in the browser: displayName. Revision " + saved.revision().number()),
             rows(database, "SELECT CONCAT(user_id, ' ', source_address, ' ', details) FROM audit_events WHERE event_type = 'CONFIGURE' AND outcome = 'ALLOWED'"));
 
-        // After a versioned import, too
-        String current = Export.of(database).join();
+        // After a versioned import, too: an export, or a file of format 1 with the revision
+        String current =
+            format == 2
+                ? Export.of(database).join()
+                : "revision: " + state(database).revision() + "\n" + peopleYaml("Rob");
         assertEquals("0", load(database, current.replace("displayName: Alice", "displayName: Alicia"), ALICE).get(0));
+        assertEquals(List.of("Alicia"), rows(database, "SELECT display_name FROM users WHERE cert_identity = '" + ALICE + "'"));
         assertTrue(state(database).adminEdited());
         AdminWriter.Saved again = rename(database, state(database).revision(), "bob@example.com", "Robin").join();
         assertNeedsRevision(database, "Robert");
@@ -5689,5 +5709,219 @@ class GatewayIT {
     assertEquals(
         expected.stream().map(Json.MAPPER::readTree).toList(), actual.stream().map(Json.MAPPER::readTree).toList(),
         () -> "expected " + expected + ", got " + actual);
+  }
+
+  // ---------------------------------------------------------------------------------------------------- 4.8a step 7
+
+  /** A second gateway, set up as this one is, on the database {@code name}, with {@code more} settings. */
+  private static ConfigurableApplicationContext gatewayOn(String name, String suffix, List<String> more) throws IOException {
+    List<String> own = new ArrayList<>();
+    for (String setting : settings) {
+      if (!List.of("--terminalia.database.name=", "--terminalia.database.create-schema=", "--terminalia.recordings.directory=")
+          .stream().anyMatch(setting::startsWith)) {
+        own.add(setting);
+      }
+    }
+    own.addAll(
+        List.of(
+            "--terminalia.database.name=" + name, "--terminalia.database.create-schema=false",
+            "--terminalia.recordings.directory=" + Files.createDirectories(directory.resolve("recordings-" + suffix))));
+    own.addAll(more);
+    return new SpringApplicationBuilder(TerminaliaApplication.class).run(own.toArray(String[]::new));
+  }
+
+  /**
+   * A database of version 8 with this test's tools, upgraded: a gateway on it offers everyone what ToolStore says they
+   * may launch, which is what they could, with the same limits. A variant takes only what the role's limits took, and
+   * the base takes nothing of the role, through the API.
+   */
+  @Test
+  void anUpgradedDatabaseOffersEveryoneWhatTheyCouldLaunch() throws Exception {
+    String suffix = ProcessHandle.current().pid() + "_upgraded";
+    String name = "terminalia_" + suffix;
+    createDatabase(name);
+    ConfigurableApplicationContext upgraded = null;
+    try (Database database = database(name)) {
+      V8Database.createTables(database);
+      // Previews show the command: only of tools that show it
+      String shown =
+          tools
+              .replace("- { id: cat, name: Echo,", "- { id: cat, name: Echo, showCommand: true,")
+              .replace("  - id: script\n", "  - id: script\n    showCommand: true\n");
+      assertEquals(2, shown.split("showCommand: true", -1).length - tools.split("showCommand: true", -1).length, shown);
+      V8Database.write(database, shown);
+      Map<String, Map<String, Set<String>>> before = V8Database.launchesBefore(database);
+      Set<String> bobsScript = java.util.Objects.requireNonNull(before.get("bob@example.com").get("script"));
+      assertTrue(bobsScript.size() == 1 && bobsScript.iterator().next().contains("one"), before.toString());
+      new Upgrade(database, new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)).run();
+      assertEquals(List.of("9"), rows(database, "SELECT version FROM schema_version"));
+      assertEquals(before, V8Database.launchesAfter(database));
+
+      upgraded = gatewayOn(name, suffix, List.of());
+      String there = "localhost:" + upgraded.getEnvironment().getProperty("local.server.port");
+      ToolStore store = new ToolStore(database);
+      for (var who : Map.of("alice@example.com", alice, "bob@example.com", bob).entrySet()) {
+        Set<String> expected = new java.util.TreeSet<>();
+        for (ToolAccess access : store.permitted(idIn(database, who.getKey())).join()) {
+          if (ToolAccess.problems(access.tool(), access.recordingOptional()).isEmpty()) {
+            expected.add(access.tool().id());
+          }
+        }
+        Set<String> offered = new java.util.TreeSet<>();
+        body(send(there, who.getValue(), "GET", "/api/v1/tools", null, false), 200)
+            .get("items")
+            .forEach(t -> offered.add(t.get("id").asString()));
+        assertEquals(expected, offered, who.getKey());
+        assertFalse(offered.isEmpty(), who.getKey());
+      }
+      assertTrue(Set.of(SCRIPT, ARGUMENTS, "cat").stream().allMatch(
+          id -> rows(database, "SELECT id FROM tools").contains(id)));
+      // The limits, by previews, which check them as launches do
+      Map<String, Integer> previews = new java.util.LinkedHashMap<>();
+      previews.put(SCRIPT + " {\"word\":\"one\"}", 200);
+      previews.put(SCRIPT + " {\"word\":\"two\"}", 403);
+      previews.put("script {\"word\":\"one\"}", 403);
+      previews.put(ARGUMENTS + " {\"fix\":true}", 200);
+      previews.put(ARGUMENTS + " {\"fix\":false}", 403);
+      previews.put("cat {}", 200);
+      for (var preview : previews.entrySet()) {
+        String[] parts = preview.getKey().split(" ", 2);
+        HttpResponse<String> response =
+            send(there, bob, "POST", "/api/v1/tools/" + parts[0] + "/preview", "{\"params\":" + parts[1] + "}", true);
+        assertEquals(preview.getValue(), response.statusCode(), preview.getKey() + ": " + response.body());
+      }
+    } finally {
+      if (upgraded != null) {
+        upgraded.close();
+      }
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /** What README says an export and a preview may read: no more. */
+  private static final List<String> README_READS =
+      List.of(
+          "schema_version", "configuration", "users", "user_roles", "roles", "scopes", "tools", "tool_versions",
+          "role_permissions", "launch_role_rules", "launch_user_rules", "recordings", "terminals");
+
+  /** An export, and a preview of what it would change, with only the privileges README names for them. */
+  @Test
+  void exportsAndPreviewsWithThePrivilegesReadmeNames() throws Exception {
+    String suffix = String.valueOf(ProcessHandle.current().pid());
+    String name = "terminalia_reads_" + suffix;
+    String account = "terminalia_rd_" + suffix;
+    String password = "rd-" + UUID.randomUUID();
+    createDatabase(name);
+    boolean accountCreated = false;
+    try {
+      try (Database owner = database(name)) {
+        owner.prepare(true).join();
+        new ToolStore(owner).replaceAll(ImportFile.parse(tools).withAdmin(ALICE)).join();
+      }
+      try {
+        strings("CREATE USER '" + account + "'@'%' IDENTIFIED BY '" + password + "'");
+        accountCreated = true;
+      } catch (CompletionException e) {
+        assumeTrue(false, "The account may not create others: " + e.getCause());
+      }
+      for (String table : README_READS) {
+        strings("GRANT SELECT ON " + name + "." + table + " TO '" + account + "'@'%'");
+      }
+      TerminaliaProperties.Database db = context.getBean(TerminaliaProperties.class).database();
+      TerminaliaProperties.Database reads =
+          new TerminaliaProperties.Database(db.hosts(), name, account, password, 1, false, false, db.responseTimeout());
+      try (Database reader = new Database(reads, Runnable::run)) {
+        String exported = Export.of(reader).join();
+        assertTrue(exported.startsWith("format: 2\n") && exported.contains("id: " + SCRIPT), exported);
+        String renamed = exported.replace("displayName: Bob\n", "displayName: Robert\n");
+        assertNotEquals(exported, renamed);
+        List<String> preview = previewed(reader, renamed, ALICE, false);
+        assertEquals("0", preview.get(0), preview.get(1));
+        assertTrue(preview.get(1).contains("bob@example.com"), preview.get(1));
+      }
+      // The launch rules are needed: without them, nothing is exported
+      strings("REVOKE SELECT ON " + name + ".launch_role_rules FROM '" + account + "'@'%'");
+      try (Database reader = new Database(reads, Runnable::run)) {
+        assertThrows(CompletionException.class, () -> Export.of(reader).join());
+      }
+    } finally {
+      if (accountCreated) {
+        strings("DROP USER '" + account + "'@'%'");
+      }
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  private static JsonNode changeOf(JsonNode changes, String tool) {
+    for (JsonNode change : changes) {
+      if (change.get("tool").get("id").asString().equals(tool)) {
+        return change;
+      }
+    }
+    throw new AssertionError(tool + " isn't in " + changes);
+  }
+
+  private static JsonNode memberOf(JsonNode losses, String identity) {
+    for (JsonNode loss : losses) {
+      if (loss.get("member").get("certIdentity").asString().equals(identity)) {
+        return loss;
+      }
+    }
+    throw new AssertionError(identity + " isn't in " + losses);
+  }
+
+  /**
+   * Through the API: removing a role that denies is a gain, removing one that allows a loss, and a People preview shows
+   * the gain too, each with the rules that decide now.
+   */
+  @Test
+  void removalsAndPeoplePreviewsShowGainsAndLosses() throws Exception {
+    try {
+      importTools(tools);
+      String bobId = userId("bob@example.com");
+      // Written to the database, as an import of format 1 can't say it: all may launch secret, but not blockers
+      strings("INSERT INTO roles (id, description, manage_terminals, admin) VALUES ('blockers', NULL, 0, 0)");
+      strings("INSERT INTO user_roles (user_id, role_id) VALUES (?, 'blockers')", bobId);
+      strings("UPDATE scopes SET launch_all = 'ALLOW' WHERE id = 'tool:secret'");
+      strings("INSERT INTO launch_role_rules (scope_id, role_id, decision) VALUES ('tool:secret', 'blockers', 'DENY')");
+      List<String> ids = new ArrayList<>();
+      get(bob, "/tools").get("items").forEach(t -> ids.add(t.get("id").asString()));
+      assertFalse(ids.contains("secret"), ids.toString());
+      String now = "{\"revision\":\"" + revisionNow() + "\"";
+
+      JsonNode gained =
+          changeOf(
+              memberOf(body(roles(alice, "POST", "/blockers/deletion/preview", now + "}"), 200)
+                      .get("impact").get("removal").get("losses"), "bob@example.com")
+                  .get("launches"),
+              "secret");
+      assertTrue(gained.get("allowed").asBoolean(), gained.toString());
+      assertEquals("RULES", gained.get("because").asString());
+      assertEquals("ALL", gained.get("sources").get(0).get("tier").asString(), gained.toString());
+      assertEquals("ALLOW", gained.get("sources").get(0).get("decision").asString(), gained.toString());
+
+      JsonNode lost =
+          changeOf(
+              memberOf(body(roles(alice, "POST", "/staff/deletion/preview", now + "}"), 200)
+                      .get("impact").get("removal").get("losses"), "bob@example.com")
+                  .get("launches"),
+              "cat");
+      assertFalse(lost.get("allowed").asBoolean(), lost.toString());
+      assertEquals("RULES", lost.get("because").asString());
+
+      JsonNode person = body(admin(alice, "POST", "/" + bobId + "/preview", now + ",\"roles\":[\"staff\"]}"), 200).get("impact");
+      JsonNode bobs = person.get("launches").get(0);
+      assertEquals("bob@example.com", bobs.get("certIdentity").asString());
+      JsonNode again = changeOf(bobs.get("changes"), "secret");
+      assertTrue(again.get("allowed").asBoolean(), again.toString());
+      assertEquals("ALL", again.get("sources").get(0).get("tier").asString(), again.toString());
+      assertEquals(1, bobs.get("changes").size(), bobs.toString());
+    } finally {
+      strings("DELETE FROM launch_role_rules WHERE role_id = 'blockers'");
+      strings("DELETE FROM user_roles WHERE role_id = 'blockers'");
+      strings("DELETE FROM roles WHERE id = 'blockers'");
+      strings("UPDATE scopes SET launch_all = NULL WHERE id = 'tool:secret'");
+      importTools(tools);
+    }
   }
 }

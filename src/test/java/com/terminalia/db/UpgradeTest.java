@@ -217,4 +217,15 @@ class UpgradeTest {
       }
     }
   }
+
+  /** What upgrade --preview prints is what README says, step by step. */
+  @Test
+  void printsTheProcedureReadmeHas() throws Exception {
+    String readme = java.nio.file.Files.readString(java.nio.file.Path.of("README.md")).replace("`", "");
+    List<String> steps = Upgrade.PROCEDURE.lines().map(String::strip).filter(line -> line.matches("\\d\\. .*")).toList();
+    assertEquals(6, steps.size(), Upgrade.PROCEDURE);
+    for (String step : steps) {
+      assertTrue(readme.contains("\n" + step + "\n"), step);
+    }
+  }
 }

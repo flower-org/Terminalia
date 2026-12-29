@@ -1,8 +1,8 @@
 # Terminalia access and administration roadmap
 
-**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.7 complete**
+**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.7 and 4.8a complete**
 
-[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.8, the [permission model](PERMISSION-RULES.md) and its migration**. Steps 4.7–4.12 were renumbered once that model was proposed: its rules editor replaces the original permission grid and exception editor.
+[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The next task is **4.8b**: recording visibility, role-kind migration, exposure counting and the migration report, the second part of 4.8, the [permission model](PERMISSION-RULES.md) and its migration ([plan for 4.8a](PLAN-4.8a.md)). Steps 4.7–4.12 were renumbered once that model was proposed: its rules editor replaces the original permission grid and exception editor.
 
 ## Working agreements
 
