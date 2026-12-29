@@ -46,9 +46,6 @@ function place(scope) {
   return `tool ${scope.name}${retired}`;
 }
 
-/** Where a tool's setting is, said from the tool. */
-const from = (scope, tool) => (scope.kind === 'TOOL' && scope.id === tool.id ? 'its own permission' : `inherited from ${place(scope)}`);
-
 function limitText({ parameter, hidden, values, min, max }) {
   if (hidden) return `${parameter}: limited, not shown`;
   const parts = [];
@@ -59,38 +56,59 @@ function limitText({ parameter, hidden, values, min, max }) {
   return parts.join(', ');
 }
 
-const OWN_PERMISSION = { EXPLICIT_LAUNCH: 'this tool needs an Allow of its own', PODMAN: 'a Podman tool needs an Allow of its own' };
+const DECIDES = { ALLOW: 'allows', DENY: 'denies' };
 
-function sourceText(source, launch) {
-  const { role, scope } = source;
-  switch (source.outcome) {
-    case 'ALLOWED': {
-      const limits = source.limits ? `, limited to ${source.limits.map(limitText).join('; ')}` : '';
-      const narrowsNothing = source.limits && launch.unlimited ? '. Another role allows it without limits, so these narrow nothing' : '';
-      return `Allowed through ${role}, ${from(scope, launch.tool)}${limits}${narrowsNothing}`;
-    }
-    case 'DENIED':
-      return `${role} denies launching it on ${scope.kind === 'TOOL' ? 'the tool itself' : place(scope)}, overriding what it allows for ${place(source.overrides)}`;
-    case 'NEEDS_OWN':
-      return `${role} allows ${place(scope)}, but that isn't enough: ${OWN_PERMISSION[launch.ownPermission] ?? 'this tool needs an Allow of its own'}`;
-    case 'BROKEN_LIMITS':
-      return `${role} would allow it, but its limits don't suit the tool, so it allows nothing: ${source.problem}`;
-    default:
-      return `${role}: ${source.outcome}`;
-  }
+/** One rule that decides, said from the tool. */
+function sourceText(source, tool) {
+  const who = source.tier === 'USER' ? 'Their own rule' : source.tier === 'ALL' ? 'The rule for everyone' : source.role;
+  const where = source.scope.kind === 'TOOL' && source.scope.id === tool.id ? 'on the tool itself' : `on ${place(source.scope)}, inherited`;
+  return `${who} ${DECIDES[source.decision] ?? 'denies'} launching it ${where}`;
 }
 
+/** Why the rules that decide are those, of the nearest tier that has any. */
+function tierText(launch) {
+  if (launch.decidedBy === 'USER') return "Their own rule decides, whatever their roles' rules say.";
+  if (launch.decidedBy === 'ROLE') {
+    const both = launch.sources.some((s) => s.decision === 'ALLOW') && launch.sources.some((s) => s.decision === 'DENY');
+    return both ? "Their roles' rules decide: an Allow of one role wins over a Deny of another." : "Their roles' rules decide.";
+  }
+  if (launch.decidedBy === 'ALL') return 'Neither they nor their roles have a rule for it: the rule for everyone decides.';
+  return 'No rule allows it.';
+}
+
+const where = (change) => [change.zone.name, change.system?.name].filter(Boolean).join(' / ');
+
 function launchItem(launch) {
-  const where = [launch.zone.name, launch.system?.name].filter(Boolean).join(' / ');
+  const variant = launch.variant
+    ? `A variant of ${launch.variant.base.name}${launch.variant.limits.length ? `, limited to ${launch.variant.limits.map(limitText).join('; ')}` : ''}.`
+    : null;
   return element(
     'li',
     {},
     element('strong', { textContent: launch.tool.name }),
-    element('span', { className: 'soft', textContent: `  ${where}` }),
+    element('span', { className: 'soft', textContent: `  ${where(launch)}` }),
     element('p', { className: launch.allowed ? '' : 'soft', textContent: launch.allowed ? 'May launch it' : 'May not launch it' }),
+    variant ? element('p', { className: 'soft', textContent: variant }) : null,
     ...launch.problems.map((problem) => element('p', { className: 'error', textContent: `Nobody can: ${problem}` })),
-    ...launch.sources.map((source) => element('p', { className: 'soft', textContent: sourceText(source, launch) })),
+    element('p', { className: 'soft', textContent: tierText(launch) }),
+    ...launch.sources.map((source) => element('p', { className: 'soft', textContent: `${sourceText(source, launch.tool)}.` })),
   );
+}
+
+/** A tool someone may launch now and couldn't before, or the other way round, with the rules that decide now. */
+const NOT_FOR_RULES = {
+  DISABLED: "they're disabled, so they can't sign in",
+  REMOVED: "they're removed",
+  RETIRED: "it's retired",
+  UNUSABLE: "it can't be used as it's stored, though the rules allow it",
+};
+
+function launchChangeText(change) {
+  const rules = change.sources.length ? change.sources.map((s) => sourceText(s, change.tool)).join('; ') : 'no rule allows it';
+  const why = NOT_FOR_RULES[change.because] ?? rules;
+  if (!change.allowed) return `Can no longer launch ${change.tool.name} (${where(change)}): ${why}.`;
+  const again = change.because === 'ENABLED' ? ', as they can sign in again' : '';
+  return `May launch ${change.tool.name} (${where(change)}) now${again}: ${why}.`;
 }
 
 const LEVEL = { NONE: 'none', REPLAY: 'replay', DOWNLOAD: 'replay and download' };
@@ -274,6 +292,14 @@ function impactLines(answer, confirm) {
   }
   if (i.lostManage?.length) {
     shown.push(element('p', { className: 'soft', textContent: `${named(i.lostManage, i.you)} will no longer manage all terminals.` }));
+  }
+  // A removal says it member by member
+  if (!i.removal) {
+    for (const person of i.launches ?? []) {
+      for (const change of person.changes) {
+        shown.push(element('p', { className: change.allowed ? '' : 'soft', textContent: `${named([person.certIdentity], i.you)}: ${launchChangeText(change)}` }));
+      }
+    }
   }
   return shown;
 }
@@ -724,9 +750,9 @@ const roleEditing = new Map();
 function roleSettingText(setting) {
   const parts = [];
   if (setting.launch === 'ALLOW') {
-    parts.push(`launch: allow${setting.limits ? `, limited to ${setting.limits.map(limitText).join('; ')}` : ''}`);
-  } else if (setting.launch === 'NONE') {
-    parts.push("launch: none, overriding what's inherited");
+    parts.push('launch: allow');
+  } else if (setting.launch === 'DENY') {
+    parts.push('launch: deny');
   }
   if (setting.own) parts.push(`own recordings: ${LEVEL[setting.own]}`);
   if (setting.others) parts.push(`others' recordings: ${LEVEL[setting.others]}`);
@@ -735,18 +761,18 @@ function roleSettingText(setting) {
   const retired = !setting.retired
     ? ''
     : setting.launch && recordings
-      ? ". Retired: its launch setting does nothing now, but its settings for recordings still count for those made earlier"
+      ? ". Retired: its launch rule does nothing now, but its settings for recordings still count for those made earlier"
       : setting.launch
-        ? '. Retired: kept, but its launch setting does nothing now'
+        ? '. Retired: kept, but its launch rule does nothing now'
         : '. Retired: its settings for recordings still count for those made earlier';
-  const problem = setting.problem ? `. It allows nothing, as ${setting.problem}` : '';
+  const problem = setting.problem ? `. As stored, ${setting.problem}` : '';
   return `${capital(place(setting.scope))}: ${parts.join('; ') || 'nothing of its own'}${problem}${retired}`;
 }
 
 function settingsList(settings) {
   return settings.length
     ? element('ul', { className: 'settings' }, ...settings.map((s) => element('li', { className: s.retired ? 'soft' : '', textContent: roleSettingText(s) })))
-    : element('p', { className: 'soft', textContent: 'No permissions of its own' });
+    : element('p', { className: 'soft', textContent: 'No settings of its own' });
 }
 
 const roleMarks = (role) => [role.admin ? 'admin' : null, role.manageTerminals ? 'manages all terminals' : null].filter(Boolean).join(' · ');
@@ -862,15 +888,8 @@ function lossItem(loss, you) {
   const lines = [];
   if (loss.admin) lines.push(element('p', { className: 'error', textContent: 'No longer an admin.' }));
   if (loss.manageTerminals) lines.push(element('p', { textContent: 'No longer manages all terminals.' }));
-  for (const launch of loss.launches) {
-    const where = [launch.zone.name, launch.system?.name].filter(Boolean).join(' / ');
-    if (launch.all) {
-      lines.push(element('p', { textContent: `Can no longer launch ${launch.tool.name} (${where}).` }));
-    } else {
-      const removed = launch.limits ? `limited to ${launch.limits.map(limitText).join('; ')}` : 'without limits';
-      const left = launch.remaining.map((s) => `${s.role}${s.limits ? `, limited to ${s.limits.map(limitText).join('; ')}` : ''}`).join(' or ');
-      lines.push(element('p', { textContent: `${launch.tool.name} (${where}): this role allowed it ${removed}. What's left may allow less: only through ${left}.` }));
-    }
+  for (const change of loss.launches) {
+    lines.push(element('p', { className: change.allowed ? '' : 'soft', textContent: launchChangeText(change) }));
   }
   for (const lost of loss.recordings) {
     const parts = [];
@@ -893,7 +912,7 @@ function removalForm(role, revision, done) {
   const path = `/admin/roles/${encodeURIComponent(role.id)}/deletion`;
   const control = editorForm({
     saveText: 'Remove',
-    content: [element('p', { textContent: `Remove the role ${role.id}? Below is what goes, and what each of its members loses.` })],
+    content: [element('p', { textContent: `Remove the role ${role.id}? Below is what goes, and what changes for each of its members.` })],
     previewPath: () => `${path}/preview`,
     proposed: () => ({ revision: baseRevision }),
     send: (change) => call('POST', path, change),
@@ -902,17 +921,17 @@ function removalForm(role, revision, done) {
       if (!removal) return impactLines(answer, confirm);
       const retired = removal.settings.filter((s) => s.retired).length;
       const memberships = `${removal.members.length} membership${removal.members.length === 1 ? '' : 's'}`;
-      const permissions = `${removal.settings.length} permission${removal.settings.length === 1 ? '' : 's'}${retired ? `, ${retired} of them for what's retired` : ''}`;
+      const settings = `${removal.settings.length} setting${removal.settings.length === 1 ? '' : 's'}${retired ? `, ${retired} of them for what's retired` : ''}`;
       return [
-        confirm('removal', `Remove ${removal.role}, with its ${memberships} and ${permissions}. Adding ${removal.role} again gives none of them back.`),
+        confirm('removal', `Remove ${removal.role}, with its ${memberships} and ${settings}. Adding ${removal.role} again gives none of them back.`),
         ...impactLines(answer, confirm),
         element('h3', { textContent: 'Memberships that go' }),
         removal.members.length
           ? element('ul', { className: 'settings' }, ...removal.members.map((m) => element('li', { textContent: memberText(m) })))
           : element('p', { className: 'soft', textContent: 'Nobody has it.' }),
-        element('h3', { textContent: 'Permissions that go' }),
+        element('h3', { textContent: 'Settings that go' }),
         settingsList(removal.settings),
-        element('h3', { textContent: 'What each member loses' }),
+        element('h3', { textContent: 'What changes for each member' }),
         removal.losses.length
           ? element('ul', { className: 'list losses' }, ...removal.losses.map((loss) => lossItem(loss, me?.id)))
           : element('p', { className: 'soft', textContent: 'Nobody loses anything.' }),

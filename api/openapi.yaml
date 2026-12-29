@@ -1312,7 +1312,7 @@ components:
     Impact:
       type: object
       description: What a change does that matters before it's saved
-      required: [needs, newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, exposureCapped, gainedManage, lostManage]
+      required: [needs, newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, exposureCapped, gainedManage, lostManage, launches]
       properties:
         needs:
           type: array
@@ -1356,6 +1356,12 @@ components:
           type: array
           items: { type: string }
           description: Of those who no longer may
+        launches:
+          type: array
+          description: >
+            Those who may launch a tool after it's saved that they couldn't before, or the other way round, by their
+            roles' rules and their own, inherited or not. Shown, not confirmed
+          items: { $ref: "#/components/schemas/PersonLaunchChanges" }
         you:
           type: string
           description: The certificate identity of the admin saving, as these lists have it
@@ -1414,20 +1420,18 @@ components:
         retired:
           type: boolean
           description: >
-            Whether it, or what it's in, is retired. Then its launch setting does nothing, but its settings for
+            Whether it, or what it's in, is retired. Then its launch rule does nothing, but its settings for
             recordings still count for those launched before
         launch:
-          type: string
-          enum: [ALLOW, NONE]
-        limits:
-          type: array
-          description: Absent if it has none. Values of sensitive parameters, or of those the tool doesn't have, aren't shown
-          items: { $ref: "#/components/schemas/ParameterLimit" }
+          allOf: [{ $ref: "#/components/schemas/LaunchDecision" }]
+          description: The role's launch rule there. Absent if it has none
         own: { $ref: "#/components/schemas/RecordingLevel" }
         others: { $ref: "#/components/schemas/RecordingLevel" }
         problem:
           type: string
-          description: Why some of it can't be read, so that it allows nothing. Without values
+          description: >
+            Why some of it can't be read: a launch rule that can't denies, a recording setting gives nothing.
+            Without values
 
     RoleChange:
       type: object
@@ -1486,30 +1490,49 @@ components:
           description: Whether they no longer may see and end everyone's terminals
         launches:
           type: array
-          items: { $ref: "#/components/schemas/LostLaunch" }
+          description: >
+            Tools they may no longer launch, and those they may launch now, as a Deny of the role goes, measured
+            against their other roles and their own rules
+          items: { $ref: "#/components/schemas/LaunchChange" }
         recordings:
           type: array
           items: { $ref: "#/components/schemas/LostRecordings" }
 
-    LostLaunch:
+    LaunchChange:
       type: object
-      description: A tool they can't launch any more, or only within narrower limits
-      required: [tool, zone, all, remaining]
+      description: A tool someone may launch now and couldn't before, or the other way round
+      required: [tool, zone, allowed, because, sources]
       properties:
         tool: { $ref: "#/components/schemas/Scope" }
         zone: { $ref: "#/components/schemas/Place" }
         system: { $ref: "#/components/schemas/Place" }
-        all:
+        allowed:
           type: boolean
-          description: Whether they can't launch it at all then
-        limits:
+          description: Whether they may launch it now
+        because: { $ref: "#/components/schemas/LaunchChangeReason" }
+        sources:
           type: array
-          description: The removed role's limits, absent if it had none. Shown as for a person's access
-          items: { $ref: "#/components/schemas/ParameterLimit" }
-        remaining:
-          type: array
-          description: What still allows it, with those limits, which may allow less
+          description: >
+            The rules that decide now. None if no rule is for them, so that it's denied, or if the change isn't for
+            the rules: then because says why
           items: { $ref: "#/components/schemas/LaunchSource" }
+
+    LaunchChangeReason:
+      type: string
+      description: >
+        Why it changes. RULES, the rules that decide; ENABLED, a gain as they can sign in again, and the rules allow
+        it; DISABLED, a loss as they can't sign in; REMOVED, a loss as they're gone; RETIRED, a loss as the tool is
+        retired; UNUSABLE, a loss as the tool can't be used as it's stored, though the rules allow it
+      enum: [RULES, ENABLED, DISABLED, REMOVED, RETIRED, UNUSABLE]
+
+    PersonLaunchChanges:
+      type: object
+      required: [certIdentity, changes]
+      properties:
+        certIdentity: { type: string }
+        changes:
+          type: array
+          items: { $ref: "#/components/schemas/LaunchChange" }
 
     LostRecordings:
       type: object
@@ -1617,13 +1640,16 @@ components:
         name: { type: string }
         retired: { type: boolean }
 
-    LaunchOutcome:
+    LaunchTier:
       type: string
       description: >
-        ALLOWED: the role's nearest setting allows the tool. BROKEN_LIMITS: it would, but its limits don't suit the
-        tool, so it allows nothing. DENIED: it allows none, nearer than a setting that would allow it, in `overrides`.
-        NEEDS_OWN: it allows the tool's zone or system, but the tool needs a setting of its own
-      enum: [ALLOWED, BROKEN_LIMITS, DENIED, NEEDS_OWN]
+        Whose launch rules decided, from the most specific: the person's own, else their roles', where any Allow
+        wins, else the one for all
+      enum: [USER, ROLE, ALL]
+
+    LaunchDecision:
+      type: string
+      enum: [ALLOW, DENY]
 
     ParameterLimit:
       type: object
@@ -1645,47 +1671,57 @@ components:
 
     LaunchSource:
       type: object
-      required: [role, outcome, scope]
+      description: A launch rule that decided for the person
+      required: [tier, decision, scope, inherited]
       properties:
-        role: { type: string }
-        outcome: { $ref: "#/components/schemas/LaunchOutcome" }
+        tier: { $ref: "#/components/schemas/LaunchTier" }
+        role:
+          type: string
+          description: For a role's rule, the role. Absent for the person's own, or for all
+        decision: { $ref: "#/components/schemas/LaunchDecision" }
         scope:
           allOf: [{ $ref: "#/components/schemas/Scope" }]
-          description: The setting that decides, or for NEEDS_OWN the one that doesn't count
+          description: The zone, system or tool that has the rule
+        inherited:
+          type: boolean
+          description: Whether that's further out than the tool
+
+    VariantOf:
+      type: object
+      description: The tool a variant runs exactly as, and what it narrows that one's parameters to
+      required: [base, limits]
+      properties:
+        base: { $ref: "#/components/schemas/Scope" }
         limits:
           type: array
-          description: Absent if it has none. A launch must fit all of one role's
+          description: Values of sensitive parameters aren't shown
           items: { $ref: "#/components/schemas/ParameterLimit" }
-        overrides:
-          allOf: [{ $ref: "#/components/schemas/Scope" }]
-          description: For DENIED, the setting it takes the place of
-        problem:
-          type: string
-          description: For BROKEN_LIMITS, why they don't suit the tool
 
     LaunchAccess:
       type: object
-      required: [tool, zone, allowed, unlimited, problems, sources]
+      description: >
+        A tool the person may launch, or that their own rule or their roles' deny them. Not those that only the rule
+        for all, or no rule, keeps from them
+      required: [tool, zone, allowed, problems, sources]
       properties:
         tool: { $ref: "#/components/schemas/Scope" }
         zone: { $ref: "#/components/schemas/Place" }
         system: { $ref: "#/components/schemas/Place" }
         allowed: { type: boolean }
-        unlimited:
-          type: boolean
-          description: Whether a role allows it without limits, so that other roles' limits narrow nothing
-        ownPermission:
-          type: string
-          description: Why only a setting for the tool itself counts. Absent if inherited ones do
-          enum: [EXPLICIT_LAUNCH, PODMAN]
+        decidedBy:
+          allOf: [{ $ref: "#/components/schemas/LaunchTier" }]
+          description: Absent if no rule is for them, so that it's denied
         problems:
           type: array
-          description: Why nobody may launch it, whatever their roles say
+          description: Why nobody may launch it, whatever the rules say
           items: { type: string }
         sources:
           type: array
-          description: By role
+          description: The rules that decided
           items: { $ref: "#/components/schemas/LaunchSource" }
+        variant:
+          allOf: [{ $ref: "#/components/schemas/VariantOf" }]
+          description: Absent unless it's a variant
 
     RecordingLevel:
       type: string

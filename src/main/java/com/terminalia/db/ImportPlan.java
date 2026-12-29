@@ -5,9 +5,12 @@ import com.terminalia.db.Configuration.Item;
 import com.terminalia.db.Configuration.Revision;
 import com.terminalia.db.Snapshot.Permission;
 import com.terminalia.tool.Access;
+import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
+import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolPath;
+import com.terminalia.tool.Variants;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -57,10 +60,14 @@ public final class ImportPlan {
   private final List<Change> changes;
   private final List<String> problems;
   private final Verdict verdict;
+  /** For a file of format 1: how its launch settings were written as rules and variants. */
+  private final List<String> migrated;
+  /** Variants whose base changed so that they may allow more. */
+  private final List<String> widened;
 
   private ImportPlan(
       ImportFile file, Configuration.State current, Snapshot before, Snapshot after, List<Change> changes,
-      List<String> problems, Verdict verdict) {
+      List<String> problems, Verdict verdict, List<String> migrated, List<String> widened) {
     this.file = file;
     this.current = current;
     this.before = before;
@@ -68,6 +75,8 @@ public final class ImportPlan {
     this.changes = changes;
     this.problems = problems;
     this.verdict = verdict;
+    this.migrated = migrated;
+    this.widened = widened;
   }
 
   /**
@@ -94,7 +103,26 @@ public final class ImportPlan {
                 problems.add(
                     "user " + admin.certIdentity() + " can't be disabled, as the settings name them as an admin"
                         + " (terminalia.identity.admin). Change that first"));
+    problems.addAll(variantsChanged(before, file));
     Snapshot after = before.replacedBy(file);
+    List<String> migrated = List.of();
+    if (file.format() == 1) {
+      // Its launch settings are written as rules and variants, as the upgrade writes those of the database
+      // A tool the file doesn't name is retired, and keeps the rules it had, as they're stored: checked when they were
+      // written. Its settings of version 8 are long gone, so there's nothing to check them against
+      Set<String> kept = after.keptBy(file);
+      LaunchMigration.Result migration = LaunchMigration.migrate(after, Set.of(), kept);
+      List<String> differences = LaunchMigration.differences(after, migration, kept);
+      if (!differences.isEmpty()) {
+        problems.add(
+            "the file's launch settings can't be written as launch rules without changing who may launch what: "
+                + String.join("; ", differences));
+      }
+      after = migration.migrated();
+      migrated = migration.notes();
+    }
+    problems.addAll(underived(after));
+    List<String> widened = widened(before, after);
     List<Change> changes = Configuration.changes(before.items(), after.items());
     String revision = expected != null ? expected.toString() : file.revision();
     Verdict verdict;
@@ -119,7 +147,102 @@ public final class ImportPlan {
     } else {
       verdict = Verdict.APPLY;
     }
-    return new ImportPlan(file, current, before, after, changes, List.copyOf(problems), verdict);
+    return new ImportPlan(file, current, before, after, changes, List.copyOf(problems), verdict, migrated, widened);
+  }
+
+  /**
+   * What a tool is can't change: a variant stays the variant of its base, made for the same role or none, and a tool
+   * that isn't one doesn't become one. Recordings, terminals and versions go by its id.
+   */
+  private static List<String> variantsChanged(Snapshot before, ImportFile file) {
+    List<String> problems = new ArrayList<>();
+    // One variant made for a role of each base: one that the file leaves out is kept, retired
+    file.variants().forEach(
+        (id, variant) -> {
+          if (variant.generatedFor() == null) {
+            return;
+          }
+          before.variants().forEach(
+              (keptId, kept) -> {
+                if (!keptId.equals(id) && !file.variants().containsKey(keptId) && kept.of().equals(variant.of())
+                    && variant.generatedFor().equals(kept.role())) {
+                  problems.add(
+                      "tool " + id + ": variant " + keptId + " is already the one of " + variant.of()
+                          + " made for role " + kept.role() + ". List that one instead");
+                }
+              });
+        });
+    for (Tool tool : file.tools()) {
+      String id = tool.id();
+      Snapshot.Variant was = before.variants().get(id);
+      ImportFile.Variant is = file.variants().get(id);
+      boolean existed = before.tools().containsKey(id) || before.latestVersions().containsKey(id);
+      if (was != null && is == null) {
+        problems.add("tool " + id + " is a variant of " + was.of() + ", and stays one. Give the other tool another id");
+      } else if (was == null && is != null && existed) {
+        problems.add("tool " + id + " isn't a variant, and can't become one. Give the variant another id");
+      } else if (was != null && is != null && (!was.of().equals(is.of()) || !Objects.equals(was.role(), is.generatedFor()))) {
+        problems.add(
+            "tool " + id + " is a variant of " + was.of()
+                + (was.role() == null ? "" : ", made for role " + was.role())
+                + ", and that can't change. Give the variant another id");
+      }
+    }
+    return problems;
+  }
+
+  /**
+   * Variants that don't run what their base runs, with the limits they have: those the file leaves out, whose base it
+   * changes so that their limits no longer suit it. They'd be stored, and exported, as what they can't be derived as.
+   */
+  private static List<String> underived(Snapshot after) {
+    List<String> problems = new ArrayList<>();
+    after.variants().forEach(
+        (id, variant) -> {
+          Tool tool = after.tool(id);
+          Tool base = after.tool(variant.of());
+          if (tool == null || base == null) {
+            problems.add("variant " + id + ": it or its base " + variant.of() + " can't be read");
+            return;
+          }
+          List<String> unsuited = Variants.problems(base, CommandResolver.limits(tool));
+          if (!unsuited.isEmpty() || !Variants.runsAs(tool, base)) {
+            problems.add(
+                "variant " + id + " of " + variant.of() + " is left out of the file, but its limits don't suit what the"
+                    + " file has of " + variant.of() + (unsuited.isEmpty() ? "" : " (" + String.join("; ", unsuited) + ")")
+                    + ". List it, with limits that suit, to keep it, retired or not");
+          }
+        });
+    return problems;
+  }
+
+  /**
+   * Variants that may allow more than they did, because their base changed: what they narrow allows more, or it can't
+   * be told, or the base has parameters they don't narrow that it didn't have.
+   */
+  private static List<String> widened(Snapshot before, Snapshot after) {
+    List<String> widened = new ArrayList<>();
+    after.variants().forEach(
+        (id, variant) -> {
+          Snapshot.StoredTool baseWas = before.tools().get(variant.of());
+          Snapshot.StoredTool baseIs = after.tools().get(variant.of());
+          Snapshot.Scope scope = after.scopes().get(ToolPath.toolId(id));
+          if (baseWas == null || baseIs == null || baseWas.version() == baseIs.version() || scope == null
+              || scope.isRetired() || !before.variants().containsKey(id)) {
+            return;
+          }
+          Tool oldBase = before.tool(variant.of());
+          Tool newBase = after.tool(variant.of());
+          Tool derived = after.tool(id);
+          if (oldBase == null || newBase == null || derived == null) {
+            return;
+          }
+          List<String> how = Variants.widening(oldBase, newBase, CommandResolver.limits(derived));
+          if (!how.isEmpty()) {
+            widened.add(id + " (" + String.join("; ", how) + ")");
+          }
+        });
+    return widened;
   }
 
   /** Against a database that has no tables yet, as an import would create them. Reads nothing. */
@@ -180,14 +303,13 @@ public final class ImportPlan {
   /** For the audit log: one line, what matters most first. */
   String summary() {
     Set<String> active = active(after);
-    Map<List<String>, Permission> now = byRoleAndScope(after);
-    List<String> dropped = dropped(before, active, now, after.roles().keySet());
+    List<String> dropped = dropped(before, after, active);
     Set<String> stillRetired =
         Snapshot.scopesOf(file).stream()
             .filter(Snapshot.Scope::isRetired)
             .map(Snapshot.Scope::id)
             .collect(Collectors.toSet());
-    List<String> droppedRetired = dropped(before, stillRetired, now, after.roles().keySet());
+    List<String> droppedRetired = dropped(before, after, stillRetired);
     long changedTools =
         after.tools().values().stream().filter(tool -> !tool.equals(before.tools().get(tool.id()))).count();
     Set<String> admins = admins(after);
@@ -203,12 +325,13 @@ public final class ImportPlan {
           }
         });
     // Of those retired earlier, it was said then
-    List<String> keptNow =
-        after.permissions().stream().filter(p -> retired.contains(p.scope())).flatMap(Permission::named).toList();
+    List<String> keptNow = named(settings(after, new HashSet<>(retired)));
     return String.format(
             "%d roles, %d users, %d zones, %d tools (%d new or changed), %d permissions",
             file.roles().size(), file.users().size(), file.zones().size(), file.tools().size(), changedTools,
             file.permissions().size())
+        // What the file is, before what it changes
+        + (migrated.isEmpty() ? "" : ". Launch settings of format 1 written as launch rules and variants")
         + named("Roles whose users are now admins", without(admins, adminsBefore))
         + named("Roles whose users are no longer admins", without(adminsBefore, admins))
         + named("Dropped permissions of what's back, as the file doesn't have them", dropped)
@@ -216,7 +339,8 @@ public final class ImportPlan {
         + named("All users may now replay their own recordings, also earlier ones, in", ownReplay())
         + named("Retired", retired)
         + named("Back again", back)
-        + named("Kept permissions of what's retired", keptNow);
+        + named("Kept permissions of what's retired", keptNow)
+        + named("Variants that may allow more, as their base changed", widened.stream().map(w -> w.substring(0, w.indexOf(' '))).toList());
   }
 
   /** Zones whose users may all replay their own recordings now, and couldn't before. */
@@ -246,16 +370,81 @@ public final class ImportPlan {
   }
 
   /**
-   * What roles had for scopes that were retired, but the file doesn't have though it names them: it's inherited again.
-   * Of those in {@code scopes}.
+   * The settings for these scopes, by whose they are and where: "support on tool:x", "user CN=sam on zone:a", "everyone
+   * on zone:a". Each by what it's of: its launch rule first, then the recordings.
    */
-  private static List<String> dropped(
-      Snapshot before, Set<String> scopes, Map<List<String>, Permission> now, Set<String> roles) {
-    return before.permissions().stream()
-        .filter(p -> roles.contains(p.role()) && scopes.contains(p.scope()))
-        .filter(p -> Objects.requireNonNull(before.scopes().get(p.scope())).isRetired())
-        .flatMap(p -> p.dropped(now.get(List.of(p.role(), p.scope()))))
-        .toList();
+  static Map<String, Map<String, String>> settings(Snapshot snapshot, Set<String> scopes) {
+    Map<String, String> identities = new TreeMap<>();
+    snapshot.users().values().forEach(u -> identities.put(u.id(), u.certIdentity()));
+    Map<String, Map<String, String>> settings = new TreeMap<>();
+    for (String scope : new TreeSet<>(scopes)) {
+      Snapshot.Launch launch = snapshot.launch().get(scope);
+      if (launch == null) {
+        continue;
+      }
+      if (launch.all() != null) {
+        setting(settings, "everyone on " + scope, "launch", "launch: " + lower(launch.all()));
+      }
+      if (launch.rolesReplace() != 0) {
+        setting(settings, "everyone on " + scope, "roles", "roles: replace");
+      }
+      if (launch.usersReplace() != 0) {
+        setting(settings, "everyone on " + scope, "users", "users: replace");
+      }
+      launch.roles().forEach((role, decision) -> setting(settings, role + " on " + scope, "launch", "launch: " + lower(decision)));
+      launch.users().forEach(
+          (user, decision) ->
+              setting(settings, "user " + identities.getOrDefault(user, user) + " on " + scope, "launch", "launch: " + lower(decision)));
+    }
+    snapshot.permissions().stream()
+        .filter(p -> scopes.contains(p.scope()))
+        .forEach(p -> p.settings().forEach((what, setting) -> setting(settings, p.role() + " on " + p.scope(), what, setting)));
+    return settings;
+  }
+
+  private static void setting(Map<String, Map<String, String>> settings, String where, String what, String setting) {
+    settings.computeIfAbsent(where, w -> new LinkedHashMap<>()).put(what, setting);
+  }
+
+  private static List<String> named(Map<String, Map<String, String>> settings) {
+    List<String> named = new ArrayList<>();
+    settings.forEach(
+        (where, each) -> {
+          if (!each.isEmpty()) {
+            named.add(where + " (" + String.join(", ", each.values()) + ")");
+          }
+        });
+    return named;
+  }
+
+  /**
+   * What roles, users and everyone had for scopes that were retired, but the file doesn't have though it names them:
+   * it's inherited again. Of those in {@code scopes}; not of a role that's gone, which takes all of it along.
+   */
+  private static List<String> dropped(Snapshot before, Snapshot after, Set<String> scopes) {
+    Set<String> retired =
+        scopes.stream()
+            .filter(id -> before.scopes().get(id) != null && Objects.requireNonNull(before.scopes().get(id)).isRetired())
+            .collect(Collectors.toSet());
+    Map<String, Map<String, String>> was = settings(before, retired);
+    Map<String, Map<String, String>> now = settings(after, retired);
+    Map<String, Map<String, String>> dropped = new TreeMap<>();
+    Set<String> gone =
+        before.roles().keySet().stream().filter(role -> !after.roles().containsKey(role)).collect(Collectors.toSet());
+    was.forEach(
+        (where, each) -> {
+          if (gone.stream().anyMatch(role -> where.startsWith(role + " on "))) {
+            return;
+          }
+          Map<String, String> left = now.getOrDefault(where, Map.of());
+          each.forEach(
+              (what, setting) -> {
+                if (!left.containsKey(what)) {
+                  setting(dropped, where, what, setting);
+                }
+              });
+        });
+    return named(dropped);
   }
 
   private static Set<String> admins(Snapshot snapshot) {
@@ -291,6 +480,8 @@ public final class ImportPlan {
     kept(sections);
     launches(sections);
     put(sections, "All users may now replay their own recordings, also earlier ones, in", ownReplay());
+    put(sections, "Variants that may allow more, as their base changed", widened);
+    put(sections, "The file's launch settings, as launch rules and variants", migrated);
     // Each of these in full: what a role is left with
     sections.forEach(
         (what, ids) ->
@@ -415,11 +606,6 @@ public final class ImportPlan {
       }
       Permission is = now.get(List.of(was.role(), was.scope()));
       String where = was.role() + " on " + was.scope() + retirement(was.scope()) + ": ";
-      if (was.launch() != null && (is == null || is.launch() == null)) {
-        dropped.add(where + "launch " + launch(was) + ", now " + inheritedLaunch(was.role(), was.scope()));
-      } else if (was.limits() != null && is != null && is.limits() == null && "ALLOW".equals(is.launch())) {
-        dropped.add(where + "launch allow with limits, now without limits");
-      }
       if (was.own() != null && (is == null || is.own() == null)) {
         dropped.add(where + "ownRecordings " + lower(was.own()) + ", now " + inheritedLevel(was.role(), was.scope(), true));
       }
@@ -428,6 +614,23 @@ public final class ImportPlan {
             where + "othersRecordings " + lower(was.others()) + ", now " + inheritedLevel(was.role(), was.scope(), false));
       }
     }
+    // A role's launch rule, which what's around now decides for it
+    before.launch().forEach(
+        (scope, rules) -> {
+          if (!after.scopes().containsKey(scope)) {
+            return;
+          }
+          Snapshot.Launch rulesNow = after.launch().get(scope);
+          rules.roles().forEach(
+              (role, decision) -> {
+                if (after.roles().containsKey(role) && (rulesNow == null || !rulesNow.roles().containsKey(role))) {
+                  dropped.add(
+                      role + " on " + scope + retirement(scope) + ": launch " + lower(decision) + ", now "
+                          + inheritedLaunch(role, scope));
+                }
+              });
+        });
+    dropped.sort(null);
     put(sections, EXCEPTIONS_REMOVED, dropped);
   }
 
@@ -455,13 +658,7 @@ public final class ImportPlan {
               return is != null && is.isRetired();
             })
             .collect(Collectors.toSet());
-    put(
-        sections, PERMISSIONS_KEPT,
-        after.permissions().stream().filter(p -> retired.contains(p.scope())).flatMap(Permission::named).toList());
-  }
-
-  private static String launch(Permission permission) {
-    return lower(Objects.requireNonNull(permission.launch())) + (permission.limits() == null ? "" : " with limits");
+    put(sections, PERMISSIONS_KEPT, named(settings(after, retired)));
   }
 
   private static String lower(String value) {
@@ -481,19 +678,19 @@ public final class ImportPlan {
     return containing;
   }
 
+  /** What reaches the role at the scope without a rule of its own there. */
   private String inheritedLaunch(String role, String scope) {
-    if (ToolPath.isToolId(scope)) {
-      Tool tool = after.tool(ToolPath.toolOf(scope));
-      if (tool != null && tool.needsExplicitLaunch()) {
-        return "not allowed: it needs a permission of its own";
-      }
+    List<String> scopes = new ArrayList<>(containing(scope));
+    java.util.Collections.reverse(scopes);
+    scopes.add(scope);
+    LaunchRules.Effective effective = after.rules().effective(scopes);
+    LaunchRules.Rule rule = effective.roles().get(role);
+    if (rule != null) {
+      return lower(rule.decision().name()) + " from " + rule.scope();
     }
-    Map<List<String>, Permission> now = byRoleAndScope(after);
-    for (String parent : containing(scope)) {
-      Permission p = now.get(List.of(role, parent));
-      if (p != null && p.launch() != null) {
-        return launch(p) + " from " + parent;
-      }
+    LaunchRules.Rule all = effective.all();
+    if (all != null) {
+      return lower(all.decision().name()) + " for all from " + all.scope();
     }
     return "not allowed: nothing is inherited";
   }
@@ -516,17 +713,17 @@ public final class ImportPlan {
    * said above.
    */
   private void launches(Map<String, List<String>> sections) {
-    Map<String, Map<String, Access.Source>> was = launching(before);
-    Map<String, Map<String, Access.Source>> is = launching(after);
+    Map<String, Map<String, LaunchRules.Rule>> was = launching(before);
+    Map<String, Map<String, LaunchRules.Rule>> is = launching(after);
     Map<String, List<String>> gained = new TreeMap<>();
     Map<String, List<String>> lost = new TreeMap<>();
     Map<String, List<String>> otherwise = new TreeMap<>();
     is.forEach(
         (tool, roles) -> {
-          Map<String, Access.Source> old = was.getOrDefault(tool, Map.of());
+          Map<String, LaunchRules.Rule> old = was.getOrDefault(tool, Map.of());
           roles.forEach(
               (role, source) -> {
-                Access.Source previous = old.get(role);
+                LaunchRules.Rule previous = old.get(role);
                 if (previous == null) {
                   gained.computeIfAbsent(role, r -> new ArrayList<>()).add(tool + described(tool, source));
                 } else if (!previous.equals(source)) {
@@ -546,23 +743,69 @@ public final class ImportPlan {
     gained.forEach((role, tools) -> put(sections, "Role " + role + " may now launch", tools));
     otherwise.forEach((role, tools) -> put(sections, "Role " + role + " may still launch, but now", tools));
     lost.forEach((role, tools) -> put(sections, "Role " + role + " may no longer launch", tools));
+    people(sections);
   }
 
-  private static String described(String tool, Access.Source source) {
-    String from = source.scope().equals(ToolPath.toolId(tool)) ? "its own permission" : "inherited from " + source.scope();
-    return " (" + from + (source.limited() ? ", with limits" : "") + ")";
+  /**
+   * Of each person, what they may launch now that they couldn't, and the reverse: with their own rules, and their
+   * roles, also if they have none. Only of those enabled, who may launch at all.
+   */
+  private void people(Map<String, List<String>> sections) {
+    Map<String, Set<String>> was = launchingPeople(before);
+    Map<String, Set<String>> is = launchingPeople(after);
+    Set<String> identities = new TreeSet<>(was.keySet());
+    identities.addAll(is.keySet());
+    for (String identity : identities) {
+      Set<String> then = was.getOrDefault(identity, Set.of());
+      Set<String> now = is.getOrDefault(identity, Set.of());
+      put(sections, identity + " may now launch", now.stream().filter(t -> !then.contains(t)).toList());
+      put(sections, identity + " may no longer launch",
+          then.stream().filter(t -> !now.contains(t) && after.path(t) != null).toList());
+    }
   }
 
-  /** Of each tool that can be launched, by its id: the roles that allow it. Not of those retired. */
-  private static Map<String, Map<String, Access.Source>> launching(Snapshot snapshot) {
-    Access access = snapshot.access(snapshot.roles().keySet());
-    Map<String, Map<String, Access.Source>> launching = new TreeMap<>();
-    for (Snapshot.StoredTool stored : snapshot.tools().values()) {
-      Tool tool = snapshot.tool(stored.id());
-      ToolPath path = snapshot.path(stored.id());
-      if (tool != null && path != null) {
-        launching.put(stored.id(), access.allowing(tool, path));
+  /**
+   * Of each person who may sign in, by identity: the tools they may launch. Not those retired. As the admin pages and
+   * the gateway have it.
+   */
+  private Map<String, Set<String>> launchingPeople(Snapshot snapshot) {
+    Map<String, Set<String>> launching = new TreeMap<>();
+    for (Snapshot.User user : snapshot.users().values()) {
+      if (signsIn(user)) {
+        launching.put(user.certIdentity(), EffectiveAccess.launchable(snapshot, user, file.admin()));
       }
+    }
+    return launching;
+  }
+
+  private String described(String tool, LaunchRules.Rule source) {
+    String from = source.scope().equals(ToolPath.toolId(tool)) ? "its own rule" : "inherited from " + source.scope();
+    Snapshot.Variant variant = after.variants().get(tool);
+    return " (" + from + (variant == null ? "" : ", a variant of " + variant.of() + " with limits") + ")";
+  }
+
+  /**
+   * Of each tool that can be launched, by its id: the roles that allow it, with the rule that does. A rule for all
+   * allows every role. What's allowed to some people of a role, by their own rules, isn't of the role. Not of those
+   * retired.
+   */
+  private static Map<String, Map<String, LaunchRules.Rule>> launching(Snapshot snapshot) {
+    LaunchRules rules = snapshot.rules();
+    Map<String, Map<String, LaunchRules.Rule>> launching = new TreeMap<>();
+    for (Snapshot.StoredTool stored : snapshot.tools().values()) {
+      ToolPath path = snapshot.path(stored.id());
+      if (path == null) {
+        continue;
+      }
+      LaunchRules.Effective effective = rules.effective(LaunchRules.path(stored.id(), path));
+      Map<String, LaunchRules.Rule> allowing = new TreeMap<>();
+      for (String role : snapshot.roles().keySet()) {
+        LaunchRules.Verdict verdict = LaunchRules.decide(effective, "", Set.of(role));
+        if (verdict.allowed()) {
+          allowing.put(role, verdict.matches().get(0).rule());
+        }
+      }
+      launching.put(stored.id(), allowing);
     }
     return launching;
   }

@@ -146,7 +146,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         new Tool(
             tool.id(),
             tool.name(),
-            tool.params().stream().map(p -> parameter(p, access.permissions())).toList(),
+            tool.params().stream().map(p -> parameter(p, CommandResolver.permissions(access))).toList(),
             tool.recording() != com.terminalia.tool.Tool.Recording.OFF,
             zone(access.path()));
     result.setSystem(system(access.path()));

@@ -133,11 +133,34 @@ public record Tool(
       /* For an optional one: whether it's left out unless the user includes it */
       boolean startsOmitted,
       /* Offered in the form for a string or number. Other values are just as good */
-      List<String> suggestions) {
+      List<String> suggestions,
+      /*
+       * Only in a variant: what it narrows the parameter to, as a role's limit did before variants. The parameter keeps
+       * its type and its own checks, and can't be left out; its default counts only if the limit allows it
+       */
+      @Nullable Limit limit) {
 
     public Param {
       // Tools stored by earlier versions have none
       suggestions = Objects.requireNonNullElse(suggestions, List.of());
+    }
+
+    /** One that a variant doesn't narrow. */
+    public Param(
+        String name, @Nullable String label, @Nullable String description, Type type, boolean required,
+        boolean sensitive, @Nullable String defaultValue, @Nullable BigDecimal min, @Nullable BigDecimal max,
+        @Nullable Integer maxLength, @Nullable String pattern, List<String> values, boolean allowLeadingDash,
+        boolean optional, boolean startsOmitted, List<String> suggestions) {
+      this(
+          name, label, description, type, required, sensitive, defaultValue, min, max, maxLength, pattern, values,
+          allowLeadingDash, optional, startsOmitted, suggestions, null);
+    }
+
+    /** The same, narrowed to {@code limit}, or not at all if it's null. */
+    public Param limited(@Nullable Limit limit) {
+      return new Param(
+          name, label, description, type, required, sensitive, defaultValue, min, max, maxLength, pattern, values,
+          allowLeadingDash, optional, startsOmitted, suggestions, limit);
     }
 
     public boolean isNumeric() {

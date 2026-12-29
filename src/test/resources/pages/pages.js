@@ -213,8 +213,8 @@ const ROLE_LIST = {
       description: 'Everyone here', manageTerminals: true, members: [memberOf(ALICE)],
       settings: [
         { scope: GENERAL, retired: false, launch: 'ALLOW', own: 'DOWNLOAD' },
-        { scope: VERIFY, retired: false, launch: 'ALLOW', limits: [REPORTING, { parameter: 'token', hidden: true }] },
-        { scope: OLD, retired: true, launch: 'NONE', others: 'NONE' },
+        { scope: VERIFY, retired: false, launch: 'DENY', problem: "its launch rule isn't valid, so it denies" },
+        { scope: OLD, retired: true, launch: 'DENY', others: 'NONE' },
       ],
     }),
     roleOf('support', { members: [memberOf(BOB)] }),
@@ -222,18 +222,22 @@ const ROLE_LIST = {
   ],
 };
 /** What removing support takes away, as a preview has it. */
+const PURGE = { kind: 'TOOL', id: 'purge', zone: 'general', name: 'Purge', retired: false };
+/** Without support, Bob falls through to the rule for everyone, which denies Verify; and staff's Allow lets him in. */
+const BOB_LAUNCHES = [
+  { tool: VERIFY, zone: { id: 'general', name: 'General' }, allowed: false, because: 'RULES', sources: [{ tier: 'ALL', decision: 'DENY', scope: GENERAL, inherited: true }] },
+  { tool: PURGE, zone: { id: 'general', name: 'General' }, allowed: true, because: 'RULES', sources: [{ tier: 'ROLE', role: 'staff', decision: 'ALLOW', scope: PURGE, inherited: false }] },
+];
 const REMOVAL = {
   needs: ['REMOVAL'],
+  launches: [{ certIdentity: 'Bob@Example.com', changes: BOB_LAUNCHES }],
   removal: {
     role: 'support', members: [memberOf(BOB), memberOf(ALICE)],
-    settings: [{ scope: GENERAL, retired: false, launch: 'ALLOW' }, { scope: OLD, retired: true, launch: 'NONE' }],
+    settings: [{ scope: GENERAL, retired: false, launch: 'ALLOW' }, { scope: OLD, retired: true, launch: 'DENY' }],
     losses: [
       {
         member: memberOf(BOB), otherRoles: ['staff'], admin: false, manageTerminals: false,
-        launches: [
-          { tool: VERIFY, zone: { id: 'general', name: 'General' }, all: false, remaining: [{ role: 'staff', outcome: 'ALLOWED', scope: GENERAL, limits: [REPORTING] }] },
-          { tool: { ...VERIFY, id: 'purge', name: 'Purge' }, zone: { id: 'general', name: 'General' }, all: true, remaining: [] },
-        ],
+        launches: BOB_LAUNCHES,
         recordings: [
           { scope: GENERAL, zone: { id: 'general', name: 'General' }, ownBefore: 'DOWNLOAD', ownAfter: 'REPLAY', othersBefore: 'REPLAY', othersAfter: 'NONE' },
           { scope: VERIFY, zone: { id: 'general', name: 'General' }, system: { id: 'b5', name: 'Recovery' }, ownBefore: 'DOWNLOAD', ownAfter: 'REPLAY', othersBefore: 'NONE', othersAfter: 'NONE' },
@@ -1623,12 +1627,22 @@ export const checks = {
   async 'admin: says what each role gives'(page) {
     await openAdmin(page);
     accessButton('Bob').click();
-    const purge = { kind: 'TOOL', id: 'purge', zone: 'general', name: 'Purge', retired: false };
+    const billing = { kind: 'TOOL', id: 'verify-billing', zone: 'general', name: 'Verify (billing)', retired: false };
     (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
-      launches: [{
-        tool: purge, zone: { id: 'general', name: 'General' }, allowed: false, unlimited: false, ownPermission: 'EXPLICIT_LAUNCH',
-        problems: [], sources: [{ role: 'support', outcome: 'NEEDS_OWN', scope: GENERAL }],
-      }],
+      launches: [
+        {
+          tool: billing, zone: { id: 'general', name: 'General' }, allowed: true, decidedBy: 'ROLE', problems: [],
+          sources: [
+            { tier: 'ROLE', role: 'support', decision: 'ALLOW', scope: GENERAL, inherited: true },
+            { tier: 'ROLE', role: 'viewers', decision: 'DENY', scope: billing, inherited: false },
+          ],
+          variant: { base: VERIFY, limits: [REPORTING, { parameter: 'token', hidden: true }] },
+        },
+        {
+          tool: PURGE, zone: { id: 'general', name: 'General' }, allowed: false, decidedBy: 'USER', problems: [],
+          sources: [{ tier: 'USER', decision: 'DENY', scope: GENERAL, inherited: true }],
+        },
+      ],
       recordings: [{
         scope: GENERAL, own: 'NONE', others: 'DOWNLOAD', ownSources: [], settings: [],
         othersSources: [{ role: 'auditor', scope: GENERAL, level: 'DOWNLOAD' }, { role: 'everyone', scope: GENERAL, level: 'REPLAY' }],
@@ -1638,7 +1652,12 @@ export const checks = {
     const text = personItem('Bob').textContent;
     page.equal(text.includes('Replay and download through auditor, on zone General.'), true);
     page.equal(text.includes('Replay through everyone, on zone General.'), true);
-    page.equal(text.includes('support allows zone General, but that isn\'t enough: this tool needs an Allow of its own'), true);
+    page.equal(text.includes("Their roles' rules decide: an Allow of one role wins over a Deny of another."), true);
+    page.equal(text.includes('support allows launching it on zone General, inherited.'), true);
+    page.equal(text.includes('viewers denies launching it on the tool itself.'), true);
+    page.equal(text.includes('A variant of Verify, limited to database = reporting; token: limited, not shown.'), true);
+    page.equal(text.includes("Their own rule decides, whatever their roles' rules say."), true);
+    page.equal(text.includes('Their own rule denies launching it on zone General, inherited.'), true);
   },
 
   async 'admin: Access clicked again while it loads closes it, and its answer is ignored'(page) {
@@ -1885,6 +1904,32 @@ export const checks = {
     page.equal(JSON.stringify(saved.body), '{"revision":"13-87ec6580","enabled":false,"confirmed":{"admin":false,"disable":true,"recordings":0}}');
   },
 
+  async 'admin: what someone disabled can no longer launch is for being disabled, not for a rule'(page) {
+    const form = await editBob(page);
+    tick(form.querySelector('.editor input[type=checkbox]:not([value])'), false);
+    // As the gateway has it: staff still allows Purge, so there's no rule to name
+    const lost = { tool: PURGE, zone: { id: 'general', name: 'General' }, allowed: false, because: 'DISABLED', sources: [] };
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({
+      needs: ['DISABLE'], disabled: ['Bob@Example.com'], launches: [{ certIdentity: 'Bob@Example.com', changes: [lost] }],
+    }));
+    await page.until('what it does', () => form.textContent.includes('Can no longer launch'));
+    page.equal(form.textContent.includes("Bob@Example.com: Can no longer launch Purge (General): they're disabled, so they can't sign in."), true);
+    page.equal(form.textContent.includes('allows launching it'), false);
+    page.equal(form.textContent.includes('no rule allows it'), false);
+  },
+
+  async 'admin: a change shows what each person may launch now, and no longer'(page) {
+    const form = await editBob(page);
+    tick(roleBox(form, 'staff'));
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({ launches: [{ certIdentity: 'Bob@Example.com', changes: BOB_LAUNCHES }], you: 'alice@example.com' }));
+    await page.until('what it does', () => form.textContent.includes('Can no longer launch'));
+    page.equal(form.textContent.includes('Bob@Example.com: Can no longer launch Verify (General): The rule for everyone denies launching it on zone General, inherited.'), true);
+    page.equal(form.textContent.includes('Bob@Example.com: May launch Purge (General) now: staff allows launching it on the tool itself.'), true);
+    // Shown, not asked
+    page.equal(form.querySelectorAll('input[data-confirm]').length, 0);
+    page.equal(saveButton(form).disabled, false);
+  },
+
   async 'admin: roles changed here are changes to what they have now, read at one revision'(page) {
     const form = await editBob(page);
     tick(roleBox(form, 'staff'));
@@ -2074,7 +2119,7 @@ export const checks = {
     await page.until('Alice can be saved', () => !saveButton(alice).disabled);
   },
 
-  async 'admin: lists roles with members and permissions, marks what is retired, and shows no sensitive values'(page) {
+  async 'admin: lists roles with members and settings, marks what is retired, and what can not be read'(page) {
     await openRoles(page);
     page.equal(document.getElementById('people-page').hidden, true);
     page.equal(document.getElementById('roles-editable').hidden, false);
@@ -2082,10 +2127,10 @@ export const checks = {
     page.equal(staff.includes('Everyone here'), true);
     page.equal(staff.includes('manages all terminals · Members: Alice (alice@example.com)'), true);
     page.equal(staff.includes('Zone General: launch: allow; own recordings: replay and download'), true);
-    page.equal(staff.includes('Tool Verify: launch: allow, limited to database = reporting; token: limited, not shown'), true);
-    page.equal(staff.includes("Tool Old (retired): launch: none, overriding what's inherited; others' recordings: none. Retired: its launch setting does nothing now, but its settings for recordings still count for those made earlier"), true);
+    page.equal(staff.includes("Tool Verify: launch: deny. As stored, its launch rule isn't valid, so it denies"), true);
+    page.equal(staff.includes("Tool Old (retired): launch: deny; others' recordings: none. Retired: its launch rule does nothing now, but its settings for recordings still count for those made earlier"), true);
     page.equal(staff.includes('does nothing.'), false);
-    page.equal(roleItem('support').textContent.includes('No permissions of its own'), true);
+    page.equal(roleItem('support').textContent.includes('No settings of its own'), true);
     page.equal(roleItem('admins').textContent.includes('admin · No members'), true);
   },
 
@@ -2228,7 +2273,7 @@ export const checks = {
     page.equal(saveButton(form).disabled, true);
   },
 
-  async 'admin: removing a role lists what goes and what each member loses, and has to be confirmed'(page) {
+  async 'admin: removing a role lists what goes and what changes for each member, and has to be confirmed'(page) {
     await openRoles(page);
     roleButton('support', 'Remove').click();
     const form = roleForm('support');
@@ -2237,11 +2282,13 @@ export const checks = {
     asked.answer(200, previewOf(REMOVAL));
     await page.until('the question', () => boxFor(form, 'removal'));
     const text = form.textContent;
-    page.equal(text.includes("Remove support, with its 2 memberships and 2 permissions, 1 of them for what's retired. Adding support again gives none of them back."), true);
+    page.equal(text.includes("Remove support, with its 2 memberships and 2 settings, 1 of them for what's retired. Adding support again gives none of them back."), true);
     page.equal(text.includes('Bob (Bob@Example.com)'), true);
-    page.equal(text.includes('Tool Old (retired): launch: none'), true);
-    page.equal(text.includes("Verify (General): this role allowed it without limits. What's left may allow less: only through staff, limited to database = reporting."), true);
-    page.equal(text.includes('Can no longer launch Purge (General).'), true);
+    page.equal(text.includes('Tool Old (retired): launch: deny'), true);
+    page.equal(text.includes('Can no longer launch Verify (General): The rule for everyone denies launching it on zone General, inherited.'), true);
+    page.equal(text.includes('May launch Purge (General) now: staff allows launching it on the tool itself.'), true);
+    // Said member by member, not again for everyone
+    page.equal(text.includes('Bob@Example.com: Can no longer launch'), false);
     page.equal(text.includes("Recordings of zone General, of its tools without an exception: their own replay and download → replay; others' replay → none."), true);
     page.equal(text.includes('Recordings of tool Verify launched in General / Recovery: their own replay and download → replay.'), true);
     page.equal(text.includes('Alice (alice@example.com), you'), true);

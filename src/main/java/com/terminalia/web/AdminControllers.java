@@ -17,7 +17,12 @@ import com.terminalia.db.PersonEdit;
 import com.terminalia.db.RoleEdit;
 import com.terminalia.db.RoleRemoval;
 import com.terminalia.db.RoleView;
-import com.terminalia.api.model.LostLaunch;
+import com.terminalia.api.model.LaunchChange;
+import com.terminalia.api.model.LaunchChangeReason;
+import com.terminalia.api.model.LaunchDecision;
+import com.terminalia.api.model.LaunchTier;
+import com.terminalia.api.model.PersonLaunchChanges;
+import com.terminalia.api.model.VariantOf;
 import com.terminalia.api.model.LostRecordings;
 import com.terminalia.api.model.MemberLoss;
 import com.terminalia.api.model.RoleChange;
@@ -32,7 +37,6 @@ import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
 import org.springframework.http.HttpStatus;
 import com.terminalia.api.model.LaunchAccess;
-import com.terminalia.api.model.LaunchOutcome;
 import com.terminalia.api.model.LaunchSource;
 import com.terminalia.api.model.ParameterLimit;
 import com.terminalia.api.model.PeopleList;
@@ -327,7 +331,11 @@ public class AdminControllers implements AdminApi {
         new Impact(
             i.needs().stream().map(n -> Impact.NeedsEnum.fromValue(n.name())).toList(), i.newAdmins(), i.lostAdmins(),
             i.ownAdminLost(), i.disabled(), i.runningTerminals(), i.exposure(), i.exposureCapped(), i.gainedManage(),
-            i.lostManage());
+            i.lostManage(),
+            i.launches().stream()
+                .map(l -> new PersonLaunchChanges(
+                    l.certIdentity(), l.changes().stream().map(AdminControllers::change).toList()))
+                .toList());
     if (!i.you().isEmpty()) {
       impact.setYou(i.you());
     }
@@ -349,34 +357,29 @@ public class AdminControllers implements AdminApi {
   private static RoleSetting setting(RoleView.Setting s) {
     RoleSetting setting = new RoleSetting(scope(s.scope()), s.retired());
     if (s.launch() != null) {
-      setting.setLaunch(RoleSetting.LaunchEnum.fromValue(s.launch().name()));
+      setting.setLaunch(LaunchDecision.fromValue(s.launch().name()));
     }
-    setting.setLimits(limits(s.limits()));
     setting.setOwn(s.own() == null ? null : level(s.own()));
     setting.setOthers(s.others() == null ? null : level(s.others()));
     setting.setProblem(s.problem());
     return setting;
   }
 
-  private static @Nullable List<ParameterLimit> limits(@Nullable List<EffectiveAccess.ShownLimit> limits) {
-    return limits == null ? null : limits.stream().map(AdminControllers::limit).toList();
-  }
-
   private static MemberLoss loss(RoleView.Loss l) {
     return new MemberLoss(
         member(l.member()), l.otherRoles(), l.admin(), l.manageTerminals(),
-        l.launches().stream().map(AdminControllers::lostLaunch).toList(),
+        l.launches().stream().map(AdminControllers::change).toList(),
         l.recordings().stream().map(AdminControllers::lostRecordings).toList());
   }
 
-  private static LostLaunch lostLaunch(RoleView.LostLaunch l) {
-    LostLaunch launch =
-        new LostLaunch(
-            scope(l.tool()), new Place(l.path().zone(), l.path().zoneName()), l.all(),
-            l.remaining().stream().map(AdminControllers::source).toList());
-    launch.setSystem(system(l.path()));
-    launch.setLimits(limits(l.limits()));
-    return launch;
+  private static LaunchChange change(EffectiveAccess.LaunchChange c) {
+    LaunchChange change =
+        new LaunchChange(
+            scope(c.tool()), new Place(c.path().zone(), c.path().zoneName()), c.allowed(),
+            LaunchChangeReason.fromValue(c.because().name()),
+            c.sources().stream().map(AdminControllers::source).toList());
+    change.setSystem(system(c.path()));
+    return change;
   }
 
   private static LostRecordings lostRecordings(RoleView.LostRecordings r) {
@@ -493,11 +496,16 @@ public class AdminControllers implements AdminApi {
   private static LaunchAccess launch(EffectiveAccess.Launch l) {
     LaunchAccess launch =
         new LaunchAccess(
-            scope(l.tool()), new Place(l.path().zone(), l.path().zoneName()), l.allowed(), l.unlimited(), l.problems(),
+            scope(l.tool()), new Place(l.path().zone(), l.path().zoneName()), l.allowed(), l.problems(),
             l.sources().stream().map(AdminControllers::source).toList());
     launch.setSystem(system(l.path()));
-    if (l.ownPermission() != null) {
-      launch.setOwnPermission(LaunchAccess.OwnPermissionEnum.fromValue(l.ownPermission().name()));
+    if (l.decidedBy() != null) {
+      launch.setDecidedBy(LaunchTier.fromValue(l.decidedBy().name()));
+    }
+    EffectiveAccess.Variant variant = l.variant();
+    if (variant != null) {
+      launch.setVariant(
+          new VariantOf(scope(variant.base()), variant.limits().stream().map(AdminControllers::limit).toList()));
     }
     return launch;
   }
@@ -507,10 +515,11 @@ public class AdminControllers implements AdminApi {
   }
 
   private static LaunchSource source(EffectiveAccess.LaunchSource s) {
-    LaunchSource source = new LaunchSource(s.role(), LaunchOutcome.fromValue(s.outcome().name()), scope(s.scope()));
-    source.setLimits(s.limits() == null ? null : s.limits().stream().map(AdminControllers::limit).toList());
-    source.setOverrides(scopeOrNull(s.overrides()));
-    source.setProblem(s.problem());
+    LaunchSource source =
+        new LaunchSource(
+            LaunchTier.fromValue(s.tier().name()), LaunchDecision.fromValue(s.decision().name()), scope(s.scope()),
+            s.inherited());
+    source.setRole(s.role());
     return source;
   }
 

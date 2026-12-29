@@ -1,6 +1,8 @@
 package com.terminalia.db;
 
 import com.terminalia.tool.Access;
+import com.terminalia.tool.CommandResolver;
+import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolAccess;
@@ -13,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
@@ -71,38 +74,59 @@ public final class EffectiveAccess {
       String parameter, boolean hidden, @Nullable List<String> values, @Nullable BigDecimal min, @Nullable BigDecimal max) {}
 
   /**
-   * What a role's settings do for a tool.
+   * A launch rule that decided for the person.
    *
-   * @param limits null if it has none
-   * @param overrides for DENIED, what it takes the place of
-   * @param problem for BROKEN_LIMITS, why they don't suit the tool
+   * @param role for a role's rule, its id; null for the person's own, or for all
+   * @param scope the zone, system or tool that has it
+   * @param inherited whether that's further out than the tool
    */
   public record LaunchSource(
-      String role, Access.Outcome outcome, Scope scope, @Nullable List<ShownLimit> limits, @Nullable Scope overrides,
-      @Nullable String problem) {}
+      LaunchRules.Tier tier, @Nullable String role, LaunchRules.Decision decision, Scope scope, boolean inherited) {}
 
-  /** Why a tool needs a permission of its own: inherited ones don't count. */
-  public enum OwnPermission {
-    EXPLICIT_LAUNCH,
-    PODMAN
+  /** A variant's base, and what it narrows the base's parameters to. */
+  public record Variant(Scope base, List<ShownLimit> limits) {}
+
+  /**
+   * A tool the person may launch, or that their own rule or one of their roles' denies them.
+   *
+   * @param allowed whether they may launch it: the rules allow it, and nothing keeps everyone from it
+   * @param decidedBy the tier whose rules decided; null if none had one for them, so that it's denied
+   * @param problems why nobody may launch it, whatever the rules say. Without values
+   * @param sources the rules that decided: their own, or each of their roles' that did, or the one for all
+   * @param variant null unless it's a variant
+   */
+  public record Launch(
+      Scope tool, ToolPath path, boolean allowed, LaunchRules.@Nullable Tier decidedBy, List<String> problems,
+      List<LaunchSource> sources, @Nullable Variant variant) {}
+
+  /** Why what someone may launch changes. */
+  public enum Because {
+    /** The rules that decide for them, which are its sources */
+    RULES,
+    /** A gain: they can sign in again, and the rules, its sources, allow it */
+    ENABLED,
+    /** A loss: they can't sign in, whatever the rules allow */
+    DISABLED,
+    /** A loss: they're gone */
+    REMOVED,
+    /** A loss: the tool is retired */
+    RETIRED,
+    /** A loss: the rules allow it, but it can't be used as it's stored */
+    UNUSABLE
   }
 
   /**
-   * A tool the person may launch, or that one of their roles says something about.
+   * A tool someone may launch now and couldn't before, or the other way round.
    *
-   * @param allowed whether they may launch it
-   * @param ownPermission null if what's inherited counts
-   * @param problems why nobody may launch it, whatever their roles say. Without values
-   * @param sources by role
+   * @param allowed whether they may launch it now
+   * @param sources the rules that decide now, none if it's denied as no rule is for them, or the change isn't for the
+   *     rules: then {@code because} says why
    */
-  public record Launch(
-      Scope tool, ToolPath path, boolean allowed, @Nullable OwnPermission ownPermission, List<String> problems,
-      List<LaunchSource> sources) {
-    /** Whether a role allows it without limits, so that those of others don't narrow anything. */
-    public boolean unlimited() {
-      return sources.stream().anyMatch(s -> s.outcome() == Access.Outcome.ALLOWED && s.limits() == null);
-    }
-  }
+  public record LaunchChange(
+      Scope tool, ToolPath path, boolean allowed, Because because, List<LaunchSource> sources) {}
+
+  /** What changes for someone, by the certificate identity. */
+  public record PersonLaunches(String certIdentity, List<LaunchChange> changes) {}
 
   /** What gives a level for recordings, or takes it away. A role of null is the zone's default for one's own. */
   public record RecordingSource(@Nullable String role, Scope scope, Access.Level level, @Nullable Scope overrides) {}
@@ -140,7 +164,8 @@ public final class EffectiveAccess {
             user -> {
               Access access = snapshot.access(user.roles());
               return new Details(
-                  person(snapshot, user, configuredAdmin), launches(snapshot, access), recordings(snapshot, user.roles(), access));
+                  person(snapshot, user, configuredAdmin), launches(snapshot, user),
+                  recordings(snapshot, user.roles(), access));
             });
   }
 
@@ -159,65 +184,167 @@ public final class EffectiveAccess {
     return Optional.ofNullable(snapshot.roles().get(id));
   }
 
-  /** Of tools that can be launched now, those that a role of theirs says something about. */
-  private static List<Launch> launches(Snapshot snapshot, Access access) {
+  /**
+   * Of tools that can be launched now, those they may launch, and those their own rule or their roles' deny them. Not
+   * those that only the rule for all, or no rule, keeps from them: that's the same for everyone.
+   */
+  private static List<Launch> launches(Snapshot snapshot, Snapshot.User user) {
+    LaunchRules rules = snapshot.rules();
+    Set<String> roles = roles(snapshot, user);
     List<Launch> launches = new ArrayList<>();
     for (Snapshot.StoredTool stored : snapshot.tools().values()) {
       ToolPath path = snapshot.path(stored.id());
-      String toolId = ToolPath.toolId(stored.id());
-      // Nothing to explain where no role of theirs says anything
-      if (path == null || !access.hasLaunches(ToolPath.zoneIdOf(path.parentId()), path.parentId(), toolId)) {
+      if (path == null) {
         continue;
       }
-      Scope scope = scope(snapshot, toolId);
+      LaunchRules.Verdict verdict = rules.decide(stored.id(), path, user.id(), roles);
+      if (!verdict.allowed() && (verdict.tier() == null || verdict.tier() == LaunchRules.Tier.ALL)) {
+        continue;
+      }
+      Scope scope = scope(snapshot, ToolPath.toolId(stored.id()));
       try {
-        launch(snapshot, access, stored, scope, path).ifPresent(launches::add);
+        launches.add(launch(snapshot, stored, scope, path, verdict));
       } catch (RuntimeException e) {
         // Only its kind, as the message could have a value in it. The others are still explained
         LOGGER.error("Tool {} can't be explained: {}", stored.id(), e.getClass().getSimpleName());
-        launches.add(unreadable(scope, path));
+        launches.add(unreadable(scope, path, verdict, snapshot));
       }
     }
     launches.sort(Comparator.comparing((Launch l) -> l.tool().name()).thenComparing(l -> l.tool().id()));
     return launches;
   }
 
-  private static Launch unreadable(Scope scope, ToolPath path) {
-    return new Launch(scope, path, false, null, List.of(UNREADABLE), List.of());
+  /** Their roles, as the gateway finds them: only those that are there. */
+  private static Set<String> roles(Snapshot snapshot, Snapshot.User user) {
+    Set<String> roles = new TreeSet<>(user.roles());
+    roles.retainAll(snapshot.roles().keySet());
+    return roles;
   }
 
-  /** As the gateway checks it, in that order: whether it can be read, then whether it's complete, then the roles. */
-  private static Optional<Launch> launch(
-      Snapshot snapshot, Access access, Snapshot.StoredTool stored, Scope scope, ToolPath path) {
+  private static Launch unreadable(Scope scope, ToolPath path, LaunchRules.Verdict verdict, Snapshot snapshot) {
+    return new Launch(scope, path, false, verdict.tier(), List.of(UNREADABLE), sources(snapshot, scope, verdict), null);
+  }
+
+  private static List<LaunchSource> sources(Snapshot snapshot, Scope tool, LaunchRules.Verdict verdict) {
+    return verdict.matches().stream()
+        .map(match -> new LaunchSource(
+            match.tier(), match.tier() == LaunchRules.Tier.ROLE ? match.target() : null, match.rule().decision(),
+            scope(snapshot, match.rule().scope()), !match.rule().scope().equals(ToolPath.toolId(tool.id()))))
+        .toList();
+  }
+
+  /** As the gateway checks it, in that order: whether it can be read, then whether it's complete, then the rules. */
+  private static Launch launch(
+      Snapshot snapshot, Snapshot.StoredTool stored, Scope scope, ToolPath path, LaunchRules.Verdict verdict) {
     Tool tool = snapshot.tool(stored.id());
     if (tool == null || !stored.id().equals(tool.id())) {
-      return Optional.of(unreadable(scope, path));
+      return unreadable(scope, path, verdict, snapshot);
     }
+    List<String> problems = problems(snapshot, tool, path);
+    Snapshot.Variant variant = snapshot.variants().get(stored.id());
+    Variant shown =
+        variant == null
+            ? null
+            : new Variant(scope(snapshot, ToolPath.toolId(variant.of())),
+                Objects.requireNonNull(shown(tool, CommandResolver.limits(tool))));
+    return new Launch(
+        scope, path, problems.isEmpty() && verdict.allowed(), verdict.tier(), problems,
+        sources(snapshot, scope, verdict), shown);
+  }
+
+  private static List<String> problems(Snapshot snapshot, Tool tool, ToolPath path) {
     Snapshot.Scope zone = snapshot.scopes().get(ToolPath.zoneIdOf(path.parentId()));
-    List<String> problems =
-        ToolAccess.problems(tool, zone != null && Integer.valueOf(1).equals(zone.recordingOptional()));
-    if (ToolAccess.isIncomplete(tool)) {
-      // Nothing else can be said of it: what's missing would be read
-      return Optional.of(new Launch(scope, path, false, null, problems, List.of()));
+    return ToolAccess.problems(tool, zone != null && Integer.valueOf(1).equals(zone.recordingOptional()));
+  }
+
+  /**
+   * The tools the gateway lets them launch, by id: the rules allow it, and it can be used, as {@code ToolStore} checks.
+   * None if they may not sign in. What ImportPlan and the previews compare.
+   */
+  static Set<String> launchable(Snapshot snapshot, Snapshot.User user, @Nullable String configuredAdmin) {
+    Set<String> tools = new TreeSet<>();
+    if (!Exposure.signsIn(user, configuredAdmin)) {
+      return tools;
     }
-    Map<String, Access.Explanation> explained = access.explain(tool, path);
-    if (explained.isEmpty()) {
-      return Optional.empty();
+    LaunchRules rules = snapshot.rules();
+    Set<String> roles = roles(snapshot, user);
+    for (Snapshot.StoredTool stored : snapshot.tools().values()) {
+      ToolPath path = snapshot.path(stored.id());
+      if (path != null && rules.decide(stored.id(), path, user.id(), roles).allowed() && usable(snapshot, stored, path)) {
+        tools.add(stored.id());
+      }
     }
-    List<LaunchSource> sources =
-        explained.values().stream()
-            .map(
-                e ->
-                    new LaunchSource(
-                        e.role(), e.outcome(), scope(snapshot, e.scope()), shown(tool, e.limits()),
-                        e.overrides() == null ? null : scope(snapshot, e.overrides()), e.problem()))
-            .toList();
-    boolean allowed = problems.isEmpty() && sources.stream().anyMatch(s -> s.outcome() == Access.Outcome.ALLOWED);
-    OwnPermission own =
-        tool.backend() == Tool.Backend.PODMAN
-            ? OwnPermission.PODMAN
-            : tool.needsExplicitLaunch() ? OwnPermission.EXPLICIT_LAUNCH : null;
-    return Optional.of(new Launch(scope, path, allowed, own, problems, sources));
+    return tools;
+  }
+
+  private static boolean usable(Snapshot snapshot, Snapshot.StoredTool stored, ToolPath path) {
+    try {
+      Tool tool = snapshot.tool(stored.id());
+      return tool != null && stored.id().equals(tool.id()) && problems(snapshot, tool, path).isEmpty();
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /**
+   * What each person, by certificate identity, may launch after the change and couldn't before, or the other way
+   * round: their own rules and their roles', inherited or not, and whether they may sign in. Only those it changes for.
+   */
+  static List<PersonLaunches> changes(Snapshot before, Snapshot after, @Nullable String configuredAdmin) {
+    Set<String> identities = new TreeSet<>(before.users().keySet());
+    identities.addAll(after.users().keySet());
+    List<PersonLaunches> changes = new ArrayList<>();
+    for (String identity : identities) {
+      List<LaunchChange> changed = changes(before, after, identity, configuredAdmin);
+      if (!changed.isEmpty()) {
+        changes.add(new PersonLaunches(identity, changed));
+      }
+    }
+    return changes;
+  }
+
+  static List<LaunchChange> changes(
+      Snapshot before, Snapshot after, String identity, @Nullable String configuredAdmin) {
+    Snapshot.User was = before.users().get(identity);
+    Snapshot.User is = after.users().get(identity);
+    Set<String> then = was == null ? Set.of() : launchable(before, was, configuredAdmin);
+    Set<String> now = is == null ? Set.of() : launchable(after, is, configuredAdmin);
+    Set<String> tools = new TreeSet<>(then);
+    tools.addAll(now);
+    List<LaunchChange> changes = new ArrayList<>();
+    for (String tool : tools) {
+      if (then.contains(tool) == now.contains(tool)) {
+        continue;
+      }
+      Snapshot snapshot = now.contains(tool) || before.path(tool) == null ? after : before;
+      ToolPath path = Objects.requireNonNull(snapshot.path(tool));
+      Scope scope = scope(snapshot, ToolPath.toolId(tool));
+      // Why it's so now: denied by default has no rule to show, and what isn't for the rules has none
+      ToolPath at = after.path(tool);
+      LaunchRules.@Nullable Verdict decided =
+          is == null || at == null ? null : after.rules().decide(tool, at, is.id(), roles(after, is));
+      Because because;
+      if (now.contains(tool)) {
+        because = was != null && !Exposure.signsIn(was, configuredAdmin) ? Because.ENABLED : Because.RULES;
+      } else if (is == null) {
+        because = Because.REMOVED;
+      } else if (!Exposure.signsIn(is, configuredAdmin)) {
+        because = Because.DISABLED;
+      } else if (at == null) {
+        because = Because.RETIRED;
+      } else if (decided != null && decided.allowed()) {
+        because = Because.UNUSABLE;
+      } else {
+        because = Because.RULES;
+      }
+      List<LaunchSource> sources =
+          decided == null || (because != Because.RULES && because != Because.ENABLED)
+              ? List.of()
+              : sources(after, scope, decided);
+      changes.add(new LaunchChange(scope, path, now.contains(tool), because, sources));
+    }
+    changes.sort(Comparator.comparing((LaunchChange c) -> c.tool().name()).thenComparing(c -> c.tool().id()));
+    return changes;
   }
 
   /** Values only of parameters the tool has, and that aren't sensitive: none if its definition can't be read. */

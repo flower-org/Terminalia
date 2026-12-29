@@ -109,14 +109,17 @@ public final class AdminWriter {
    * @param lostManage of those who no longer may
    * @param you the identity of the one saving, as these lists have it
    * @param removal what removing a role takes away, if the change does
+   * @param launches who may launch a tool they couldn't before, or the other way round: shown, not confirmed
    */
   public record Impact(
       List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled, int runningTerminals,
-      int exposure, List<String> gainedManage, List<String> lostManage, String you, RoleView.@Nullable Removal removal) {
+      int exposure, List<String> gainedManage, List<String> lostManage, String you, RoleView.@Nullable Removal removal,
+      List<EffectiveAccess.PersonLaunches> launches) {
     public Impact(
         List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled,
         int runningTerminals, int exposure) {
-      this(newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, List.of(), List.of(), "", null);
+      this(newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, List.of(), List.of(), "", null,
+          List.of());
     }
 
     public List<Confirmation> needs() {
@@ -407,7 +410,8 @@ public final class AdminWriter {
                                               without(adminsAfter, adminsBefore), lost, lost.contains(own),
                                               disabled.stream().map(EffectiveAccess.Person::certIdentity).sorted().toList(),
                                               running, exposure, without(manageAfter, manageBefore),
-                                              without(manageBefore, manageAfter), own, removal)))));
+                                              without(manageBefore, manageAfter), own, removal,
+                                              EffectiveAccess.changes(before, after, configuredAdmin))))));
         });
   }
 

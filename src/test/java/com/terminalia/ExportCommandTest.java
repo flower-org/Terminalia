@@ -15,7 +15,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /** The file is made by the export, only for its owner, and written in one go: never over another, or through a link. */
 class ExportCommandTest {
-  private static final String YAML = "revision: 1-87ec6580-4a48-4430-a8dc-7b697df2f592\nusers: []\n😀 é\n";
+  private static final String YAML =
+      "format: 2\nrevision: 1-87ec6580-4a48-4430-a8dc-7b697df2f592\nusers: []\n😀 é\n";
 
   @TempDir Path dir;
 
@@ -33,7 +34,9 @@ class ExportCommandTest {
     assertEquals(0, write(file), err.toString(StandardCharsets.UTF_8));
     assertEquals(YAML, Files.readString(file, StandardCharsets.UTF_8));
     assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
-    assertTrue(out.toString(StandardCharsets.UTF_8).startsWith("Exported revision: 1-"), out.toString(StandardCharsets.UTF_8));
+    assertEquals(
+        "Exported revision: 1-87ec6580-4a48-4430-a8dc-7b697df2f592 to " + file + System.lineSeparator(),
+        out.toString(StandardCharsets.UTF_8));
   }
 
   @Test

@@ -3,16 +3,20 @@ package com.terminalia.db;
 import com.terminalia.db.Configuration.Hidden;
 import com.terminalia.db.Configuration.Item;
 import com.terminalia.tool.Access;
+import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
+import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolPath;
+import com.terminalia.tool.Variants;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlClient;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -34,6 +38,9 @@ import org.jspecify.annotations.Nullable;
  * @param users by the identity in their certificate
  * @param scopes by id, like roles and tools
  * @param latestVersions of each tool's definitions, the number of the last. The tool may have an earlier one
+ * @param permissions of version 8, also who may launch what; since, only what roles allow of recordings
+ * @param launch the launch rules of each zone, system or tool that has its own, by the scope's id
+ * @param variants of each tool that is a variant, by its id
  */
 record Snapshot(
     Map<String, User> users,
@@ -41,7 +48,89 @@ record Snapshot(
     Map<String, Scope> scopes,
     Map<String, StoredTool> tools,
     Map<String, Long> latestVersions,
-    List<Permission> permissions) {
+    List<Permission> permissions,
+    Map<String, Launch> launch,
+    Map<String, Variant> variants) {
+
+  /** Without launch rules or variants, as before version 9. */
+  Snapshot(
+      Map<String, User> users, Map<String, Role> roles, Map<String, Scope> scopes, Map<String, StoredTool> tools,
+      Map<String, Long> latestVersions, List<Permission> permissions) {
+    this(users, roles, scopes, tools, latestVersions, permissions, Map.of(), Map.of());
+  }
+
+  /** The same, with these permissions and launch rules instead. */
+  Snapshot withAccess(List<Permission> permissions, Map<String, Launch> launch) {
+    return new Snapshot(users, roles, scopes, tools, latestVersions, permissions, launch, variants);
+  }
+
+  /**
+   * A zone's, system's or tool's own launch rules, as stored: they may not be valid.
+   *
+   * @param all ALLOW or DENY, null to inherit it
+   * @param rolesReplace 1 if the roles' rules start empty here instead of with those inherited
+   * @param roles ALLOW or DENY, by role id
+   * @param users ALLOW or DENY, by the user's id, not their identity
+   */
+  record Launch(
+      @Nullable String all, int rolesReplace, Map<String, String> roles, int usersReplace, Map<String, String> users) {
+    Launch {
+      roles = Map.copyOf(roles);
+      users = Map.copyOf(users);
+    }
+
+    static Launch of(LaunchRules.Block block) {
+      Map<String, String> roles = new TreeMap<>();
+      block.roles().forEach((role, decision) -> roles.put(role, decision.name()));
+      Map<String, String> users = new TreeMap<>();
+      block.users().forEach((user, decision) -> users.put(user, decision.name()));
+      return new Launch(
+          block.all() == null ? null : block.all().name(), number(block.rolesReplace()), roles,
+          number(block.usersReplace()), users);
+    }
+
+    /** As the gateway reads it. What can't be understood denies, and any number but 0 replaces. */
+    LaunchRules.Block block() {
+      Map<String, LaunchRules.Decision> roleRules = new TreeMap<>();
+      roles.forEach((role, decision) -> roleRules.put(role, decision(decision)));
+      Map<String, LaunchRules.Decision> userRules = new TreeMap<>();
+      users.forEach((user, decision) -> userRules.put(user, decision(decision)));
+      return new LaunchRules.Block(
+          all == null ? null : decision(all), rolesReplace != 0, roleRules, usersReplace != 0, userRules);
+    }
+
+    private static LaunchRules.Decision decision(String stored) {
+      return "ALLOW".equals(stored) ? LaunchRules.Decision.ALLOW : LaunchRules.Decision.DENY;
+    }
+
+    /** What's in the history. Users by their id, as the history has them elsewhere. */
+    Map<String, Object> values() {
+      Map<String, Object> values = new TreeMap<>();
+      put(values, "all", all);
+      if (rolesReplace != 0 || !roles.isEmpty()) {
+        values.put("roles", Map.of("replace", flag(rolesReplace), "rules", new TreeMap<>(roles)));
+      }
+      if (usersReplace != 0 || !users.isEmpty()) {
+        values.put("users", Map.of("replace", flag(usersReplace), "rules", new TreeMap<>(users)));
+      }
+      return values;
+    }
+  }
+
+  /**
+   * What makes a tool a variant.
+   *
+   * @param of its base, which it runs exactly as
+   * @param role the role it was made for from a limited grant, if it was: only to find it again, never for access
+   */
+  record Variant(String of, @Nullable String role) {}
+
+  /** Who may launch what, as the gateway reads it from the database. */
+  LaunchRules rules() {
+    LaunchRules rules = new LaunchRules();
+    launch.forEach((scope, stored) -> rules.set(scope, stored.block()));
+    return rules;
+  }
 
   record User(String id, String certIdentity, String displayName, int enabled, Set<String> roles) {}
 
@@ -151,14 +240,22 @@ record Snapshot(
           named(namedLaunch(), named("ownRecordings", own), named("othersRecordings", others)));
     }
 
-    /** What would be inherited, or not limited any more, with {@code now} instead of this. */
-    Stream<String> dropped(@Nullable Permission now) {
-      boolean unlimited = limits != null && now != null && now.limits() == null && "ALLOW".equals(now.launch());
-      return Stream.ofNullable(
-          named(
-              now == null || now.launch() == null ? namedLaunch() : unlimited ? "limits" : null,
-              now == null || now.own() == null ? named("ownRecordings", own) : null,
-              now == null || now.others() == null ? named("othersRecordings", others) : null));
+    /** Each of its settings, by what it's of: launch (of version 8), ownRecordings, othersRecordings. */
+    Map<String, String> settings() {
+      Map<String, String> settings = new LinkedHashMap<>();
+      String launch = namedLaunch();
+      if (launch != null) {
+        settings.put("launch", launch);
+      }
+      String ownSetting = named("ownRecordings", own);
+      if (ownSetting != null) {
+        settings.put("ownRecordings", ownSetting);
+      }
+      String othersSetting = named("othersRecordings", others);
+      if (othersSetting != null) {
+        settings.put("othersRecordings", othersSetting);
+      }
+      return settings;
     }
   }
 
@@ -233,8 +330,58 @@ record Snapshot(
 
   static final Snapshot EMPTY = new Snapshot(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), List.of());
 
+  /** Which tables and columns there are: of version 9, or of version 8, before or after the upgrade's lockout. */
+  enum Layout {
+    V8("launch", "limits", false, false),
+    /** Its launch columns renamed to keep writers of version 8 out. Only the upgrade reads them. */
+    V8_RENAMED("launch_v8", "limits_v8", false, false),
+    /** Between the two renamings: an upgrade, or a roll-back, that was interrupted there. */
+    V8_LAUNCH_RENAMED("launch_v8", "limits", false, false),
+    V8_LIMITS_RENAMED("launch", "limits_v8", false, false),
+    /** All rows of role_permissions, also any without a recording setting, which an import repairs. */
+    V9(null, null, true, false),
+    /**
+     * Only for the upgrade's validation: rows of role_permissions without a recording setting are left out, as the
+     * upgrade leaves those that only had a launch setting until it has validated what it wrote.
+     */
+    V9_UPGRADING(null, null, true, true);
+
+    private final @Nullable String launch;
+    private final @Nullable String limits;
+    private final boolean rules;
+    private final boolean onlyRecordings;
+
+    Layout(@Nullable String launch, @Nullable String limits, boolean rules, boolean onlyRecordings) {
+      this.launch = launch;
+      this.limits = limits;
+      this.rules = rules;
+      this.onlyRecordings = onlyRecordings;
+    }
+
+    /** Of version 8, with each launch column as it's named now. */
+    static Layout v8(boolean launchRenamed, boolean limitsRenamed) {
+      if (launchRenamed) {
+        return limitsRenamed ? V8_RENAMED : V8_LAUNCH_RENAMED;
+      }
+      return limitsRenamed ? V8_LIMITS_RENAMED : V8;
+    }
+
+    @Nullable String launch() {
+      return launch;
+    }
+
+    @Nullable String limits() {
+      return limits;
+    }
+  }
+
   /** Only after {@link Configuration#lock}: until this transaction ends, nobody else changes any of it. */
   static Future<Snapshot> read(SqlClient db) {
+    return read(db, Layout.V9);
+  }
+
+  /** Of version 8, the launch settings are in role_permissions, and there are no rules or variants. */
+  static Future<Snapshot> read(SqlClient db, Layout layout) {
     Map<String, User> users = new TreeMap<>();
     Map<String, Role> roles = new TreeMap<>();
     Map<String, Scope> scopes = new TreeMap<>();
@@ -242,7 +389,18 @@ record Snapshot(
     Map<String, Long> latest = new HashMap<>();
     List<Permission> permissions = new ArrayList<>();
     Map<String, Set<String>> memberships = new HashMap<>();
-    return each(
+    Map<String, Launch> launch = new TreeMap<>();
+    Map<String, Map<String, String>> roleRules = new TreeMap<>();
+    Map<String, Map<String, String>> userRules = new TreeMap<>();
+    Map<String, Variant> variants = new TreeMap<>();
+    String permissionColumns =
+        layout.rules
+            ? "role_id, scope_id, NULL, NULL, own_recordings, others_recordings FROM role_permissions"
+                + (layout.onlyRecordings ? " WHERE own_recordings IS NOT NULL OR others_recordings IS NOT NULL" : "")
+            : "role_id, scope_id, " + layout.launch + ", " + layout.limits + ", own_recordings, others_recordings"
+                + " FROM role_permissions";
+    Future<Void> read =
+        each(
             db, "SELECT user_id, role_id FROM user_roles",
             row -> memberships.computeIfAbsent(row.getString(0), id -> new TreeSet<>()).add(row.getString(1)))
         .compose(x -> each(
@@ -260,36 +418,98 @@ record Snapshot(
                     row.getString(0),
                     new Role(row.getString(0), row.getString(1), row.getInteger(2), row.getInteger(3)))))
         .compose(x -> each(
-            db, "SELECT id, kind, parent_id, name, retired, recording_optional, own_replay FROM scopes",
-            row ->
-                scopes.put(
+            db,
+            "SELECT id, kind, parent_id, name, retired, recording_optional, own_replay"
+                + (layout.rules ? ", launch_all, roles_replace, users_replace" : "") + " FROM scopes",
+            row -> {
+              scopes.put(
+                  row.getString(0),
+                  new Scope(
+                      row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.getInteger(4),
+                      row.getInteger(5), row.getInteger(6)));
+              if (layout.rules) {
+                launch.put(
                     row.getString(0),
-                    new Scope(
-                        row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.getInteger(4),
-                        row.getInteger(5), row.getInteger(6)))))
+                    new Launch(row.getString(7), row.getInteger(8), Map.of(), row.getInteger(9), Map.of()));
+              }
+            }))
         .compose(x -> each(
-            db, "SELECT t.id, t.scope_id, t.version, v.definition" + ToolStore.CURRENT,
-            row ->
-                tools.put(
-                    row.getString(0),
-                    new StoredTool(row.getString(0), row.getString(1), row.getLong(2), row.getString(3)))))
+            db,
+            "SELECT t.id, t.scope_id, t.version, v.definition"
+                + (layout.rules ? ", t.variant_of, t.variant_role" : "") + ToolStore.CURRENT,
+            row -> {
+              tools.put(
+                  row.getString(0),
+                  new StoredTool(row.getString(0), row.getString(1), row.getLong(2), row.getString(3)));
+              if (layout.rules && row.getString(4) != null) {
+                variants.put(row.getString(0), new Variant(row.getString(4), row.getString(5)));
+              }
+            }))
         .compose(x -> each(
             db, "SELECT tool_id, MAX(version) FROM tool_versions GROUP BY tool_id",
             row -> latest.put(row.getString(0), row.getLong(1))))
         .compose(x -> each(
-            db,
-            "SELECT role_id, scope_id, launch, limits, own_recordings, others_recordings FROM role_permissions"
-                + " ORDER BY scope_id, role_id",
+            db, "SELECT " + permissionColumns + " ORDER BY scope_id, role_id",
             row ->
                 permissions.add(
                     new Permission(
                         row.getString(0), row.getString(1), row.getString(2), row.getString(3), row.getString(4),
-                        row.getString(5)))))
-        .map(x -> new Snapshot(users, roles, scopes, tools, latest, permissions));
+                        row.getString(5)))));
+    if (layout.rules) {
+      read =
+          read.compose(x -> each(
+                  db, "SELECT scope_id, role_id, decision FROM launch_role_rules",
+                  row -> roleRules.computeIfAbsent(row.getString(0), id -> new TreeMap<>())
+                      .put(row.getString(1), row.getString(2))))
+              .compose(x -> each(
+                  db, "SELECT scope_id, user_id, decision FROM launch_user_rules",
+                  row -> userRules.computeIfAbsent(row.getString(0), id -> new TreeMap<>())
+                      .put(row.getString(1), row.getString(2))));
+    }
+    return read.map(
+        x -> {
+          Map<String, Launch> rules = new TreeMap<>();
+          Set<String> withRules = new TreeSet<>(launch.keySet());
+          withRules.addAll(roleRules.keySet());
+          withRules.addAll(userRules.keySet());
+          for (String scope : withRules) {
+            Launch flags = launch.getOrDefault(scope, new Launch(null, 0, Map.of(), 0, Map.of()));
+            Launch rule =
+                new Launch(
+                    flags.all(), flags.rolesReplace(), roleRules.getOrDefault(scope, Map.of()), flags.usersReplace(),
+                    userRules.getOrDefault(scope, Map.of()));
+            // As it's written: a scope without rules has none of these
+            if (rule.all() != null || rule.rolesReplace() != 0 || rule.usersReplace() != 0 || !rule.roles().isEmpty()
+                || !rule.users().isEmpty()) {
+              rules.put(scope, rule);
+            }
+          }
+          return new Snapshot(users, roles, scopes, tools, latest, permissions, rules, variants);
+        });
   }
 
   private static Future<Void> each(SqlClient db, String sql, Consumer<Row> row) {
     return db.query(sql).execute().onSuccess(rows -> rows.forEach(row)).mapEmpty();
+  }
+
+  /**
+   * What it is once the file is imported, as {@link ImportPlan} has it: with the launch settings of a file of format 1
+   * written as rules and variants. Whether that keeps who may launch what is for {@link ImportPlan} to check.
+   */
+  Snapshot imported(ImportFile file) {
+    Snapshot after = replacedBy(file);
+    return file.format() == 1 ? LaunchMigration.migrate(after, Set.of(), after.keptBy(file)).migrated() : after;
+  }
+
+  /**
+   * The tools a file of format 1 doesn't name, once it's imported: retired, they keep the rules they have. Not variants,
+   * which such a file never names, as they're made of its grants.
+   */
+  Set<String> keptBy(ImportFile file) {
+    Set<String> kept = new TreeSet<>(tools.keySet());
+    kept.removeAll(variants.keySet());
+    file.tools().forEach(tool -> kept.remove(tool.id()));
+    return kept;
   }
 
   /**
@@ -323,7 +543,7 @@ record Snapshot(
     for (Tool tool : file.tools()) {
       StoredTool before = tools.get(tool.id());
       String scope = ToolPath.toolId(tool.id());
-      if (before != null && isSame(before.definition(), tool)) {
+      if (before != null && isSame(before.definition(), tool, file.format() >= 2)) {
         newTools.put(tool.id(), new StoredTool(tool.id(), scope, before.version(), before.definition()));
       } else {
         // After the latest there ever was: none is overwritten
@@ -332,6 +552,24 @@ record Snapshot(
         newTools.put(tool.id(), new StoredTool(tool.id(), scope, version, Json.write(tool)));
       }
     }
+
+    // A variant the file leaves out runs what its base runs as well: derived again from a base the file changed. If its
+    // limits no longer suit that base, it stays as it was, and the import is refused (ImportPlan.underived)
+    Set<String> inFile = file.tools().stream().map(Tool::id).collect(Collectors.toSet());
+    variants.forEach(
+        (id, variant) -> {
+          StoredTool was = tools.get(id);
+          StoredTool base = newTools.get(variant.of());
+          if (inFile.contains(id) || was == null || base == null || base.equals(tools.get(variant.of()))) {
+            return;
+          }
+          Tool derived = derived(was.definition(), base.definition());
+          if (derived != null && !isSame(was.definition(), derived, false)) {
+            long version = newLatest.getOrDefault(id, 0L) + 1;
+            newLatest.put(id, version);
+            newTools.put(id, new StoredTool(id, was.scope(), version, Json.write(derived)));
+          }
+        });
 
     Set<String> namedIds = named.stream().map(Scope::id).collect(Collectors.toSet());
     Map<List<String>, Permission> stored =
@@ -343,7 +581,38 @@ record Snapshot(
     permissions.stream()
         .filter(p -> newRoles.containsKey(p.role()) && !namedIds.contains(p.scope()) && !p.isEmpty())
         .forEach(newPermissions::add);
-    return new Snapshot(newUsers, newRoles, newScopes, newTools, newLatest, newPermissions);
+
+    // The file has all rules of what it names, and none of a role it doesn't have. Those of what it doesn't name stay
+    Map<String, Launch> newLaunch = new TreeMap<>();
+    launch.forEach(
+        (scope, rules) -> {
+          if (!namedIds.contains(scope)) {
+            Map<String, String> roles = new TreeMap<>(rules.roles());
+            roles.keySet().retainAll(newRoles.keySet());
+            Launch kept = new Launch(rules.all(), rules.rolesReplace(), roles, rules.usersReplace(), rules.users());
+            if (!kept.block().inherits()) {
+              newLaunch.put(scope, kept);
+            }
+          }
+        });
+    file.launch()
+        .forEach(
+            (scope, block) -> {
+              Map<String, LaunchRules.Decision> byId = new TreeMap<>();
+              // The file names only its own users, so each is there
+              block.users().forEach(
+                  (identity, decision) -> byId.put(Objects.requireNonNull(newUsers.get(identity)).id(), decision));
+              newLaunch.put(
+                  scope,
+                  Launch.of(
+                      new LaunchRules.Block(
+                          block.all(), block.rolesReplace(), block.roles(), block.usersReplace(), byId)));
+            });
+    Map<String, Variant> newVariants = new TreeMap<>(variants);
+    file.tools().forEach(tool -> newVariants.remove(tool.id()));
+    file.variants().forEach((id, variant) -> newVariants.put(id, new Variant(variant.of(), variant.generatedFor())));
+    return new Snapshot(
+        newUsers, newRoles, newScopes, newTools, newLatest, newPermissions, newLaunch, newVariants);
   }
 
   /** All that the file has, also as retired. */
@@ -372,12 +641,40 @@ record Snapshot(
   }
 
   /** No if the stored one can't be read: the tool gets a new version then. */
-  private static boolean isSame(String stored, Tool tool) {
+  /** The variant stored as {@code variant} derived from {@code base}, or null if its limits don't suit it. */
+  private static @Nullable Tool derived(String variant, String base) {
     try {
-      return tool.equals(ToolStore.tool(stored));
+      Tool was = ToolStore.tool(variant);
+      Tool newBase = ToolStore.tool(base);
+      Map<String, Limit> limits = CommandResolver.limits(was);
+      return Variants.problems(newBase, limits).isEmpty()
+          ? Variants.derive(newBase, was.id(), was.name(), was.description(), limits)
+          : null;
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Whether {@code stored} is that definition. Launch rules took the place of explicitLaunch, so a file with them
+   * doesn't have it: then it's compared as if neither had it, and only then, so that nothing else that runs is missed.
+   * A file written before them still has it, for its launch settings to be migrated by.
+   */
+  private static boolean isSame(String stored, Tool tool, boolean withoutExplicitLaunch) {
+    try {
+      Tool was = ToolStore.tool(stored);
+      return withoutExplicitLaunch
+          ? withoutExplicitLaunch(tool).equals(withoutExplicitLaunch(was))
+          : tool.equals(was);
     } catch (RuntimeException e) {
       return false;
     }
+  }
+
+  private static Tool withoutExplicitLaunch(Tool tool) {
+    return new Tool(
+        tool.id(), tool.name(), tool.description(), tool.backend(), tool.host(), tool.runAs(), tool.executable(),
+        tool.args(), tool.env(), tool.container(), tool.params(), tool.recording(), tool.showCommand(), false);
   }
 
   /** Every value that's stored, by the item it belongs to, for {@link Configuration#changes}. */
@@ -411,6 +708,10 @@ record Snapshot(
       put(values, "parent", scope.parent());
       put(values, "recordingOptional", flag(scope.recordingOptional()));
       put(values, "ownReplay", flag(scope.ownReplay()));
+      Launch rules = launch.get(scope.id());
+      if (rules != null) {
+        values.put("launch", rules.values());
+      }
       items.put(item(scope.id()), values);
     }
     for (StoredTool tool : tools.values()) {
@@ -418,6 +719,11 @@ record Snapshot(
           items.computeIfAbsent(item(ToolPath.toolId(tool.id())), item -> new TreeMap<>());
       values.put("scope", tool.scope());
       values.put("version", tool.version());
+      Variant variant = variants.get(tool.id());
+      if (variant != null) {
+        values.put("variantOf", variant.of());
+        put(values, "generatedFor", variant.role());
+      }
       values.putAll(definition(tool.definition()));
     }
     return items;
@@ -450,7 +756,6 @@ record Snapshot(
       values.put("paramOrder", tool.params().stream().map(Tool.Param::name).toList());
       values.put("recording", tool.recording().name());
       values.put("showCommand", tool.showCommand());
-      values.put("explicitLaunch", tool.explicitLaunch());
       return values;
     } catch (RuntimeException e) {
       return Map.of("definition", new Hidden(stored));

@@ -2,6 +2,7 @@ package com.terminalia.db;
 
 import com.terminalia.db.Configuration.Revision;
 import com.terminalia.db.Snapshot.Permission;
+import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Tool;
@@ -143,6 +144,7 @@ public final class Export {
       throw new DamagedException(problems);
     }
     Map<String, Object> file = new LinkedHashMap<>();
+    file.put("format", ImportFile.FORMAT);
     file.put("revision", revision.toString());
     file.put("zones", zones(snapshot, problems));
     file.put("tools", tools(snapshot, problems));
@@ -275,12 +277,14 @@ public final class Export {
       values.put("recordingOptional", flag(zone.recordingOptional(), where + ": recordingOptional", problems));
       values.put("ownReplay", flag(zone.ownReplay(), where + ": ownReplay", problems));
       retired(values, zone, where, problems);
+      launch(snapshot, values, zone.id(), where, problems);
       Map<String, Object> systems = new LinkedHashMap<>();
       for (Snapshot.Scope system : scopes(snapshot, "SYSTEM")) {
         if (zone.id().equals(system.parent())) {
           Map<String, Object> systemValues = new LinkedHashMap<>();
           systemValues.put("name", system.name());
           retired(systemValues, system, "system " + system.id(), problems);
+          launch(snapshot, systemValues, system.id(), "system " + system.id(), problems);
           systems.put(ToolPath.of(system.id(), "", "").system(), systemValues);
         }
       }
@@ -332,7 +336,13 @@ public final class Export {
         continue;
       }
       try {
-        tools.add(tool(tool, ToolPath.of(scope.parent(), "", ""), scope, problems));
+        Snapshot.Variant variant = snapshot.variants().get(stored.id());
+        Map<String, Object> values =
+            variant == null
+                ? tool(tool, ToolPath.of(scope.parent(), "", ""), scope, problems)
+                : variant(snapshot, tool, variant, ToolPath.of(scope.parent(), "", ""), scope, problems);
+        launch(snapshot, values, scope.id(), where, problems);
+        tools.add(values);
       } catch (RuntimeException e) {
         problems.add(where + ": its definition is incomplete (" + e.getClass().getSimpleName() + ")");
       }
@@ -384,10 +394,84 @@ public final class Export {
     if (tool.showCommand()) {
       values.put("showCommand", true);
     }
-    if (tool.explicitLaunch() && tool.backend() != Tool.Backend.PODMAN) {
-      values.put("explicitLaunch", true);
-    }
+    // Launch rules took the place of explicitLaunch: a definition stored before may still have it
     return values;
+  }
+
+  /** Only what's its own: all else it has of its base, which must be there to derive it from. */
+  private static Map<String, Object> variant(
+      Snapshot snapshot, Tool tool, Snapshot.Variant variant, ToolPath path, Snapshot.Scope scope,
+      List<String> problems) {
+    String where = "tool " + tool.id();
+    Map<String, Object> values = new LinkedHashMap<>();
+    values.put("id", tool.id());
+    values.put("name", tool.name());
+    put(values, "description", tool.description());
+    values.put("zone", path.zone());
+    put(values, "system", path.system());
+    retired(values, scope, where, problems);
+    values.put("variantOf", variant.of());
+    put(values, "generatedFor", variant.role());
+    Map<String, Limit> own = CommandResolver.limits(tool);
+    if (!snapshot.tools().containsKey(variant.of()) || snapshot.variants().containsKey(variant.of())) {
+      problems.add(where + ": its base " + variant.of() + " isn't a tool that's stored, or is a variant itself");
+    }
+    if (own.isEmpty()) {
+      problems.add(where + ": it's a variant, but narrows no parameter");
+    }
+    Map<String, Object> limits = new LinkedHashMap<>();
+    own.forEach((name, limit) -> limits.put(name, limit(tool, name, limit)));
+    values.put("limits", limits);
+    return values;
+  }
+
+  /** The scope's launch rules, as a file has them: users by their identity. */
+  private static void launch(
+      Snapshot snapshot, Map<String, Object> values, String scope, String where, List<String> problems) {
+    Snapshot.Launch rules = snapshot.launch().get(scope);
+    if (rules == null) {
+      return;
+    }
+    Map<String, String> identities = new TreeMap<>();
+    snapshot.users().values().forEach(user -> identities.put(user.id(), user.certIdentity()));
+    Map<String, Object> launch = new LinkedHashMap<>();
+    if (rules.all() != null) {
+      launch.put("all", setting(rules.all(), List.of("ALLOW", "DENY"), where + ": launch: all", problems));
+    }
+    tier(launch, "roles", rules.rolesReplace(), rules.roles(), id -> snapshot.roles().containsKey(id) ? id : null,
+        where + ": launch: roles", problems);
+    tier(launch, "users", rules.usersReplace(), rules.users(), identities::get, where + ": launch: users", problems);
+    if (launch.isEmpty()) {
+      problems.add(where + ": its launch rules change nothing, which an import never stores");
+    }
+    values.put("launch", launch);
+  }
+
+  private static void tier(
+      Map<String, Object> launch, String name, int replace, Map<String, String> rules,
+      Function<String, @Nullable String> target, String where, List<String> problems) {
+    boolean replaced = flag(replace, where + ": replace", problems);
+    if (!replaced && rules.isEmpty()) {
+      return;
+    }
+    Map<String, Object> tier = new LinkedHashMap<>();
+    if (replaced) {
+      tier.put("mode", "replace");
+    }
+    if (!rules.isEmpty()) {
+      Map<String, Object> written = new TreeMap<>();
+      rules.forEach(
+          (id, decision) -> {
+            String as = target.apply(id);
+            if (as == null) {
+              problems.add(where + ": " + id + " isn't stored");
+            } else {
+              written.put(as, setting(decision, List.of("ALLOW", "DENY"), where + ": " + as, problems));
+            }
+          });
+      tier.put("rules", written);
+    }
+    launch.put(name, tier);
   }
 
   private static Object arg(Tool.Arg arg) {
@@ -542,20 +626,9 @@ public final class Export {
       case "TOOL" -> values.put("tool", ToolPath.toolOf(scope));
       default -> problems.add(where + ": there's no such zone, system or tool");
     }
-    if (permission.launch() != null) {
-      values.put("launch", setting(permission.launch(), List.of("ALLOW", "NONE"), where + ": launch", problems));
-    }
-    if (permission.limits() != null) {
-      try {
-        Map<String, Object> limits = new LinkedHashMap<>();
-        Tool tool = tool(snapshot, scope);
-        for (Map.Entry<String, Limit> limit : ToolStore.limits(permission.limits()).entrySet()) {
-          limits.put(limit.getKey(), limit(tool, limit.getKey(), limit.getValue()));
-        }
-        values.put("limits", limits);
-      } catch (RuntimeException e) {
-        problems.add(where + ": its limits can't be read (" + e.getClass().getSimpleName() + ")");
-      }
+    if (permission.launch() != null || permission.limits() != null) {
+      // Of version 8: the upgrade writes them as launch rules and variants
+      problems.add(where + ": it has a launch setting or limits, which launch rules have taken the place of");
     }
     List<String> levels = List.of("NONE", "REPLAY", "DOWNLOAD");
     if (permission.own() != null) {
@@ -575,14 +648,6 @@ public final class Export {
       problems.add(what + " is " + stored + ", which isn't one of " + valid);
     }
     return stored.toLowerCase(Locale.ROOT);
-  }
-
-  private static Tool tool(Snapshot snapshot, String scope) {
-    Snapshot.StoredTool stored = snapshot.tools().get(ToolPath.toolOf(scope));
-    if (stored == null) {
-      throw new IllegalArgumentException("No tool");
-    }
-    return ToolStore.strictTool(stored.definition());
   }
 
   /** A list of values, or a range. */

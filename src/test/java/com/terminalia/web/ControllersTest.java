@@ -75,6 +75,30 @@ class ControllersTest {
     assertEquals("9223372036854775807", shown.getMaximum());
   }
 
+  /** A variant's form is what a role with the same limits saw on its base: the same choices, ranges and omission. */
+  @Test
+  void showsAVariantAsTheLimitedBaseWasShown() {
+    Tool base = com.terminalia.tool.VariantsTest.BASE;
+    List<Map<String, Limit>> cases =
+        List.of(
+            Map.of("force", new Limit(List.of("true"), null, null)),
+            Map.of("count", new Limit(null, BigDecimal.valueOf(5), null)),
+            Map.of("count", new Limit(List.of("10", "20"), null, null)),
+            Map.of("ratio", new Limit(null, null, new BigDecimal("1.5"))),
+            Map.of("db", new Limit(List.of("reporting", "billing"), null, null)),
+            Map.of("note", new Limit(List.of("hello"), null, null)),
+            Map.of("level", new Limit(List.of("4"), null, null)),
+            Map.of("count", new Limit(null, BigDecimal.valueOf(5), BigDecimal.valueOf(50)),
+                "db", new Limit(List.of("reporting"), null, null)));
+    for (Map<String, Limit> limits : cases) {
+      Tool variant = com.terminalia.tool.Variants.derive(base, base.id(), base.name(), base.description(), limits);
+      var before = Controllers.tool(new ToolAccess(base, 1, PATH, true, List.of(limits)));
+      var after = Controllers.tool(new ToolAccess(variant, 1, PATH, true, List.of(Map.of())));
+      assertEquals(Json.write(before.getParameters()), Json.write(after.getParameters()), limits.toString());
+      assertEquals(Json.write(before), Json.write(after), limits.toString());
+    }
+  }
+
   private static List<String> suggestions(Tool tool, List<Map<String, Limit>> permissions) {
     return Controllers.tool(new ToolAccess(tool, 1, PATH, true, permissions)).getParameters().get(0).getSuggestions();
   }

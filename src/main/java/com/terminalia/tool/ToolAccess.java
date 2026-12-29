@@ -48,6 +48,11 @@ public record ToolAccess(
               .anyMatch(value -> CommandResolver.check(param, value) != null)) {
         problems.add("parameter " + param.name() + ": the default or a suggestion isn't valid");
       }
+      // A variant's limit, checked as the import checks it, and named without what it quotes
+      Limit limit = param.limit();
+      if (limit != null && limit.problem(param) != null) {
+        problems.add("parameter " + param.name() + ": its limit doesn't suit it");
+      }
     }
     return problems;
   }

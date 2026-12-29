@@ -30,6 +30,7 @@ import com.terminalia.recording.Recordings;
 import com.terminalia.recording.TestReads;
 import com.terminalia.terminal.TerminalManager;
 import com.terminalia.terminal.TestBackends;
+import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Tool;
 import io.vertx.core.Promise;
@@ -106,6 +107,7 @@ import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.dataformat.yaml.YAMLMapper;
 
 /**
  * The whole gateway, over mTLS, against a real database: {@code TERMINALIA_MYSQL_HOST}, or it's skipped; {@code
@@ -117,6 +119,11 @@ import tools.jackson.databind.JsonNode;
 class GatewayIT {
   /** Tells it from others': nobody else sleeps for exactly that long. */
   private static final String SLEEP = "sleep " + (100_000 + ProcessHandle.current().pid());
+
+  /** The variants that format 1's limited grants of staff become: Bob launches those, not their bases. */
+  private static final String SCRIPT = "script-staff";
+
+  private static final String ARGUMENTS = "arguments-staff";
 
   private static final String TOOLS =
       """
@@ -506,17 +513,20 @@ class GatewayIT {
     JsonNode items = get(bob, "/tools").get("items");
     items.forEach(t -> tools.add(t.get("id").asString()));
     assertFalse(tools.contains("secret"));
-    assertTrue(tools.contains("script"));
+    assertTrue(tools.contains(SCRIPT));
+    // Its base is for nobody: staff's grant of it was limited
+    assertFalse(tools.contains("script"));
     items.forEach(
         t -> {
-          if (t.get("id").asString().equals("script")) {
+          if (t.get("id").asString().equals(SCRIPT)) {
             assertEquals("[\"one\"]", t.get("parameters").get(0).get("allowedValues").toString());
           }
         });
     assertEquals(403, post(bob, "secret", "{}").statusCode());
     assertEquals(403, post(bob, "no-such-tool", "{}").statusCode());
-    assertEquals(403, post(bob, "script", "{\"word\":\"two\"}").statusCode());
-    HttpResponse<String> invalid = post(bob, "script", "{\"word\":\"three\"}");
+    assertEquals(403, post(bob, "script", "{\"word\":\"one\"}").statusCode());
+    assertEquals(403, post(bob, SCRIPT, "{\"word\":\"two\"}").statusCode());
+    HttpResponse<String> invalid = post(bob, SCRIPT, "{\"word\":\"three\"}");
     assertEquals(400, invalid.statusCode());
     assertTrue(invalid.body().contains("params.word"), invalid.body());
     assertEquals(400, post(bob, "BAD ID", "{}").statusCode());
@@ -587,7 +597,7 @@ class GatewayIT {
     terminate(alice, cat);
     assertEquals(List.of("1"), strings(required, cat));
     assertEquals(List.of("0"), strings(required, launch(bob, "casual", "{}")));
-    String off = launch(bob, "script", "{\"word\":\"one\"}");
+    String off = launch(bob, SCRIPT, "{\"word\":\"one\"}");
     terminate(bob, off);
     assertEquals(List.of("0"), strings(required, off));
   }
@@ -900,7 +910,7 @@ class GatewayIT {
     assertEquals(List.of(), strings("SELECT id FROM terminals WHERE id = ? AND ended_at IS NOT NULL", id));
     browser.type("still here\r");
     await("it still answers", () -> browser.output().contains("still here"));
-    assertEquals(List.of("1"), strings("SELECT CAST(COUNT(*) AS CHAR) FROM gateway_claims WHERE name = 'gateway'"));
+    assertEquals(List.of("1"), strings("SELECT CAST(COUNT(*) AS CHAR) FROM gateway_leases WHERE name = 'gateway'"));
     terminate(alice, id);
   }
 
@@ -910,17 +920,17 @@ class GatewayIT {
     CountDownLatch lost = new CountDownLatch(1);
     try (var first = new GatewayClaim(database, "test", GatewayClaim.Times.DEFAULT, lost::countDown)) {
       first.take();
-      String expire = "UPDATE gateway_claims SET renewed_at = renewed_at - INTERVAL 2 MINUTE WHERE name = 'test'";
+      String expire = "UPDATE gateway_leases SET renewed_at = renewed_at - INTERVAL 2 MINUTE WHERE name = 'test'";
       strings(expire);
       try (var second = new GatewayClaim(database, "test", GatewayClaim.Times.DEFAULT, () -> {})) {
         second.take();
         assertTrue(lost.await(15, TimeUnit.SECONDS));
         // It's not the first one's to give back any more
         first.close();
-        assertEquals(1, strings("SELECT instance FROM gateway_claims WHERE name = 'test'").size());
+        assertEquals(1, strings("SELECT instance FROM gateway_leases WHERE name = 'test'").size());
       }
     }
-    assertEquals(List.of(), strings("SELECT instance FROM gateway_claims WHERE name = 'test'"));
+    assertEquals(List.of(), strings("SELECT instance FROM gateway_leases WHERE name = 'test'"));
   }
 
   /** Without the database it can't see that another gateway takes over, so it has to give up before that by itself. */
@@ -1014,7 +1024,7 @@ class GatewayIT {
 
   @Test
   void runsAToolWithInputSizeAndExitCode() throws Exception {
-    String id = launch(bob, "script", "{\"word\":\"one\"}");
+    String id = launch(bob, SCRIPT, "{\"word\":\"one\"}");
     assertEquals("DETACHED", state(id));
     Browser browser = new Browser(bob, id);
     await("it's attached", () -> state(id).equals("RUNNING"));
@@ -1144,18 +1154,18 @@ class GatewayIT {
   @Test
   void passesEveryKindOfArgument() throws Exception {
     String params = "{\"fix\":true,\"lines\":0,\"ratio\":1.50,\"comment\":\"\",\"token\":\"open-sesame\"}";
-    Browser browser = new Browser(bob, launch(bob, "arguments", params));
+    Browser browser = new Browser(bob, launch(bob, ARGUMENTS, params));
     assertEquals(1000, browser.closed.get(10, TimeUnit.SECONDS));
     assertEquals(
         "[--fix]\r\n[--lines=0]\r\n[--ratio]\r\n[1.5]\r\n[--comment]\r\n[]\r\n[--token]\r\n[****]\r\n[****]\r\n",
         browser.output());
     String none = "{\"fix\":true,\"lines\":null,\"comment\":\"it's $(id) {fix}\"}";
-    Browser other = new Browser(bob, launch(bob, "arguments", none));
+    Browser other = new Browser(bob, launch(bob, ARGUMENTS, none));
     assertEquals(1000, other.closed.get(10, TimeUnit.SECONDS));
     assertEquals("[--fix]\r\n[--comment]\r\n[it's $(id) {fix}]\r\n[****]\r\n", other.output());
     for (String refused : List.of("{}", "{\"fix\":false}", "{\"fix\":null}")) {
-      assertEquals(403, post(bob, "arguments", refused).statusCode());
-      assertEquals(403, preview(bob, "arguments", refused).statusCode());
+      assertEquals(403, post(bob, ARGUMENTS, refused).statusCode());
+      assertEquals(403, preview(bob, ARGUMENTS, refused).statusCode());
     }
   }
 
@@ -1237,15 +1247,17 @@ class GatewayIT {
   void allowsWhatTheNearestSettingOfARoleSays() throws Exception {
     try {
       importTools(withSupport(SUPPORT));
-      assertEquals("a-status a-verify b-report", offered(bob));
+      // Support's limited grant of a-verify is its variant, and the base is denied to support
+      assertEquals("a-status a-verify-support b-report", offered(bob));
       assertEquals("", offered(alice));
       String shown = get(bob, "/tools").toString();
       for (String hidden : List.of("Zone C", "System C1", "c-tool", "a-other", "a-explicit", "b-direct", "production")) {
         assertFalse(shown.contains(hidden), hidden);
       }
       assertMayLaunch(true, "a-status", null);
-      assertMayLaunch(true, "a-verify", "reporting");
-      assertMayLaunch(false, "a-verify", "production");
+      assertMayLaunch(true, "a-verify-support", "reporting");
+      assertMayLaunch(false, "a-verify-support", "production");
+      assertMayLaunch(false, "a-verify", "reporting");
       assertMayLaunch(true, "b-report", null);
       for (String tool : List.of("a-other", "a-explicit", "b-direct", "b-restore", "c-tool")) {
         assertMayLaunch(false, tool, null);
@@ -1261,60 +1273,69 @@ class GatewayIT {
               .replace(
                   "system: b5, launch: allow }",
                   "system: b5, launch: allow }\n      - { zone: b, system: b6, launch: allow }"));
-      assertEquals("a-status a-verify b-new b-report", offered(bob));
+      assertEquals("a-status a-verify-support b-new b-report", offered(bob));
       assertMayLaunch(false, "b-restore", null);
 
       // Another role adds to that, but not to what needs an entry for the tool
       String operators = "  operators: { access: [{ zone: a, launch: allow }] }\n";
       String both = withSupport(SUPPORT + operators).replace("[staff, support]", "[staff, support, operators]");
       importTools(both);
-      assertEquals("a-other a-status a-verify b-report", offered(bob));
+      // An Allow of one role wins over support's Deny of the base: Bob has both, the base without limits
+      assertEquals("a-other a-status a-verify a-verify-support b-report", offered(bob));
       assertMayLaunch(true, "a-verify", "production");
       assertMayLaunch(false, "a-explicit", null);
       importTools(both.replace("[{ zone: a, launch: allow }]", "[{ tool: a-explicit, launch: allow }]"));
-      assertEquals("a-explicit a-status a-verify b-report", offered(bob));
+      assertEquals("a-explicit a-status a-verify-support b-report", offered(bob));
       assertMayLaunch(true, "a-explicit", null);
     } finally {
       importTools(tools);
     }
   }
 
-  /** The import refuses them, but the database may still have them. */
+  /** The import refuses them, but the database may still have them: a rule that can't be read denies. */
   @Test
-  void aBrokenLimitNeverGivesMore() throws Exception {
-    String set =
-        "UPDATE role_permissions SET launch = ?, limits = ? WHERE role_id = 'support' AND scope_id = 'tool:a-verify'";
+  void aBrokenRuleNeverGivesMore() throws Exception {
+    String set = "UPDATE launch_role_rules SET decision = ? WHERE role_id = 'support' AND scope_id = 'tool:a-verify-support'";
     try {
       importTools(withSupport(SUPPORT));
-      // What it would inherit is broader
-      strings("UPDATE role_permissions SET launch = 'ALLOW' WHERE scope_id = 'system:a/a3'");
-      assertMayLaunch(false, "a-verify", "production");
-      for (String limits :
-          List.of(
-              "{\"gone\":{\"values\":[\"x\"]}}", "{\"database\":{\"values\":[\"reporting\",\"gone\"]}}",
-              "{\"database\":{\"max\":5}}", "{\"database\":null}", "{}", "null", "nonsense",
-              "{\"database\":{\"values\":[\"reporting\"],\"mx\":5}}",
-              "{\"database\":{\"values\":[\"production\"],\"values\":[\"reporting\"]}}")) {
-        strings(set, "ALLOW", limits);
-        assertEquals("a-other a-status b-report", offered(bob), limits);
-        assertMayLaunch(false, "a-verify", "reporting");
+      // What it would inherit is broader: support may launch all of a3, a-verify without limits too
+      strings("UPDATE launch_role_rules SET decision = 'ALLOW' WHERE role_id = 'support' AND scope_id = 'system:a/a3'");
+      strings("DELETE FROM launch_role_rules WHERE role_id = 'support' AND scope_id = 'tool:a-verify'");
+      assertMayLaunch(true, "a-verify", "production");
+      // And the variant's rules, but for support's, deny it to everyone: reached through a3, it would be allowed
+      strings("UPDATE scopes SET launch_all = NULL, roles_replace = 0 WHERE id = 'tool:a-verify-support'");
+      for (String decision : List.of("MAYBE", "allow", "NONE", "", " ALLOW", "ALLOW ")) {
+        strings(set, decision);
+        assertFalse(offered(bob).contains("a-verify-support"), decision);
+        assertMayLaunch(false, "a-verify-support", "reporting");
       }
-      strings(set, "MAYBE", null);
-      assertMayLaunch(false, "a-verify", "reporting");
-      strings(set, null, "{\"database\":{\"values\":[\"reporting\"]}}");
-      assertMayLaunch(false, "a-verify", "reporting");
+      strings(set, "ALLOW");
+      assertMayLaunch(true, "a-verify-support", "reporting");
+
+      // The rule for everyone, too
+      assertMayLaunch(false, "c-tool", null);
+      strings("UPDATE scopes SET launch_all = 'ALLOW' WHERE id = 'zone:c'");
+      assertMayLaunch(true, "c-tool", null);
+      strings("UPDATE scopes SET launch_all = 'MAYBE' WHERE id = 'zone:c'");
+      assertMayLaunch(false, "c-tool", null);
+      // And a user's own
+      strings(
+          "INSERT INTO launch_user_rules (scope_id, user_id, decision) VALUES ('zone:c', ?, 'ALLOW')",
+          userId("bob@example.com"));
+      assertMayLaunch(true, "c-tool", null);
+      strings("UPDATE launch_user_rules SET decision = 'allow' WHERE scope_id = 'zone:c'");
+      assertMayLaunch(false, "c-tool", null);
 
       // Another role still allows it, unless the tool itself is broken
-      strings(set, "ALLOW", "nonsense");
-      strings(
-          "INSERT INTO role_permissions (role_id, scope_id, launch, limits)"
-              + " VALUES ('staff', 'tool:a-verify', 'ALLOW', ?)",
-          "{\"database\":{\"values\":[\"production\"]}}");
-      assertMayLaunch(true, "a-verify", "production");
-      assertMayLaunch(false, "a-verify", "reporting");
-      strings(DEFINITION + "REPLACE(v.definition, '\"REQUIRED\"', '\"OFF\"') WHERE t.id = 'a-verify'");
-      assertMayLaunch(false, "a-verify", "production");
+      strings(set, "MAYBE");
+      strings("INSERT INTO launch_role_rules (scope_id, role_id, decision) VALUES ('tool:a-verify-support', 'staff', 'ALLOW')");
+      assertMayLaunch(true, "a-verify-support", "reporting");
+      assertMayLaunch(false, "a-verify-support", "production");
+      strings(DEFINITION + "REPLACE(v.definition, '\"REQUIRED\"', '\"OFF\"') WHERE t.id = 'a-verify-support'");
+      assertMayLaunch(false, "a-verify-support", "reporting");
     } finally {
+      // The rules of what a file names are all it says: those of zone c too, which the other tools' file leaves be
+      importTools(withSupport(SUPPORT));
       importTools(tools);
     }
   }
@@ -1365,7 +1386,7 @@ class GatewayIT {
         // Asked for at each start of the gateway
         assertEquals(List.of(), new ToolStore(context.getBean(Database.class)).podmanAccounts().join());
         assertFalse(offered(bob).contains("b-restore") || offered(bob).contains("b-other"), change);
-        assertTrue(offered(bob).startsWith("a-status a-verify"), change);
+        assertTrue(offered(bob).startsWith("a-status a-verify-support"), change);
         assertMayLaunch(false, "b-restore", null);
         assertMayLaunch(false, "b-other", null);
         // People says the same, and still explains the others
@@ -1374,7 +1395,7 @@ class GatewayIT {
           String id = launch.get("tool").get("id").asString();
           assertFalse((id.equals("b-restore") || id.equals("b-other")) && launch.get("allowed").asBoolean(), change);
         }
-        assertTrue(launchOf(access, "a-verify").get("allowed").asBoolean(), change);
+        assertTrue(launchOf(access, "a-verify-support").get("allowed").asBoolean(), change);
         if (change.contains("WHERE id = 'system:b/b5'")) {
           // B5 itself is damaged, so b-report in it can't be launched either
           assertFalse(offered(bob).contains("b-report"), change);
@@ -1388,7 +1409,7 @@ class GatewayIT {
       }
       // Importing it again is enough
       importTools(withSupport(support));
-      String others = "a-status a-verify b-report";
+      String others = "a-status a-verify-support b-report";
       assertEquals(support.equals(SUPPORT) ? others : others + " b-restore", offered(bob));
 
       // Not in a system or zone that's retired, which an import never leaves so, and People agrees. What was recorded
@@ -1397,10 +1418,14 @@ class GatewayIT {
       for (String scope : List.of("system:b/b5", "zone:b")) {
         strings("UPDATE scopes SET retired = 1 WHERE id = ?", scope);
         try {
-          assertEquals("a-status a-verify", offered(bob), scope);
+          assertEquals("a-status a-verify-support", offered(bob), scope);
           assertMayLaunch(false, "b-report", null);
+          // Only what's retired: elsewhere in zone b, b-direct may be listed, denied
           for (JsonNode launch : get(alice, "/admin/people/" + userId("bob@example.com")).get("launches")) {
-            assertNotEquals("b", launch.get("zone").get("id").asString(), scope);
+            boolean inZone = launch.get("zone").get("id").asString().equals("b");
+            boolean inSystem =
+                inZone && launch.hasNonNull("system") && launch.get("system").get("id").asString().equals("b5");
+            assertFalse(scope.equals("zone:b") ? inZone : inSystem, scope + ": " + launch);
           }
           assertTrue(actions(bob, recorded).contains("REPLAY"), scope);
         } finally {
@@ -1452,44 +1477,52 @@ class GatewayIT {
   @Test
   void keepsPermissionsOfWhatIsRetired() throws Exception {
     String stored =
-        "SELECT CONCAT_WS(' ', role_id, scope_id, launch, limits) FROM role_permissions"
-            + " WHERE scope_id IN ('tool:b-restore', 'tool:a-verify') ORDER BY scope_id";
+        "SELECT CONCAT_WS(' ', role_id, scope_id, decision) FROM launch_role_rules"
+            + " WHERE scope_id IN ('tool:b-restore', 'tool:a-verify', 'tool:a-verify-support') ORDER BY scope_id";
     String retired =
         withSupport(SUPPORT).replaceAll("(?m)^.*(id|tool): b-restore.*\n", "");
-    String limits = "support tool:a-verify ALLOW {\"database\":{\"values\":[\"reporting\"],\"min\":null,\"max\":null}}";
     try {
       importTools(withSupport(SUPPORT));
       List<String> before = strings(stored);
-      assertEquals(List.of(limits, "support tool:b-restore NONE"), before);
-      String kept = "Kept permissions of what's retired: support on tool:b-restore (launch: none)";
-      assertTrue(importTools(retired).endsWith(kept));
+      assertEquals(
+          List.of("support tool:a-verify DENY", "support tool:a-verify-support ALLOW", "support tool:b-restore DENY"),
+          before);
+      String kept = "Kept permissions of what's retired: support on tool:b-restore (launch: deny)";
+      String summary = importTools(retired);
+      assertTrue(summary.endsWith(kept), summary);
       // Said once, and kept by later imports too
       assertFalse(importTools(retired).contains("Kept"));
       assertEquals(before, strings(stored));
 
-      // Back with its setting
-      String summary = importTools(withSupport(SUPPORT));
+      // Back with its rule
+      summary = importTools(withSupport(SUPPORT));
       assertTrue(summary.endsWith("Back again: tool:b-restore"), summary);
       assertFalse(summary.contains("Dropped"), summary);
-      assertEquals("a-status a-verify b-report", offered(bob));
+      assertEquals("a-status a-verify-support b-report", offered(bob));
 
       // And without it: it's inherited again, which the summary and the audit log say
       importTools(retired);
       String dropped = "Dropped permissions of what's back, as the file doesn't have them: ";
       summary = importTools(withSupport(SUPPORT.replaceAll("(?m)^.*b-restore.*\n", "")));
-      assertTrue(summary.contains(dropped + "support on tool:b-restore (launch: none). "), summary);
-      assertEquals("a-status a-verify b-report b-restore", offered(bob));
+      assertTrue(summary.contains(dropped + "support on tool:b-restore (launch: deny). "), summary);
+      assertEquals("a-status a-verify-support b-report b-restore", offered(bob));
       assertEquals(
           List.of(summary),
           strings("SELECT details FROM audit_events WHERE event_type = 'IMPORT' ORDER BY occurred_at DESC LIMIT 1"));
 
-      // The same goes for limits
-      importTools(withSupport(SUPPORT.replaceAll("(?m)^.*a-verify.*\n", "")).replace("id: a-verify", "id: a-verify-2"));
+      // A limited grant that goes retires its variant, with its rules: the base is allowed as it is
       summary = importTools(withSupport(SUPPORT.replace(", limits: { database: [reporting] }", "")));
-      assertTrue(summary.contains(dropped + "support on tool:a-verify (limits). "), summary);
+      assertTrue(summary.contains("Retired: tool:a-verify-support. Kept permissions of what's retired: everyone on"
+          + " tool:a-verify-support (launch: deny, roles: replace, users: replace), support on tool:a-verify-support"
+          + " (launch: allow)"), summary);
+      assertEquals("a-status a-verify b-report", offered(bob));
+      assertMayLaunch(true, "a-verify", "production");
+      assertMayLaunch(false, "a-verify-support", "reporting");
+      // And back, it's the same variant again
+      importTools(withSupport(SUPPORT));
+      assertEquals("a-status a-verify-support b-report", offered(bob));
 
       // A role that's gone takes all of it along. Another one with its name has only what the file says
-      importTools(withSupport(SUPPORT));
       importTools(retired);
       importTools(tools);
       assertEquals(List.of(), strings(stored));
@@ -1576,7 +1609,7 @@ class GatewayIT {
       importTools(withReviewers(REVIEWERS));
       // Bob's own
       assertEquals("REPLAY DOWNLOAD", actions(bob, record(bob, "a-status", "{}")));
-      assertEquals("REPLAY", actions(bob, record(bob, "a-verify", "{\"database\":\"reporting\"}")));
+      assertEquals("REPLAY", actions(bob, record(bob, "a-verify-support", "{\"database\":\"reporting\"}")));
       // His colleague's
       Map<String, String> hers = new java.util.TreeMap<>();
       for (String tool : List.of("a-status", "a-other", "b-direct", "b-report", "b-restore", "c-tool")) {
@@ -2001,7 +2034,7 @@ class GatewayIT {
 
   @Test
   void keepsRightsToRecordingsOfWhatIsRetired() throws Exception {
-    String exception = "support on tool:b-restore (launch: none, othersRecordings: none)";
+    String exception = "support on tool:b-restore (launch: deny, othersRecordings: none)";
     String retired = withReviewers(REVIEWERS).replaceAll("(?m)^.*(id|tool): b-restore.*\n", "");
     try {
       importTools(withReviewers(REVIEWERS));
@@ -2055,11 +2088,21 @@ class GatewayIT {
       // Exported, it's there as it is, and again it changes nothing
       String again = exported();
       assertTrue(again.contains("  system: b5\n  retired: true\n"), again);
-      assertTrue(again.contains("    - tool: b-restore\n      launch: none\n      othersRecordings: none\n"), again);
+      // Its rules with it, the recordings with the role
+      // Read as YAML: of its own entry, not anything a pattern could reach across the file
+      List<String> restoreRules = new ArrayList<>();
+      for (JsonNode tool : new YAMLMapper().readTree(again).get("tools")) {
+        if (tool.get("id").asString().equals("b-restore")) {
+          restoreRules.add(tool.at("/launch/roles/rules/support").asString());
+        }
+      }
+      assertEquals(List.of("deny"), restoreRules, again);
+      assertTrue(again.contains("    - tool: b-restore\n      othersRecordings: none\n"), again);
       assertEquals("Already current", importTools(again));
 
       // Without only the exception: it inherits again, but stays retired. The preview says so, and changes nothing
-      String withoutException = again.replace("      othersRecordings: none\n", "");
+      String withoutException = again.replace("    - tool: b-restore\n      othersRecordings: none\n", "");
+      assertNotEquals(again, withoutException);
       List<String> preview = previewed(withoutException);
       assertEquals("0", preview.get(0), preview.get(1));
       assertTrue(
@@ -2107,7 +2150,7 @@ class GatewayIT {
     assertEquals("Exported revision: " + revision + " to " + file + "\n", done.get(1));
     assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
     String yaml = Files.readString(file);
-    assertTrue(yaml.startsWith("revision: " + revision + "\n"), yaml);
+    assertTrue(yaml.startsWith("format: 2\nrevision: " + revision + "\n"), yaml);
     // Referred to, never resolved
     String secret = Files.readString(directory.resolve("dev/secrets/demo-token")).strip();
     assertTrue(yaml.contains("{secret:demo-token}"), yaml);
@@ -2133,7 +2176,8 @@ class GatewayIT {
         Map.of(
             DEFINITION + "'nonsense' WHERE t.id = 'digest'", "tool digest: its definition can't be read",
             "UPDATE scopes SET own_replay = 2 WHERE id = 'zone:general'", "ownReplay is 2",
-            "UPDATE role_permissions SET limits = 'nonsense' WHERE scope_id = 'tool:script'", "its limits can't be read",
+            "UPDATE launch_role_rules SET decision = 'MAYBE' WHERE scope_id = 'tool:cat'",
+            "is MAYBE, which isn't one of [ALLOW, DENY]",
             "UPDATE tools SET scope_id = 'zone:general' WHERE id = 'digest'", "tool tool:digest");
     try {
       for (Map.Entry<String, String> each : damage.entrySet()) {
@@ -2192,7 +2236,7 @@ class GatewayIT {
       List<String> done = exporting.get(20, TimeUnit.SECONDS);
       assertEquals("0", done.get(0), done.get(1));
       String yaml = Files.readString(file);
-      assertTrue(yaml.startsWith("revision: " + revision + "\n"), yaml);
+      assertTrue(yaml.startsWith("format: 2\nrevision: " + revision + "\n"), yaml);
       assertTrue(yaml.contains("displayName: Robert"), yaml);
     } finally {
       release.tryComplete();
@@ -2210,11 +2254,19 @@ class GatewayIT {
 
   private static JsonNode named(JsonNode items, String field, String value) {
     for (JsonNode item : items) {
-      if (item.get(field).asString().equals(value)) {
+      if (item.has(field) && item.get(field).asString().equals(value)) {
         return item;
       }
     }
     throw new AssertionError(value + " isn't in " + items);
+  }
+
+  /** The staff role's part of an import file: up to the admin role, which follows it. */
+  private static String staffOf(String file) {
+    int start = file.indexOf("  staff:\n");
+    int end = file.indexOf("  admin:\n", start);
+    assertTrue(start >= 0 && end > start, file);
+    return file.substring(start, end);
   }
 
   private static JsonNode launchOf(JsonNode access, String tool) {
@@ -2272,7 +2324,7 @@ class GatewayIT {
     }
   }
 
-  /** Each grant and where it comes from, the denials that matter, and limits: as the gateway has them. */
+  /** The rules that decide each launch, and a variant's limits: as the gateway has them. */
   @Test
   void explainsBobsAccess() throws Exception {
     String reviewers =
@@ -2283,37 +2335,47 @@ class GatewayIT {
       assertEquals(List.of("checkers", "staff", "support"),
           strings("SELECT role_id FROM user_roles WHERE user_id = ? ORDER BY role_id", userId("bob@example.com")));
 
-      // Allowed through Support with its limit, and through checkers without
+      // Support denies the base, as its grant was limited; checkers allows it, and an Allow wins. What decides is shown:
+      // the Allow, not the Deny it overrides
+      assertEquals(List.of("DENY"),
+          strings("SELECT decision FROM launch_role_rules WHERE scope_id = 'tool:a-verify' AND role_id = 'support'"));
       JsonNode verify = launchOf(access, "a-verify");
-      assertTrue(verify.get("allowed").asBoolean() && verify.get("unlimited").asBoolean(), verify.toString());
+      assertTrue(verify.get("allowed").asBoolean(), verify.toString());
+      assertEquals("ROLE", verify.get("decidedBy").asString());
       assertEquals("a3", verify.get("system").get("id").asString());
-      JsonNode support = named(verify.get("sources"), "role", "support");
-      assertEquals("ALLOWED", support.get("outcome").asString());
-      assertEquals("TOOL", support.get("scope").get("kind").asString());
-      JsonNode limit = support.get("limits").get(0);
+      assertFalse(verify.has("variant") && !verify.get("variant").isNull(), verify.toString());
+      assertEquals(1, verify.get("sources").size(), verify.toString());
+      JsonNode checkers = named(verify.get("sources"), "role", "checkers");
+      assertEquals("ALLOW", checkers.get("decision").asString());
+      assertEquals("TOOL", checkers.get("scope").get("kind").asString());
+      assertFalse(checkers.get("inherited").asBoolean());
+
+      // Support's variant, with its limit
+      JsonNode variant = launchOf(access, "a-verify-support");
+      assertTrue(variant.get("allowed").asBoolean(), variant.toString());
+      assertEquals("ALLOW", named(variant.get("sources"), "role", "support").get("decision").asString());
+      assertEquals("a-verify", variant.get("variant").get("base").get("id").asString());
+      JsonNode limit = variant.get("variant").get("limits").get(0);
       assertEquals("database", limit.get("parameter").asString());
       assertFalse(limit.get("hidden").asBoolean());
       assertEquals("reporting", limit.get("values").get(0).asString());
-      assertNull(named(verify.get("sources"), "role", "checkers").get("limits"));
 
       // Support takes away what it gives for B5
       JsonNode restore = launchOf(access, "b-restore");
       assertFalse(restore.get("allowed").asBoolean());
-      support = named(restore.get("sources"), "role", "support");
-      assertEquals("DENIED", support.get("outcome").asString());
-      assertEquals("SYSTEM", support.get("overrides").get("kind").asString());
-      assertEquals("b5", support.get("overrides").get("id").asString());
+      JsonNode support = named(restore.get("sources"), "role", "support");
+      assertEquals("DENY", support.get("decision").asString());
+      assertEquals("TOOL", support.get("scope").get("kind").asString());
 
-      // What Support gives for zone A isn't enough
-      JsonNode explicit = launchOf(access, "a-explicit");
-      assertFalse(explicit.get("allowed").asBoolean());
-      assertEquals("EXPLICIT_LAUNCH", explicit.get("ownPermission").asString());
-      support = named(explicit.get("sources"), "role", "support");
-      assertEquals("NEEDS_OWN", support.get("outcome").asString());
-      assertEquals("ZONE", support.get("scope").get("kind").asString());
+      // What Support gives for zone A doesn't reach a tool that needed its own grant: its rules deny all, and only
+      // the rule for everyone decides, which isn't Bob's to be told of
+      for (JsonNode launch : access.get("launches")) {
+        assertNotEquals("a-explicit", launch.get("tool").get("id").asString(), launch.toString());
+      }
+      assertMayLaunch(false, "a-explicit", null);
 
       // As the gateway has it
-      assertEquals("a-status a-verify b-report", offered(bob));
+      assertEquals("a-status a-verify a-verify-support b-report", offered(bob));
 
       // Others' recordings of B5, but not of Restore, which is the tool's own setting wherever it was launched
       JsonNode b5 = null;
@@ -2333,28 +2395,31 @@ class GatewayIT {
     }
   }
 
-  /** In what the browser gets: not a value of a sensitive parameter, also of limits that are stored though broken. */
+  /** In what the browser gets: not a value of a sensitive parameter, also of a variant's limits stored though broken. */
   @Test
   void peopleNeverShowSensitiveValues() throws Exception {
+    String token = "SELECT JSON_UNQUOTE(JSON_EXTRACT(v.definition, '$.params[4].name')) FROM tools t JOIN tool_versions v"
+        + " ON v.tool_id = t.id AND v.version = t.version WHERE t.id = ?";
+    String definition = "SELECT v.definition FROM tools t JOIN tool_versions v ON v.tool_id = t.id AND v.version = t.version"
+        + " WHERE t.id = ?";
+    String original = strings(definition, ARGUMENTS).get(0);
     try {
-      strings(
-          "UPDATE role_permissions SET limits = '{\"token\":{\"values\":[\"dummy-leaked\"]}}'"
-              + " WHERE role_id = 'staff' AND scope_id = 'tool:login'");
+      assertEquals(List.of("token"), strings(token, ARGUMENTS));
+      strings(DEFINITION + "JSON_SET(v.definition, '$.params[4].limit', JSON_OBJECT('values', JSON_ARRAY('dummy-leaked')))"
+          + " WHERE t.id = ?", ARGUMENTS);
       HttpResponse<String> response =
           send(alice, "GET", "/api/v1/admin/people/" + userId("bob@example.com"), null, false);
       assertEquals(200, response.statusCode(), response.body());
       assertFalse(response.body().contains("dummy-leaked"), response.body());
       assertFalse(response.body().contains("demo-token"), response.body());
-      JsonNode login = launchOf(Json.MAPPER.readTree(response.body()), "login");
-      assertFalse(login.get("allowed").asBoolean(), login.toString());
-      JsonNode staff = named(login.get("sources"), "role", "staff");
-      assertEquals("BROKEN_LIMITS", staff.get("outcome").asString());
-      assertTrue(staff.get("limits").get(0).get("hidden").asBoolean(), staff.toString());
-      assertNull(staff.get("limits").get(0).get("values"), staff.toString());
-      assertTrue(staff.get("problem").asString().contains("sensitive"), staff.toString());
+      JsonNode arguments = launchOf(Json.MAPPER.readTree(response.body()), ARGUMENTS);
+      JsonNode hidden = named(arguments.get("variant").get("limits"), "parameter", "token");
+      assertTrue(hidden.get("hidden").asBoolean(), hidden.toString());
+      assertNull(hidden.get("values"), hidden.toString());
       // Nor any definition
-      assertFalse(response.body().contains("/bin/echo") || response.body().contains("runAs"), response.body());
+      assertFalse(response.body().contains("/usr/bin/printf") || response.body().contains("runAs"), response.body());
     } finally {
+      strings(DEFINITION + "? WHERE t.id = ?", original, ARGUMENTS);
       importTools(tools);
     }
   }
@@ -2469,7 +2534,7 @@ class GatewayIT {
       assertEquals(2, state(second).revision().number());
       assertNotEquals(exportedAt, state(second).revision());
       String file = Export.of(first).join();
-      assertTrue(file.startsWith("revision: " + exportedAt + "\n"), file);
+      assertTrue(file.startsWith("format: 2\nrevision: " + exportedAt + "\n"), file);
 
       // Another database at the same number
       List<String> before = written(second);
@@ -2896,25 +2961,25 @@ class GatewayIT {
       })
   void refusesWhatIsntExact(String params) throws Exception {
     String all = "{\"fix\":true," + params + "}";
-    assertEquals(400, post(bob, "arguments", all).statusCode());
-    assertEquals(400, preview(bob, "arguments", all).statusCode());
+    assertEquals(400, post(bob, ARGUMENTS, all).statusCode());
+    assertEquals(400, preview(bob, ARGUMENTS, all).statusCode());
   }
 
   @Test
   void previewsOnlyCommandsTheUserMaySee() throws Exception {
-    HttpResponse<String> shown = preview(bob, "arguments", "{\"fix\":true,\"token\":\"****\"}");
+    HttpResponse<String> shown = preview(bob, ARGUMENTS, "{\"fix\":true,\"token\":\"****\"}");
     assertEquals(200, shown.statusCode(), shown.body());
     assertEquals(
         "[\"/usr/bin/printf\",\"--fix\",\"--lines=5\",\"--token\",\"****\",\"****\"]",
         texts(shown.body()));
     assertTrue(Json.MAPPER.readTree(shown.body()).get("partial").asBoolean());
-    assertEquals(400, preview(bob, "arguments", "{\"fix\":true,\"lines\":10}").statusCode());
+    assertEquals(400, preview(bob, ARGUMENTS, "{\"fix\":true,\"lines\":10}").statusCode());
     assertEquals(403, preview(bob, "cat", "{}").statusCode());
     assertEquals(403, preview(bob, "secret", "{}").statusCode());
     assertEquals(403, preview(bob, "no-such-tool", "{}").statusCode());
     get(bob, "/tools")
         .get("items")
-        .forEach(t -> assertEquals(t.get("id").asString().equals("arguments"), t.has("command"), t.toString()));
+        .forEach(t -> assertEquals(t.get("id").asString().equals(ARGUMENTS), t.has("command"), t.toString()));
   }
 
   @Test
@@ -2952,22 +3017,22 @@ class GatewayIT {
     Tool login =
         ImportFile.parse(tools).tools().stream().filter(t -> t.id().equals("login")).findFirst().orElseThrow();
     String good = Json.write(login);
-    String limits = "{\"token\":{\"values\":[\"dummy-value\"]}}";
-    Map<String, List<String>> stored =
+    // Its only parameter is the sensitive one: a variant's limit of it would show its values
+    assertEquals(1, login.params().size());
+    assertEquals(2, good.split("\"limit\":null", -1).length, good);
+    Map<String, String> stored =
         Map.of(
-            "old-default", List.of(good.replace("\"defaultValue\":null", "\"defaultValue\":\"dummy-value\""), "{}"),
+            "old-default", good.replace("\"defaultValue\":null", "\"defaultValue\":\"dummy-value\""),
             "old-enum",
-                List.of(
-                    good.replace("\"type\":\"STRING\"", "\"type\":\"ENUM\"")
-                        .replace("\"values\":[]", "\"values\":[\"dummy-value\"]"),
-                    "{}"),
-            "old-limit", List.of(good, limits),
-            "old-good", List.of(good, "{}"));
+                good.replace("\"type\":\"STRING\"", "\"type\":\"ENUM\"")
+                    .replace("\"values\":[]", "\"values\":[\"dummy-value\"]"),
+            "old-limit", good.replace("\"limit\":null", "\"limit\":{\"values\":[\"dummy-value\"],\"min\":null,\"max\":null}"),
+            "old-good", good);
     Database database = context.getBean(Database.class);
     try {
       for (var tool : stored.entrySet()) {
-        String definition = tool.getValue().get(0).replace("\"id\":\"login\"", "\"id\":\"" + tool.getKey() + "\"");
-        assertEquals(tool.getKey().matches("old-(default|enum)"), definition.contains("dummy-value"));
+        String definition = tool.getValue().replace("\"id\":\"login\"", "\"id\":\"" + tool.getKey() + "\"");
+        assertEquals(!tool.getKey().equals("old-good"), definition.contains("dummy-value"));
         strings(
             "INSERT INTO scopes (id, kind, parent_id, name, retired) VALUES (?, 'TOOL', 'zone:general', 'Old', 0)"
                 + " ON DUPLICATE KEY UPDATE retired = 0",
@@ -2988,10 +3053,9 @@ class GatewayIT {
                         .compose(
                             ignored ->
                                 c.preparedQuery(
-                                        "INSERT INTO role_permissions (role_id, scope_id, launch, limits)"
-                                            + " VALUES ('staff', ?, 'ALLOW', NULLIF(?, '{}'))"
-                                            + " ON DUPLICATE KEY UPDATE limits = VALUES(limits)")
-                                    .execute(Tuple.of("tool:" + tool.getKey(), tool.getValue().get(1)))))
+                                        "INSERT INTO launch_role_rules (scope_id, role_id, decision)"
+                                            + " VALUES (?, 'staff', 'ALLOW') ON DUPLICATE KEY UPDATE decision = 'ALLOW'")
+                                    .execute(Tuple.of("tool:" + tool.getKey()))))
             .get(10, TimeUnit.SECONDS);
       }
       String offered = get(bob, "/tools").toString();
@@ -3000,15 +3064,31 @@ class GatewayIT {
       for (String id : List.of("old-default", "old-enum", "old-limit")) {
         assertFalse(offered.contains(id), offered);
         for (String params : List.of("{}", "{\"token\":\"another-value\"}", "{\"token\":\"dummy-value\"}")) {
-          HttpResponse<String> response = post(bob, id, params);
-          assertEquals(403, response.statusCode(), response.body());
-          assertFalse(response.body().contains("dummy-value"));
+          for (HttpResponse<String> response : List.of(post(bob, id, params), preview(bob, id, params))) {
+            assertEquals(403, response.statusCode(), response.body());
+            assertFalse(response.body().contains("dummy-value"));
+          }
         }
+      }
+      // People: listed, but denied, with what's wrong, and nothing shows the value
+      JsonNode access = get(alice, "/admin/people/" + userId("bob@example.com"));
+      String people = access.toString();
+      assertFalse(people.contains("dummy-value"), people);
+      assertTrue(launchOf(access, "old-good").get("allowed").asBoolean(), people);
+      Map<String, String> problems =
+          Map.of(
+              "old-default", "parameter token: a sensitive parameter can't have a default",
+              "old-enum", "parameter token: only a string can be sensitive",
+              "old-limit", "parameter token: its limit doesn't suit it");
+      for (var expected : problems.entrySet()) {
+        JsonNode launch = launchOf(access, expected.getKey());
+        assertFalse(launch.get("allowed").asBoolean(), launch.toString());
+        assertTrue(launch.get("problems").toString().contains(expected.getValue()), launch.toString());
       }
     } finally {
       // Only what this made, which an import would keep as retired, damaged as it is: no export would work then
       for (String id : stored.keySet()) {
-        strings("DELETE FROM role_permissions WHERE role_id = 'staff' AND scope_id = ?", "tool:" + id);
+        strings("DELETE FROM launch_role_rules WHERE scope_id = ?", "tool:" + id);
         strings("DELETE FROM tools WHERE id = ?", id);
         strings("DELETE FROM tool_versions WHERE tool_id = ?", id);
         strings("DELETE FROM scopes WHERE id = ?", "tool:" + id);
@@ -3132,7 +3212,7 @@ class GatewayIT {
       assertFalse(get(bob, "/terminals/" + casualId).get("recorded").asBoolean());
 
       // Never recorded
-      String off = launch(bob, "script", "{\"word\":\"one\"}");
+      String off = launch(bob, SCRIPT, "{\"word\":\"one\"}");
       assertFalse(get(bob, "/terminals/" + off).get("recorded").asBoolean());
       assertEquals(List.of(), audited(off, "RECORD"));
       terminate(bob, off);
@@ -3967,20 +4047,35 @@ class GatewayIT {
     assumeTrue(allowed, "The account may not create databases");
   }
 
-  /** Limits from one import with a tool from another would allow something else, or nothing. */
+  /**
+   * The definitions of one import with the rules of another would offer something neither has. B moves Bob's grant from
+   * cat to secret, renames both, and renames the parameter its variant of script narrows: listed, or looked up, it's
+   * cat named Echo or secret named Vault B, never both or neither, and never the other way round.
+   */
   @Test
   void neverMixesToolsAndRightsOfTwoImports() throws Exception {
-    String renamed =
+    String other =
         tools
             .replace("tool: script, limits: { word: [one] }", "tool: script, limits: { term: [two] }")
             .replace("echo \\\"got $line {word}\\\"", "echo \\\"got $line {term}\\\"")
-            .replace("params: { word: { type: enum, values: [one, two] } }", "params: { term: { type: enum, values: [one, two] } }");
-    assertEquals(3, renamed.split("\\bterm\\b", -1).length - 1);
+            .replace("params: { word: { type: enum, values: [one, two] } }", "params: { term: { type: enum, values: [one, two] } }")
+            .replace("- { launch: allow, tool: cat }", "- { launch: allow, tool: secret }")
+            .replace("- { id: cat, name: Echo,", "- { id: cat, name: Echo B,")
+            .replace("- { id: secret, zone: hidden,", "- { id: secret, name: Vault B, zone: hidden,");
+    assertEquals(3, other.split("\\bterm\\b", -1).length - 1);
+    for (String changed : List.of("Echo B", "Vault B")) {
+      assertTrue(other.contains(changed) && !tools.contains(changed), changed);
+    }
+    // Staff's grant moves from cat to secret; admin's grant of secret is in both
+    String staff = staffOf(tools);
+    String otherStaff = staffOf(other);
+    assertTrue(staff.contains("tool: cat }") && !staff.contains("tool: secret }"), staff);
+    assertTrue(otherStaff.contains("tool: secret }") && !otherStaff.contains("tool: cat }"), otherStaff);
     String user = get(bob, "/me").get("id").asString();
     var store = new ToolStore(context.getBean(Database.class));
     var imports = CompletableFuture.runAsync(() -> {
       for (int i = 0; i < 30; i++) {
-        importTools(i % 2 == 0 ? renamed : tools);
+        importTools(i % 2 == 0 ? other : tools);
       }
     });
     Set<String> seen = new java.util.TreeSet<>();
@@ -3989,16 +4084,29 @@ class GatewayIT {
       do {
         var all = store.permitted(user).join();
         assertEquals(count, all.size());
-        var listed = all.stream().filter(each -> each.tool().id().equals("script")).findFirst();
-        for (var found : List.of(listed, store.permitted(user, "script").join())) {
+        // Listed: exactly one of the two, as its own import has it
+        List<String> listed =
+            all.stream()
+                .filter(each -> List.of("cat", "secret").contains(each.tool().id()))
+                .map(each -> each.tool().id() + " " + each.tool().name())
+                .toList();
+        assertTrue(listed.equals(List.of("cat Echo")) || listed.equals(List.of("secret Vault B")), listed.toString());
+        seen.add(listed.get(0));
+        // Looked up, each on its own: also never one with the other's definition
+        var cat = store.permitted(user, "cat").join();
+        var secret = store.permitted(user, "secret").join();
+        cat.ifPresent(access -> assertEquals("Echo", access.tool().name()));
+        secret.ifPresent(access -> assertEquals("Vault B", access.tool().name()));
+        // A variant's limits are in its definition, which is read with the rules in one statement
+        var script = all.stream().filter(each -> each.tool().id().equals(SCRIPT)).findFirst();
+        for (var found : List.of(script, store.permitted(user, SCRIPT).join())) {
           var access = found.orElseThrow();
-          String limited = access.tool().params().get(0).name() + " " + access.permissions();
-          assertTrue(limited.matches("word \\[\\{word=.*one.*|term \\[\\{term=.*two.*"), limited);
-          seen.add(limited.substring(0, 4));
+          String limited = access.tool().params().get(0).name() + " " + CommandResolver.limits(access.tool());
+          assertTrue(limited.matches("word \\{word=.*one.*|term \\{term=.*two.*"), limited);
         }
       } while (!imports.isDone());
       imports.join();
-      assertEquals(Set.of("term", "word"), seen);
+      assertEquals(Set.of("cat Echo", "secret Vault B"), seen);
     } finally {
       imports.handle((done, error) -> null).join();
       importTools(tools);
@@ -4135,7 +4243,7 @@ class GatewayIT {
   void refusesTablesOfAnotherVersion() throws Exception {
     String id = launch(alice, "cat", "{}");
     Database database = context.getBean(Database.class);
-    String claimed = "SELECT instance FROM gateway_claims";
+    String claimed = "SELECT instance FROM gateway_leases";
     List<String> claim = strings(claimed);
     strings("UPDATE schema_version SET version = version + 1000");
     try {
@@ -4852,6 +4960,18 @@ class GatewayIT {
       assertEquals(revision, unchanged.get("revision").asString());
       assertEquals(before, configuration(database));
 
+      // Without staff, Bob could launch none of what it allows: a People save shows that before it's made
+      JsonNode leaving = body(admin(alice, "POST", "/" + bobId + "/preview", now + ",\"roles\":[]}"), 200).get("impact");
+      JsonNode bobs = leaving.get("launches").get(0);
+      assertEquals("bob@example.com", bobs.get("certIdentity").asString());
+      List<String> lost = new ArrayList<>();
+      bobs.get("changes").forEach(c -> {
+        assertFalse(c.get("allowed").asBoolean(), c.toString());
+        lost.add(c.get("tool").get("id").asString());
+      });
+      assertTrue(lost.contains("cat") && lost.contains(SCRIPT) && !lost.contains("script"), lost.toString());
+      assertEquals(before, configuration(database));
+
       // Bob joins it. Managing all terminals is shown, also for him, and not asked about
       revision = body(admin(alice, "PUT", "/" + bobId, now + ",\"roles\":[\"staff\",\"auditors\"]}"), 200).get("revision").asString();
       now = "{\"revision\":\"" + revision + "\"";
@@ -4898,7 +5018,7 @@ class GatewayIT {
           strings("SELECT CONCAT(kind, ' ', item_id) FROM configuration_changes WHERE revision = ? ORDER BY kind", number));
       assertEquals(
           List.of("1"),
-          strings(ALLOWED_SAVE, "Removed role auditors in the browser: 1 membership, 0 permissions. Revision " + number));
+          strings(ALLOWED_SAVE, "Removed role auditors in the browser: 1 membership, 0 settings. Revision " + number));
     } finally {
       forgetBrowserEdits();
     }
@@ -4928,6 +5048,7 @@ class GatewayIT {
         List.of(
             "SELECT GROUP_CONCAT(CONCAT(id, ':', COALESCE(description, ''), ':', manage_terminals, ':', admin) ORDER BY id) FROM roles",
             "SELECT GROUP_CONCAT(CONCAT(role_id, ':', scope_id) ORDER BY role_id, scope_id) FROM role_permissions",
+            "SELECT GROUP_CONCAT(CONCAT(role_id, ':', scope_id, ':', decision) ORDER BY role_id, scope_id) FROM launch_role_rules",
             "SELECT GROUP_CONCAT(CONCAT(user_id, ':', role_id) ORDER BY user_id, role_id) FROM user_roles")) {
       found.addAll(rows(database, sql));
     }
@@ -4950,6 +5071,8 @@ class GatewayIT {
       List<String> before = written(database);
       List<String> rolesBefore = roleRows(database);
       assertTrue(rolesBefore.get(1).contains("support:tool:old"), rolesBefore.toString());
+      assertTrue(rolesBefore.get(2).contains("support:tool:old:DENY") && rolesBefore.get(2).contains("support:zone:b:ALLOW"),
+          rolesBefore.toString());
       Configuration.Revision at = state(database).revision();
       rows(database, "RENAME TABLE audit_events TO audit_events_gone");
       Throwable failed;
@@ -4964,7 +5087,7 @@ class GatewayIT {
       assertFalse(state(database).adminEdited());
       // Once it can be audited
       removeSupport(database, at).join();
-      assertEquals(List.of("admins::0:1", "null", idIn(database, ALICE) + ":admins"), roleRows(database));
+      assertEquals(List.of("admins::0:1", "null", "null", idIn(database, ALICE) + ":admins"), roleRows(database));
     } finally {
       strings("DROP DATABASE " + name);
     }
@@ -4973,7 +5096,7 @@ class GatewayIT {
   /** As README has them: what the gateway needs, and what saving in the Admin pages needs on top of that. */
   private static void grantAsReadme(String database, String account, boolean admin) {
     strings("GRANT SELECT ON " + database + ".* TO '" + account + "'@'%'");
-    for (String table : List.of("gateway_claims", "terminals", "recordings")) {
+    for (String table : List.of("gateway_leases", "terminals", "recordings")) {
       strings("GRANT INSERT, UPDATE, DELETE ON " + database + "." + table + " TO '" + account + "'@'%'");
     }
     for (String table : List.of("recording_storage", "audit_events")) {
@@ -4983,7 +5106,10 @@ class GatewayIT {
       for (String table : List.of("users", "user_roles", "roles")) {
         strings("GRANT INSERT, UPDATE, DELETE ON " + database + "." + table + " TO '" + account + "'@'%'");
       }
-      strings("GRANT DELETE ON " + database + ".role_permissions TO '" + account + "'@'%'");
+      // Removing a role takes its settings and its launch rules along
+      for (String table : List.of("role_permissions", "launch_role_rules")) {
+        strings("GRANT DELETE ON " + database + "." + table + " TO '" + account + "'@'%'");
+      }
       strings("GRANT UPDATE ON " + database + ".configuration TO '" + account + "'@'%'");
       for (String table : List.of("configuration_revisions", "configuration_changes")) {
         strings("GRANT INSERT ON " + database + "." + table + " TO '" + account + "'@'%'");
@@ -5027,7 +5153,7 @@ class GatewayIT {
         writer.save(alice, state(database).revision(), RoleEdit.change("auditors", "", false, true), all).join();
         AdminWriter.Saved removed = writer.save(alice, state(database).revision(), new RoleRemoval("support"), all).join();
         assertTrue(removed.changed());
-        assertEquals(List.of("admins::0:1,auditors::0:1", "null", idIn(database, ALICE) + ":admins"), roleRows(database));
+        assertEquals(List.of("admins::0:1,auditors::0:1", "null", "null", idIn(database, ALICE) + ":admins"), roleRows(database));
         assertEquals("Rob", bobsName(database));
       }
     } finally {

@@ -1,10 +1,8 @@
 package com.terminalia.db;
 
 import com.terminalia.tool.Access;
-import com.terminalia.tool.Limit;
-import com.terminalia.tool.Tool;
+import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.ToolPath;
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -13,6 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -26,41 +25,24 @@ public final class RoleView {
   /** Someone who has a role. */
   public record Member(String id, String certIdentity, String displayName, boolean signsIn) {}
 
-  /** A role's launch setting, as stored. */
-  public enum Launch {
-    ALLOW,
-    NONE
-  }
-
   /**
-   * A role's own settings for a zone, system or tool. Null is inherited.
+   * A role's own settings for a zone, system or tool: its launch rule there, and its settings for recordings. Null is
+   * inherited.
    *
-   * @param retired whether it, or what it's in, is retired. Then its launch setting does nothing, but its settings for
+   * @param retired whether it, or what it's in, is retired. Then its launch rule does nothing, but its settings for
    *     recordings still count for those launched before
-   * @param limits null if it has none
-   * @param problem why some of it can't be read, so that it allows nothing. Without values
+   * @param launch its launch rule there
+   * @param problem why some of it can't be read: a rule that can't denies, a recording setting gives nothing. Without
+   *     values
    */
   public record Setting(
-      EffectiveAccess.Scope scope, boolean retired, @Nullable Launch launch,
-      @Nullable List<EffectiveAccess.ShownLimit> limits, Access.@Nullable Level own, Access.@Nullable Level others,
-      @Nullable String problem) {}
+      EffectiveAccess.Scope scope, boolean retired, LaunchRules.@Nullable Decision launch, Access.@Nullable Level own,
+      Access.@Nullable Level others, @Nullable String problem) {}
 
   /** A role, with its users and its settings. */
   public record Role(
       String id, @Nullable String description, boolean admin, boolean manageTerminals, List<Member> members,
       List<Setting> settings) {}
-
-  /**
-   * A tool someone can't launch any more, or only within narrower limits.
-   *
-   * @param path where it is now
-   * @param all whether they can't launch it at all then
-   * @param limits the removed role's, which may have allowed more than what's left: null if it had none
-   * @param remaining what still allows it, with those limits
-   */
-  public record LostLaunch(
-      EffectiveAccess.Scope tool, ToolPath path, boolean all, @Nullable List<EffectiveAccess.ShownLimit> limits,
-      List<EffectiveAccess.LaunchSource> remaining) {}
 
   /**
    * Recordings that someone may see less of: of the tools of a zone or system that have no exception, or of a tool
@@ -79,8 +61,8 @@ public final class RoleView {
    * @param manageTerminals whether they no longer manage all terminals
    */
   public record Loss(
-      Member member, List<String> otherRoles, boolean admin, boolean manageTerminals, List<LostLaunch> launches,
-      List<LostRecordings> recordings) {
+      Member member, List<String> otherRoles, boolean admin, boolean manageTerminals,
+      List<EffectiveAccess.LaunchChange> launches, List<LostRecordings> recordings) {
     public boolean isEmpty() {
       return !admin && !manageTerminals && launches.isEmpty() && recordings.isEmpty();
     }
@@ -112,10 +94,23 @@ public final class RoleView {
     return new Member(user.id(), user.certIdentity(), user.displayName(), Exposure.signsIn(user, configuredAdmin));
   }
 
+  /** Its launch rules and its settings for recordings, by where they are. */
   static List<Setting> settings(Snapshot snapshot, String role) {
-    return snapshot.permissions().stream()
-        .filter(p -> p.role().equals(role))
-        .map(p -> setting(snapshot, p))
+    Map<String, Snapshot.Permission> recordings = new TreeMap<>();
+    snapshot.permissions().stream()
+        .filter(p -> p.role().equals(role) && (p.own() != null || p.others() != null))
+        .forEach(p -> recordings.put(p.scope(), p));
+    Map<String, String> rules = new TreeMap<>();
+    snapshot.launch().forEach((scope, launch) -> {
+      String decision = launch.roles().get(role);
+      if (decision != null) {
+        rules.put(scope, decision);
+      }
+    });
+    Set<String> scopes = new TreeSet<>(recordings.keySet());
+    scopes.addAll(rules.keySet());
+    return scopes.stream()
+        .map(scope -> setting(snapshot, scope, rules.get(scope), recordings.get(scope)))
         .sorted(
             Comparator.comparing((Setting s) -> String.valueOf(s.scope().zone()))
                 .thenComparing(s -> s.scope().kind())
@@ -124,30 +119,23 @@ public final class RoleView {
         .toList();
   }
 
-  private static Setting setting(Snapshot snapshot, Snapshot.Permission p) {
+  private static Setting setting(
+      Snapshot snapshot, String scope, @Nullable String rule, Snapshot.@Nullable Permission p) {
     List<String> problems = new ArrayList<>();
-    Launch launch = null;
-    if (p.launch() != null) {
-      try {
-        launch = Launch.valueOf(p.launch());
-      } catch (IllegalArgumentException e) {
-        problems.add("its launch setting isn't valid");
+    LaunchRules.Decision launch = null;
+    if (rule != null) {
+      if (rule.equals("ALLOW") || rule.equals("DENY")) {
+        launch = LaunchRules.Decision.valueOf(rule);
+      } else {
+        // As the gateway reads it
+        launch = LaunchRules.Decision.DENY;
+        problems.add("its launch rule isn't valid, so it denies");
       }
     }
-    List<EffectiveAccess.ShownLimit> limits = null;
-    if (p.limits() != null) {
-      try {
-        Tool tool = ToolPath.isToolId(p.scope()) ? snapshot.tool(ToolPath.toolOf(p.scope())) : null;
-        limits = EffectiveAccess.shown(tool, ToolStore.limits(p.limits()));
-      } catch (RuntimeException e) {
-        // Without the reason, which could have a value in it
-        problems.add("its limits can't be read");
-      }
-    }
-    Access.Level own = level(p.own(), problems);
-    Access.Level others = level(p.others(), problems);
+    Access.Level own = p == null ? null : level(p.own(), problems);
+    Access.Level others = p == null ? null : level(p.others(), problems);
     return new Setting(
-        EffectiveAccess.scope(snapshot, p.scope()), retired(snapshot, p.scope()), launch, limits, own, others,
+        EffectiveAccess.scope(snapshot, scope), retired(snapshot, scope), launch, own, others,
         problems.isEmpty() ? null : String.join(", ", problems));
   }
 
@@ -179,8 +167,8 @@ public final class RoleView {
   }
 
   /**
-   * What removing {@code role} from {@code before} takes away: from each of its users, compared with what their other
-   * roles still give, also where another role allows a tool only within narrower limits.
+   * What removing {@code role} from {@code before} changes for each of its users: what they lose, compared with what
+   * their other roles still give, and for launches what they gain as well, as a Deny of the role goes.
    *
    * @param launchPaths each tool and where it was launched, as in its recordings: those are compared as the gateway
    *     would check them, also of a tool that has moved since
@@ -199,88 +187,10 @@ public final class RoleView {
           new Loss(
               member, List.copyOf(others), was.person().admin() && !is.person().admin(),
               was.person().manageTerminals() && !is.person().manageTerminals(),
-              launches(before, after, user, role, was, is), recordings(before, after, user, role, launchPaths)));
+              EffectiveAccess.changes(before, after, member.certIdentity(), configuredAdmin),
+              recordings(before, after, user, role, launchPaths)));
     }
     return new Removal(role, members, settings(before, role), losses);
-  }
-
-  private static List<LostLaunch> launches(
-      Snapshot before, Snapshot after, Snapshot.User user, String role, EffectiveAccess.Details was,
-      EffectiveAccess.Details is) {
-    Map<String, EffectiveAccess.Launch> now = new TreeMap<>();
-    is.launches().forEach(l -> now.put(l.tool().id(), l));
-    Set<String> others = new HashSet<>(user.roles());
-    others.remove(role);
-    Access withRole = before.access(user.roles());
-    Access without = after.access(others);
-    List<LostLaunch> lost = new ArrayList<>();
-    for (EffectiveAccess.Launch launch : was.launches()) {
-      if (!launch.allowed()) {
-        continue;
-      }
-      EffectiveAccess.Launch then = now.get(launch.tool().id());
-      Tool tool = before.tool(launch.tool().id());
-      if (then == null || !then.allowed()) {
-        lost.add(new LostLaunch(launch.tool(), launch.path(), true, limits(launch, role), then == null ? List.of() : then.sources()));
-        continue;
-      }
-      if (tool == null) {
-        continue;
-      }
-      Access.Explanation removed = withRole.explain(tool, launch.path()).get(role);
-      if (removed == null || removed.outcome() != Access.Outcome.ALLOWED) {
-        continue;
-      }
-      boolean covered =
-          without.explain(tool, launch.path()).values().stream()
-              .anyMatch(e -> e.outcome() == Access.Outcome.ALLOWED && covers(e.limits(), removed.limits()));
-      if (!covered) {
-        lost.add(
-            new LostLaunch(
-                launch.tool(), launch.path(), false, limits(launch, role),
-                then.sources().stream().filter(s -> s.outcome() == Access.Outcome.ALLOWED).toList()));
-      }
-    }
-    return lost;
-  }
-
-  /** The removed role's, as shown. */
-  private static @Nullable List<EffectiveAccess.ShownLimit> limits(EffectiveAccess.Launch launch, String role) {
-    return launch.sources().stream()
-        .filter(s -> s.role().equals(role) && s.outcome() == Access.Outcome.ALLOWED)
-        .findFirst()
-        .map(EffectiveAccess.LaunchSource::limits)
-        .orElse(null);
-  }
-
-  /**
-   * Whether limits {@code wider} allow all that {@code narrower} do, as far as that can be told for each parameter on
-   * its own. Where it can't, they don't: what may be lost is shown rather than left out.
-   */
-  static boolean covers(@Nullable Map<String, Limit> wider, @Nullable Map<String, Limit> narrower) {
-    if (wider == null) {
-      return true;
-    }
-    if (narrower == null) {
-      return false;
-    }
-    for (Map.Entry<String, Limit> entry : wider.entrySet()) {
-      Limit narrow = narrower.get(entry.getKey());
-      if (narrow == null || !within(narrow, entry.getValue())) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private static boolean within(Limit narrow, Limit wide) {
-    return (wide.values() == null || (narrow.values() != null && wide.values().containsAll(narrow.values())))
-        && (wide.min() == null || (narrow.min() != null && atLeast(narrow.min(), wide.min())))
-        && (wide.max() == null || (narrow.max() != null && atLeast(wide.max(), narrow.max())));
-  }
-
-  private static boolean atLeast(BigDecimal a, BigDecimal b) {
-    return a.compareTo(b) >= 0;
   }
 
   /**

@@ -8,13 +8,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.terminalia.db.EffectiveAccess.Kind;
 import com.terminalia.db.EffectiveAccess.Launch;
 import com.terminalia.db.EffectiveAccess.LaunchSource;
-import com.terminalia.db.EffectiveAccess.OwnPermission;
 import com.terminalia.db.EffectiveAccess.Recordings;
 import com.terminalia.db.EffectiveAccess.Scope;
 import com.terminalia.db.EffectiveAccess.ShownLimit;
 import com.terminalia.tool.Access.Level;
-import com.terminalia.tool.Access.Outcome;
 import com.terminalia.tool.ImportFile;
+import com.terminalia.tool.LaunchRules;
+import com.terminalia.tool.ToolAccess;
 import com.terminalia.tool.Limit;
 import java.util.ArrayList;
 import java.util.List;
@@ -71,8 +71,14 @@ class EffectiveAccessTest {
         - { id: elsewhere, name: Elsewhere, zone: c, runAs: ops, executable: /bin/true }
       """;
 
+  /** As version 8 stored it: launch settings in the roles' permissions, without rules. For the migration's tests. */
   static Snapshot stored(String yaml) {
     return Snapshot.EMPTY.replacedBy(ImportFile.parse(yaml));
+  }
+
+  /** As the gateway has it: a file of format 1 through the migration, as the upgrade and the import translate it. */
+  static Snapshot migrated(String yaml) {
+    return Snapshot.EMPTY.imported(ImportFile.parse(yaml));
   }
 
   private static EffectiveAccess.Details bob(Snapshot snapshot, String admin) {
@@ -84,8 +90,16 @@ class EffectiveAccessTest {
     return details.launches().stream().filter(l -> l.tool().id().equals(tool)).findFirst().orElseThrow();
   }
 
-  private static LaunchSource source(Launch launch, String role) {
-    return launch.sources().stream().filter(s -> s.role().equals(role)).findFirst().orElseThrow();
+  private static Launch launch(Snapshot snapshot, String identity, String tool) {
+    return EffectiveAccess.of(snapshot, snapshot.users().get(identity).id(), null).orElseThrow().launches().stream()
+        .filter(l -> l.tool().id().equals(tool))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError(identity + " has nothing about " + tool));
+  }
+
+  private static boolean listed(Snapshot snapshot, String identity, String tool) {
+    return EffectiveAccess.of(snapshot, snapshot.users().get(identity).id(), null).orElseThrow().launches().stream()
+        .anyMatch(l -> l.tool().id().equals(tool));
   }
 
   private static Recordings recordings(EffectiveAccess.Details details, Kind kind, String id) {
@@ -96,65 +110,95 @@ class EffectiveAccessTest {
   }
 
   @Test
-  void explainsEachGrantWithItsSourceAndLimits() {
-    EffectiveAccess.Details bob = bob(stored(FILE), null);
-    Launch verify = launch(bob, "verify-backup");
-    assertTrue(verify.allowed());
-    assertEquals(new ToolPathView("b", "Production", "b5", "Recovery"), ToolPathView.of(verify));
-    LaunchSource support = source(verify, "support");
-    assertEquals(Outcome.ALLOWED, support.outcome());
-    assertEquals(new Scope(Kind.TOOL, "verify-backup", "b", "b5", "Verify backup", false), support.scope());
-    assertEquals(List.of(new ShownLimit("database", false, List.of("reporting"), null, null)), support.limits());
-    // Another role allows it without limits, so Support's narrow nothing
-    assertNull(source(verify, "ops").limits());
-    assertTrue(verify.unlimited());
+  void explainsEachLaunchWithTheRulesThatDecide() {
+    Snapshot snapshot = LaunchFixture.snapshot();
+    // Support's Allow on zone a, inherited by purge
+    Launch purge = launch(snapshot, "CN=bob", "purge");
+    assertTrue(purge.allowed());
+    assertEquals(LaunchRules.Tier.ROLE, purge.decidedBy());
+    assertEquals(
+        List.of(new LaunchSource(LaunchRules.Tier.ROLE, "support", LaunchRules.Decision.ALLOW,
+            new Scope(Kind.ZONE, "a", "a", null, "A", false), true)),
+        purge.sources());
+    // Sam's own Allow on the tool, which replaced the roles' rules it inherits
+    Launch t = launch(snapshot, "CN=sam", "t");
+    assertTrue(t.allowed());
+    assertEquals(LaunchRules.Tier.USER, t.decidedBy());
+    assertEquals(
+        List.of(new LaunchSource(LaunchRules.Tier.USER, null, LaunchRules.Decision.ALLOW,
+            new Scope(Kind.TOOL, "t", "a", "s", "t", false), false)),
+        t.sources());
+    assertNull(t.variant());
+    // Eve has no role, only her own rules
+    assertTrue(launch(snapshot, "CN=eve", "t").allowed());
+    assertTrue(launch(snapshot, "CN=eve", "mine").allowed());
+    // The rule for all
+    Launch open = launch(snapshot, "CN=bob", "open");
+    assertTrue(open.allowed());
+    assertEquals(LaunchRules.Tier.ALL, open.decidedBy());
+    assertNull(open.sources().get(0).role());
+    // A variant, with what it narrows its base to
+    Launch billing = launch(snapshot, "CN=bob", "t-billing");
+    assertTrue(billing.allowed());
+    assertEquals(
+        new EffectiveAccess.Variant(new Scope(Kind.TOOL, "t", "a", "s", "t", false),
+            List.of(new ShownLimit("service", false, List.of("billing"), null, null))),
+        billing.variant());
   }
 
+  /** Denials by their own rule or their roles', which are theirs; not by the rule for all, or by default. */
   @Test
-  void explainsMeaningfulDenials() {
-    EffectiveAccess.Details bob = bob(stored(FILE), null);
-    Launch restore = launch(bob, "restore-backup");
-    assertFalse(restore.allowed());
-    LaunchSource denied = source(restore, "support");
-    assertEquals(Outcome.DENIED, denied.outcome());
-    assertEquals(Kind.TOOL, denied.scope().kind());
-    assertEquals(new Scope(Kind.SYSTEM, "b5", "b", "b5", "Recovery", false), denied.overrides());
-
-    Launch purge = launch(bob, "purge");
-    assertFalse(purge.allowed());
-    assertEquals(OwnPermission.EXPLICIT_LAUNCH, purge.ownPermission());
-    assertEquals(Outcome.NEEDS_OWN, source(purge, "support").outcome());
-    assertEquals(Kind.SYSTEM, source(purge, "support").scope().kind());
-
-    Launch sandbox = launch(bob, "sandbox");
-    assertEquals(OwnPermission.PODMAN, sandbox.ownPermission());
-    assertEquals(Outcome.NEEDS_OWN, source(sandbox, "support").outcome());
-
-    // Nothing to say: no role has a setting there. Nor of what's retired
-    assertTrue(bob.launches().stream().noneMatch(l -> l.tool().id().equals("elsewhere")), bob.launches().toString());
-    assertTrue(bob.launches().stream().noneMatch(l -> l.tool().id().equals("old-restore")), bob.launches().toString());
-    // An inherited none that only repeats isn't either
-    String repeated = FILE.replace("ops: { access: [{ tool: verify-backup, launch: allow }] }",
-        "ops: { access: [{ zone: c, launch: none }, { tool: verify-backup, launch: allow }] }");
-    assertTrue(bob(stored(repeated), null).launches().stream().noneMatch(l -> l.tool().id().equals("elsewhere")));
+  void explainsOnlyTheirOwnDenials() {
+    Snapshot snapshot = LaunchFixture.snapshot();
+    // Val's viewers deny on b, though all may launch there: support says nothing there
+    Launch open = launch(snapshot, "CN=val", "open");
+    assertFalse(open.allowed());
+    assertEquals(LaunchRules.Tier.ROLE, open.decidedBy());
+    assertEquals("viewers", open.sources().get(0).role());
+    assertEquals(LaunchRules.Decision.DENY, open.sources().get(0).decision());
+    // Eve's own Deny on b
+    assertEquals(LaunchRules.Tier.USER, launch(snapshot, "CN=eve", "open").decidedBy());
+    assertFalse(launch(snapshot, "CN=eve", "open").allowed());
+    // Zone a denies all: sam's ops allow only on system s
+    assertFalse(listed(snapshot, "CN=sam", "purge"));
+    assertTrue(launch(snapshot, "CN=sam", "sweep").allowed());
+    // t takes away the roles' rules it inherits: bob falls through to zone a's Deny for all
+    assertFalse(listed(snapshot, "CN=bob", "t"));
   }
 
-  /** What the gateway does with them: those allowed are just those it lets Bob launch. */
+  /**
+   * What the gateway does with them, as {@code ToolStore} reads the rules: those allowed are just those it lets each
+   * person launch, and what ImportPlan and the previews count.
+   */
   @Test
   void agreesWithWhatTheGatewayAllows() {
-    Snapshot snapshot = stored(FILE);
-    EffectiveAccess.Details bob = bob(snapshot, null);
-    var access = snapshot.access(snapshot.users().get("bob@example.com").roles());
-    for (Launch launch : bob.launches()) {
-      var tool = snapshot.tool(launch.tool().id());
-      var path = snapshot.path(launch.tool().id());
-      assertEquals(!access.launches(tool, path).permissions().isEmpty(), launch.allowed(), launch.tool().id());
+    for (Snapshot snapshot : List.of(LaunchFixture.snapshot(), migrated(FILE))) {
+      for (Snapshot.User user : snapshot.users().values()) {
+        List<ToolStore.RuleRow> rows = LaunchFixture.ruleRows(snapshot, user);
+        LaunchRules rules = ToolStore.rules(rows);
+        java.util.Set<String> allowed = new java.util.TreeSet<>();
+        for (var tool : LaunchFixture.paths(snapshot).entrySet()) {
+          boolean gateway =
+              rules.decide(tool.getKey(), tool.getValue(), user.id(), ToolStore.roles(rows)).allowed()
+                  && ToolAccess.problems(snapshot.tool(tool.getKey()), true).isEmpty();
+          if (gateway) {
+            allowed.add(tool.getKey());
+          }
+        }
+        EffectiveAccess.Details details = EffectiveAccess.of(snapshot, user.id(), null).orElseThrow();
+        java.util.Set<String> shown = new java.util.TreeSet<>();
+        details.launches().stream().filter(Launch::allowed).forEach(l -> shown.add(l.tool().id()));
+        assertEquals(allowed, shown, user.certIdentity());
+        // Without the settings naming them, who's disabled launches nothing
+        assertEquals(user.enabled() == 1 ? allowed : java.util.Set.of(),
+            EffectiveAccess.launchable(snapshot, user, null), user.certIdentity());
+      }
     }
   }
 
   @Test
   void explainsRecordingsByWhereTheyWereLaunched() {
-    EffectiveAccess.Details bob = bob(stored(FILE), null);
+    EffectiveAccess.Details bob = bob(migrated(FILE), null);
     // Everyone's own, by the zone's default
     Recordings zone = recordings(bob, Kind.ZONE, "b");
     assertEquals(Level.REPLAY, zone.own());
@@ -184,7 +228,7 @@ class EffectiveAccessTest {
 
   @Test
   void tellsAdminFromManagingTerminals() {
-    Snapshot snapshot = stored(FILE);
+    Snapshot snapshot = migrated(FILE);
     List<EffectiveAccess.Person> people = EffectiveAccess.people(snapshot, "carol@example.com");
     assertEquals(List.of("Alice", "Bob", "Carol"), people.stream().map(EffectiveAccess.Person::displayName).toList());
     EffectiveAccess.Person alice = people.get(0);
@@ -207,35 +251,25 @@ class EffectiveAccessTest {
     assertEquals(List.of(), bob.adminRoles());
   }
 
-  /** Stored, though the import refuses them: limits on a sensitive parameter, and of one the tool doesn't have. */
+  /** Stored, though the import refuses it: a variant that limits a sensitive parameter. */
   @Test
   void neverShowsLimitsOfSensitiveParameters() {
-    Snapshot snapshot = stored(FILE);
-    List<Snapshot.Permission> permissions = new ArrayList<>(snapshot.permissions());
-    permissions.removeIf(p -> p.role().equals("support") && p.scope().equals("tool:verify-backup"));
-    permissions.add(
-        new Snapshot.Permission(
-            "support", "tool:verify-backup", "ALLOW",
-            Json.write(Map.of("token", new Limit(List.of("dummy-secret"), null, null))), null, null));
-    permissions.removeIf(p -> p.role().equals("ops"));
-    permissions.add(
-        new Snapshot.Permission(
-            "ops", "tool:verify-backup", "ALLOW",
-            Json.write(Map.of("gone", new Limit(List.of("dummy-gone"), null, null))), null, null));
+    Snapshot snapshot = migrated(FILE);
+    assertTrue(snapshot.variants().containsKey("verify-backup-support"), snapshot.variants().toString());
     Snapshot damaged =
-        new Snapshot(
-            snapshot.users(), snapshot.roles(), snapshot.scopes(), snapshot.tools(), snapshot.latestVersions(),
-            permissions);
+        defined(snapshot, "verify-backup-support", d -> {
+          for (var param : d.get("params")) {
+            if (param.get("name").asString().equals("token")) {
+              ((ObjectNode) param).set("limit", Json.MAPPER.valueToTree(new Limit(List.of("dummy-secret"), null, null)));
+            }
+          }
+        });
     EffectiveAccess.Details bob = bob(damaged, null);
-    Launch verify = launch(bob, "verify-backup");
-    assertFalse(verify.allowed());
-    LaunchSource support = source(verify, "support");
-    assertEquals(Outcome.BROKEN_LIMITS, support.outcome());
-    assertEquals(List.of(new ShownLimit("token", true, null, null, null)), support.limits());
-    assertEquals(List.of(new ShownLimit("gone", true, null, null, null)), source(verify, "ops").limits());
+    Launch variant = launch(bob, "verify-backup-support");
+    assertTrue(variant.variant().limits().contains(new ShownLimit("token", true, null, null, null)),
+        variant.toString());
     String all = Json.write(bob);
-    assertFalse(all.contains("dummy-secret") || all.contains("dummy-gone"), all);
-    assertTrue(all.contains("sensitive"), all);
+    assertFalse(all.contains("dummy-secret"), all);
   }
 
   private static Snapshot with(
@@ -243,7 +277,8 @@ class EffectiveAccessTest {
       java.util.function.UnaryOperator<Map<String, Snapshot.Scope>> scopes) {
     return new Snapshot(
         snapshot.users(), snapshot.roles(), scopes.apply(new java.util.TreeMap<>(snapshot.scopes())),
-        tools.apply(new java.util.TreeMap<>(snapshot.tools())), snapshot.latestVersions(), snapshot.permissions());
+        tools.apply(new java.util.TreeMap<>(snapshot.tools())), snapshot.latestVersions(), snapshot.permissions(),
+        snapshot.launch(), snapshot.variants());
   }
 
   /** Its stored definition, changed. */
@@ -263,7 +298,7 @@ class EffectiveAccessTest {
   /** Each tool on its own: one that can't be read, or lacks something, says so, and the others are still explained. */
   @Test
   void aDamagedDefinitionSpoilsOnlyItsOwnExplanation() {
-    Snapshot snapshot = stored(FILE);
+    Snapshot snapshot = migrated(FILE);
     for (Snapshot damaged :
         List.of(
             defined(snapshot, "verify-backup", d -> d.remove("id")),
@@ -278,7 +313,8 @@ class EffectiveAccessTest {
       EffectiveAccess.Details bob = bob(damaged, null);
       Launch verify = launch(bob, "verify-backup");
       assertFalse(verify.allowed(), verify.toString());
-      assertEquals(List.of(), verify.sources());
+      // What the rules say is still shown: only the tool keeps everyone from it
+      assertFalse(verify.sources().isEmpty(), verify.toString());
       assertEquals(1, verify.problems().size(), verify.problems().toString());
       assertTrue(launch(bob, "restore-backup").sources().size() == 1, bob.launches().toString());
       String all = Json.write(bob);
@@ -289,7 +325,7 @@ class EffectiveAccessTest {
   /** As the gateway reads it: a tool whose row points elsewhere, or that's in what's retired, can't be launched. */
   @Test
   void agreesWithTheGatewayOnWhereAToolIs() {
-    Snapshot snapshot = stored(FILE);
+    Snapshot snapshot = migrated(FILE);
     Snapshot elsewhere =
         with(snapshot, tools -> {
           Snapshot.StoredTool stored = tools.get("verify-backup");
@@ -313,30 +349,6 @@ class EffectiveAccessTest {
       assertEquals(retired.equals("system:b/b5"), system.scope().retired());
       assertEquals(Level.NONE, recordings(bob, Kind.TOOL, "restore-backup").others());
     }
-  }
-
-  /** Only its own allow counts: its own none takes the place of nothing. */
-  @Test
-  void aToolThatNeedsItsOwnPermissionSaysSoAlsoWhenItDeniesIt() {
-    for (String tool : List.of("purge", "sandbox")) {
-      String denied =
-          FILE.replace("      - { tool: old-restore, othersRecordings: none }\n",
-              "      - { tool: old-restore, othersRecordings: none }\n      - { tool: " + tool + ", launch: none }\n");
-      Launch launch = launch(bob(stored(denied), null), tool);
-      assertFalse(launch.allowed());
-      LaunchSource support = source(launch, "support");
-      assertEquals(Outcome.NEEDS_OWN, support.outcome(), tool);
-      assertEquals(Kind.SYSTEM, support.scope().kind(), tool);
-      assertNull(support.overrides(), tool);
-      assertEquals(tool.equals("sandbox") ? OwnPermission.PODMAN : OwnPermission.EXPLICIT_LAUNCH, launch.ownPermission());
-    }
-    // A none further out takes away what the zone gives: then there's nothing to say
-    String nothing = FILE.replace("- { zone: b, system: b5, launch: allow, othersRecordings: replay }",
-        "- { zone: b, launch: allow }\n      - { zone: b, system: b5, launch: none, othersRecordings: replay }");
-    EffectiveAccess.Details bob = bob(stored(nothing), null);
-    assertTrue(bob.launches().stream().noneMatch(l -> l.tool().id().equals("purge")), bob.launches().toString());
-    // And a none on the tool overrides only what's next to it: B5's none, not the zone's allow, so nothing
-    assertTrue(bob.launches().stream().noneMatch(l -> l.tool().id().equals("restore-backup")), bob.launches().toString());
   }
 
   /** A short way to compare where a tool is. */

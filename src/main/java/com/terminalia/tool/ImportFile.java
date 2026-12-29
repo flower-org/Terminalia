@@ -60,7 +60,25 @@ public record ImportFile(
     /* The revision the file was exported from, if it says */
     @Nullable String revision,
     /* The user that the settings name as an admin, if there's one */
-    @Nullable String admin) {
+    @Nullable String admin,
+    /* 1 for a file written before launch rules, whose roles' launch settings are migrated; 2 since */
+    int format,
+    /* Of each zone, system and tool that has its own, by the scope's id. Users by their identity */
+    Map<String, LaunchRules.Block> launch,
+    /* Of each tool that is a variant, by its id. Its tool in tools is derived from its base */
+    Map<String, Variant> variants) {
+  /** The highest that's read. */
+  public static final int FORMAT = 2;
+
+  /**
+   * What makes a tool a variant.
+   *
+   * @param of its base
+   * @param generatedFor the role it was made for by a migration, if it was: it's never changed, and gives no access
+   * @param limits what it narrows its base's parameters to
+   */
+  public record Variant(String of, @Nullable String generatedFor, Map<String, Limit> limits) {}
+
   public record Role(
       String id,
       @Nullable String description,
@@ -129,6 +147,7 @@ public record ImportFile(
 
   // The file as written: everything may be missing
   private record RawFile(
+      @Nullable Integer format,
       @Nullable String revision,
       @Nullable Map<String, RawRole> roles,
       @Nullable List<RawUser> users,
@@ -155,9 +174,15 @@ public record ImportFile(
 
   private record RawZone(
       @Nullable String name, @Nullable Boolean recordingOptional, @Nullable Boolean ownReplay,
-      @Nullable Map<String, RawSystem> systems, @Nullable Boolean retired) {}
+      @Nullable Map<String, RawSystem> systems, @Nullable Boolean retired, @Nullable RawLaunch launch) {}
 
-  private record RawSystem(@Nullable String name, @Nullable Boolean retired) {}
+  private record RawSystem(@Nullable String name, @Nullable Boolean retired, @Nullable RawLaunch launch) {}
+
+  /** Who may launch what's there, in format 2. */
+  private record RawLaunch(@Nullable String all, @Nullable RawTier roles, @Nullable RawTier users) {}
+
+  /** The rules of roles or of users: merged with those inherited, or replacing them. */
+  private record RawTier(@Nullable String mode, @Nullable Map<String, String> rules) {}
 
   private record RawMount(@Nullable String source, @Nullable String target, @Nullable Boolean writable) {}
 
@@ -265,7 +290,18 @@ public record ImportFile(
       @Nullable Boolean explicitLaunch,
       @Nullable String zone,
       @Nullable String system,
-      @Nullable Boolean retired) {}
+      @Nullable Boolean retired,
+      @Nullable RawLaunch launch,
+      @Nullable String variantOf,
+      @Nullable String generatedFor,
+      @Nullable Map<String, RawLimit> limits) {
+    /** Whether it has any of what only its base may have, as a variant runs what its base runs. */
+    boolean hasDefinition() {
+      return Stream.of(backend, host, runAs, remoteUser, executable, args, env, container, params, recording, showCommand,
+              explicitLaunch)
+          .anyMatch(Objects::nonNull);
+    }
+  }
 
   private static final YAMLMapper YAML =
       YAMLMapper.builder()
@@ -363,7 +399,8 @@ public record ImportFile(
     if (users.stream().noneMatch(user -> user.certIdentity().equals(identity))) {
       all.add(new User(identity, nameOf(identity), List.of(), true));
     }
-    return new ImportFile(roles, all, zones, tools, paths, permissions, retired, revision, identity);
+    return new ImportFile(
+        roles, all, zones, tools, paths, permissions, retired, revision, identity, format, launch, variants);
   }
 
   /** The user the settings name as an admin, if the file disables them. */
@@ -468,10 +505,17 @@ public record ImportFile(
       return value == null ? "" : value;
     }
 
+    /** 1 or 2, for what's allowed where. */
+    private int format = 1;
+
     ImportFile validate(RawFile raw) {
       require(
           raw.revision() == null || REVISION.matcher(raw.revision()).matches(),
           "revision isn't valid: it's a number and a UUID, as an export writes it. Leave it out if it isn't known");
+      require(
+          raw.format() == null || raw.format() == FORMAT,
+          "format must be " + FORMAT + ", or be left out for a file written before launch rules");
+      format = raw.format() == null ? 1 : FORMAT;
       List<Role> roles = new ArrayList<>();
       or(raw.roles(), Map.<String, RawRole>of())
           .forEach(
@@ -509,9 +553,31 @@ public record ImportFile(
       List<Tool> tools = new ArrayList<>();
       Map<String, ToolPath> paths = new LinkedHashMap<>();
       Set<String> retired = new HashSet<>();
+      List<RawTool> rawVariants = new ArrayList<>();
       for (RawTool rawTool : or(raw.tools(), List.<RawTool>of())) {
         at = new Location("tool", or(rawTool.id(), ""));
+        if (rawTool.variantOf() != null || rawTool.generatedFor() != null || rawTool.limits() != null) {
+          // Once their bases are known
+          rawVariants.add(rawTool);
+          continue;
+        }
         Tool tool = tool(rawTool);
+        tools.add(tool);
+        if (or(rawTool.retired(), false)) {
+          retired.add(tool.id());
+        }
+        ToolPath path = path(tool, rawTool, zones);
+        if (path != null) {
+          paths.put(tool.id(), path);
+        }
+      }
+      Map<String, Variant> variants = new LinkedHashMap<>();
+      for (RawTool rawTool : rawVariants) {
+        at = new Location("tool", or(rawTool.id(), ""));
+        Tool tool = variant(rawTool, tools, retired, variants);
+        if (tool == null) {
+          continue;
+        }
         tools.add(tool);
         if (or(rawTool.retired(), false)) {
           retired.add(tool.id());
@@ -523,6 +589,7 @@ public record ImportFile(
       }
       at = Location.FILE;
       unique(tools, Tool::id, "tool");
+      Map<String, LaunchRules.Block> launch = launch(raw, roleIds, users, tools);
       List<Permission> permissions = new ArrayList<>();
       or(raw.roles(), Map.<String, RawRole>of())
           .forEach(
@@ -538,7 +605,164 @@ public record ImportFile(
       if (!errors.isEmpty()) {
         throw new InvalidFileException(errors.messages, List.copyOf(errors.locations));
       }
-      return new ImportFile(roles, users, zones, tools, paths, permissions, Set.copyOf(retired), raw.revision(), null);
+      return new ImportFile(
+          roles, users, zones, tools, paths, permissions, Set.copyOf(retired), raw.revision(), null, format, launch,
+          variants);
+    }
+
+    /** The variant a tool of the file is, or null if it can't be. */
+    private @Nullable Tool variant(
+        RawTool raw, List<Tool> tools, Set<String> retired, Map<String, Variant> variants) {
+      String id = matching(raw.id(), ID, "tool id");
+      String where = "tool " + id + ": ";
+      if (format == 1) {
+        errors.add(where + "variantOf, generatedFor and limits are for variants, which need format: " + FORMAT);
+        return null;
+      }
+      require(
+          !raw.hasDefinition(),
+          where + "a variant runs what its base runs, so it can only have an id, name, description, zone, system,"
+              + " retired, variantOf, generatedFor, limits and launch");
+      String baseId = raw.variantOf();
+      Tool base = tools.stream().filter(t -> t.id().equals(baseId)).findFirst().orElse(null);
+      if (baseId == null || base == null) {
+        errors.add(where + (baseId == null ? "variantOf is missing" : "variantOf names no tool of the file: " + baseId));
+        return null;
+      }
+      if (raw.generatedFor() != null) {
+        matching(raw.generatedFor(), ID, where + "generatedFor");
+      }
+      require(raw.name() == null || !raw.name().isBlank(), where + "the name is empty");
+      require(
+          or(raw.retired(), false) || !retired.contains(base.id()),
+          where + "its base " + base.id() + " is retired, so it must be as well");
+      if (raw.limits() == null) {
+        errors.add(where + "limits are missing: a variant narrows some of its base's parameters");
+        return null;
+      }
+      int before = errors.messages.size();
+      Map<String, Limit> limits = limits(base, raw.limits(), "tool " + id);
+      if (errors.messages.size() > before) {
+        return null;
+      }
+      List<String> problems = Variants.problems(base, limits);
+      problems.forEach(problem -> errors.add(where + problem));
+      if (!problems.isEmpty()) {
+        return null;
+      }
+      String role = raw.generatedFor();
+      variants.entrySet().stream()
+          .filter(other -> role != null && other.getValue().of().equals(base.id()) && role.equals(other.getValue().generatedFor()))
+          .findFirst()
+          .ifPresent(
+              other ->
+                  errors.add(
+                      where + "tool " + other.getKey() + " is already the variant of " + base.id() + " made for role "
+                          + role + ". There's one of each"));
+      variants.put(id, new Variant(base.id(), raw.generatedFor(), Map.copyOf(limits)));
+      return Variants.derive(base, id, or(raw.name(), id), raw.description(), limits);
+    }
+
+    /** The launch rules of zones, systems and tools. */
+    private Map<String, LaunchRules.Block> launch(
+        RawFile raw, Set<String> roleIds, List<User> users, List<Tool> tools) {
+      Set<String> identities = users.stream().map(User::certIdentity).collect(Collectors.toSet());
+      Map<String, LaunchRules.Block> launch = new LinkedHashMap<>();
+      or(raw.zones(), Map.<String, RawZone>of())
+          .forEach(
+              (zoneId, zone) -> {
+                if (zone == null) {
+                  return;
+                }
+                at = new Location("zone", zoneId);
+                block(launch, ToolPath.zoneId(zoneId), "zone " + zoneId, zone.launch(), roleIds, identities);
+                or(zone.systems(), Map.<String, RawSystem>of())
+                    .forEach(
+                        (systemId, system) -> {
+                          if (system != null) {
+                            block(
+                                launch, ToolPath.systemId(zoneId, systemId), "zone " + zoneId + ": system " + systemId,
+                                system.launch(), roleIds, identities);
+                          }
+                        });
+              });
+      for (RawTool tool : or(raw.tools(), List.<RawTool>of())) {
+        if (tool.id() != null && tools.stream().anyMatch(t -> t.id().equals(tool.id()))) {
+          at = new Location("tool", tool.id());
+          block(launch, ToolPath.toolId(tool.id()), "tool " + tool.id(), tool.launch(), roleIds, identities);
+        }
+      }
+      at = Location.FILE;
+      return launch;
+    }
+
+    private void block(
+        Map<String, LaunchRules.Block> launch, String scope, String where, @Nullable RawLaunch raw, Set<String> roleIds,
+        Set<String> identities) {
+      if (raw == null) {
+        return;
+      }
+      if (format == 1) {
+        errors.add(where + ": launch rules need format: " + FORMAT + ". Before, roles had launch settings");
+        return;
+      }
+      LaunchRules.Decision all = raw.all() == null ? null : decision(raw.all(), where + ": launch: all");
+      RawTier roles = raw.roles();
+      RawTier users = raw.users();
+      Map<String, LaunchRules.Decision> roleRules =
+          rules(roles, where + ": launch: roles", target -> roleIds.contains(target) ? null : "no role " + target);
+      Map<String, LaunchRules.Decision> userRules =
+          rules(
+              users, where + ": launch: users",
+              target -> identities.contains(target) ? null : "no user " + target + " among users");
+      LaunchRules.Block block =
+          new LaunchRules.Block(all, replace(roles, where + ": launch: roles"), roleRules,
+              replace(users, where + ": launch: users"), userRules);
+      if (!block.inherits()) {
+        launch.put(scope, block);
+      }
+    }
+
+    private boolean replace(@Nullable RawTier tier, String where) {
+      if (tier == null || tier.mode() == null) {
+        return false;
+      }
+      require(
+          tier.mode().equals("merge") || tier.mode().equals("replace"),
+          where + ": mode must be merge or replace. Leave it out to merge");
+      return tier.mode().equals("replace");
+    }
+
+    private Map<String, LaunchRules.Decision> rules(
+        @Nullable RawTier tier, String where, Function<String, @Nullable String> problem) {
+      Map<String, LaunchRules.Decision> rules = new LinkedHashMap<>();
+      if (tier == null || tier.rules() == null) {
+        return rules;
+      }
+      tier.rules()
+          .forEach(
+              (target, value) -> {
+                String wrong = problem.apply(target);
+                if (wrong != null) {
+                  errors.add(where + ": " + wrong);
+                }
+                LaunchRules.Decision decision = decision(or(value, ""), where + ": " + target);
+                if (decision != null) {
+                  rules.put(target, decision);
+                }
+              });
+      return rules;
+    }
+
+    private LaunchRules.@Nullable Decision decision(String value, String where) {
+      return switch (value) {
+        case "allow" -> LaunchRules.Decision.ALLOW;
+        case "deny" -> LaunchRules.Decision.DENY;
+        default -> {
+          errors.add(where + " must be allow or deny");
+          yield null;
+        }
+      };
     }
 
     private void add(
@@ -556,9 +780,14 @@ public record ImportFile(
         errors.add(where + ": there's no such " + (toolId == null ? "zone" : "tool"));
       } else if (zone != null && systemId != null && zone.systems().stream().noneMatch(s -> s.id().equals(systemId))) {
         errors.add(where + ": there's no such system");
+      } else if (format != 1 && (raw.launch() != null || raw.limits() != null)) {
+        errors.add(
+            where + ": in format " + FORMAT + ", launch rules are on zones, systems and tools, and limits on variants."
+                + " A role's access is only for recordings");
       } else if (raw.launch() == null && raw.ownRecordings() == null && raw.othersRecordings() == null) {
         errors.add(
-            where + ": launch, ownRecordings or othersRecordings is missing. Leave the entry out to inherit them all");
+            where + ": " + (format == 1 ? "launch, ownRecordings or othersRecordings" : "ownRecordings or othersRecordings")
+                + " is missing. Leave the entry out to inherit them all");
       } else {
         String scope = tool != null ? ToolPath.toolId(tool.id()) : ToolPath.parentId(or(zoneId, ""), systemId);
         boolean allowed = "allow".equals(raw.launch());
@@ -621,8 +850,13 @@ public record ImportFile(
       }
       require(raw.name() == null || !raw.name().isBlank(), where + "the name is empty");
       require(podman == (raw.container() != null), where + "container is for podman, which needs it");
-      boolean explicitLaunch = or(raw.explicitLaunch(), podman);
-      require(!podman || explicitLaunch, where + "explicitLaunch is always on for podman");
+      // Only in a file written before launch rules: since, rules keep out what's inherited, for every backend alike
+      require(
+          format == 1 || raw.explicitLaunch() == null,
+          where + "explicitLaunch is gone in format " + FORMAT
+              + ": deny all, and replace the rules of roles and users, in the tool's launch rules");
+      boolean explicitLaunch = format == 1 && or(raw.explicitLaunch(), podman);
+      require(format != 1 || !podman || explicitLaunch, where + "explicitLaunch is always on for podman");
       String executable = raw.executable();
       require(executable == null ? podman : executable.startsWith("/"), where + "executable must be an absolute path");
 

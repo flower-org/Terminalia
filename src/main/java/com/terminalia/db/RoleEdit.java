@@ -77,7 +77,8 @@ public record RoleEdit(
     Map<String, Snapshot.Role> roles = new TreeMap<>(before.roles());
     roles.put(roleId, role);
     return new Snapshot(
-        before.users(), roles, before.scopes(), before.tools(), before.latestVersions(), before.permissions());
+        before.users(), roles, before.scopes(), before.tools(), before.latestVersions(), before.permissions(),
+        before.launch(), before.variants());
   }
 
   @Override

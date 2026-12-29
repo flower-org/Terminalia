@@ -8,7 +8,7 @@ import com.terminalia.db.EffectiveAccess;
 import com.terminalia.db.EffectiveAccess.Kind;
 import com.terminalia.db.Json;
 import com.terminalia.db.People;
-import com.terminalia.tool.Access;
+import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.ToolPath;
 import java.math.BigDecimal;
 import java.util.List;
@@ -27,13 +27,14 @@ class AdminControllersTest {
         List.of(
             new EffectiveAccess.ShownLimit("token", true, List.of("dummy-hidden"), BigDecimal.ONE, BigDecimal.TEN),
             new EffectiveAccess.ShownLimit("depth", false, null, null, new BigDecimal("2.50")));
+    // A variant, whose stored definition limits a sensitive parameter, which the import refuses
     var launch =
         new EffectiveAccess.Launch(
-            TOOL, new ToolPath("a", "A", null, null), false, null, List.of(),
+            TOOL, new ToolPath("a", "A", null, null), true, LaunchRules.Tier.ROLE, List.of(),
             List.of(
                 new EffectiveAccess.LaunchSource(
-                    "support", Access.Outcome.BROKEN_LIMITS, TOOL, limits, null,
-                    "the values of a sensitive parameter can't be listed, as users would see them")));
+                    LaunchRules.Tier.ROLE, "support", LaunchRules.Decision.ALLOW, TOOL, false)),
+            new EffectiveAccess.Variant(new EffectiveAccess.Scope(Kind.TOOL, "base", "a", null, "Base", false), limits));
     String sent =
         Json.write(
             AdminControllers.access(

@@ -4,6 +4,7 @@ import com.terminalia.db.Configuration.Revision;
 import com.terminalia.db.Snapshot.Permission;
 import com.terminalia.tool.Access;
 import com.terminalia.tool.ImportFile;
+import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolAccess;
@@ -19,6 +20,8 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -76,20 +79,29 @@ public final class ToolStore {
    */
   private static final String TOOLS =
       "SELECT t.id AS tool_id, t.version, v.definition, parent.id AS parent_id, zone.name AS zone_name,"
-          + " IF(parent.id = zone.id, NULL, parent.name) AS system_name, zone.recording_optional, NULL AS role_id,"
-          + " NULL AS setting_id, NULL AS launch, NULL AS limits, s.id AS scope_id, zone.id AS zone_id, s.name AS tool_name"
+          + " IF(parent.id = zone.id, NULL, parent.name) AS system_name, zone.recording_optional, NULL AS rule_kind,"
+          + " NULL AS rule_scope, NULL AS rule_target, NULL AS rule_decision, s.id AS scope_id, zone.id AS zone_id,"
+          + " s.name AS tool_name, NULL AS roles_replace, NULL AS users_replace"
           + CURRENT + " JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
           + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id)"
           + " WHERE s.retired = 0 AND parent.retired = 0 AND zone.retired = 0";
 
   /**
-   * What the user's roles say about launches, in rows without a tool. It's in the same statement as the tools, as these
-   * never go with the settings before or after an import, but not joined, as that reads every tool for each setting.
+   * The launch rules that can decide for the user, in rows without a tool: each zone's, system's and tool's rule for all
+   * and whether it replaces, the rules for the user's roles, and those for the user. Only their roles' rules: no others
+   * count for them, and a replacement still clears what's inherited. It's in the same statement as the tools, as these
+   * never go with the rules before or after an import, but not joined, as that reads every tool for each rule.
    */
-  private static final String SETTINGS =
-      " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, p.role_id, p.scope_id, p.launch, p.limits, NULL, NULL,"
-          + " NULL FROM user_roles ur JOIN role_permissions p ON p.role_id = ur.role_id WHERE ur.user_id = ?"
-          + " AND (p.launch IS NOT NULL OR p.limits IS NOT NULL)";
+  private static final String RULES =
+      // MySQL only combines text of the same character set
+      " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, _ascii 'SCOPE' COLLATE ascii_bin, id, NULL,"
+          + " launch_all, NULL, NULL, NULL, roles_replace, users_replace FROM scopes"
+          + " WHERE launch_all IS NOT NULL OR roles_replace <> 0 OR users_replace <> 0"
+          + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, _ascii 'ROLE' COLLATE ascii_bin, r.scope_id,"
+          + " r.role_id, r.decision, NULL, NULL, NULL, NULL, NULL FROM user_roles ur"
+          + " JOIN launch_role_rules r ON r.role_id = ur.role_id WHERE ur.user_id = ?"
+          + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, _ascii 'USER' COLLATE ascii_bin, scope_id,"
+          + " user_id, decision, NULL, NULL, NULL, NULL, NULL FROM launch_user_rules WHERE user_id = ?";
 
   /** What a user's roles say of recordings, and all zones and systems, with whether all may replay their own there. */
   private static final String RECORDING_RIGHTS =
@@ -111,16 +123,16 @@ public final class ToolStore {
     return database
         .read(
             c ->
-                c.preparedQuery(TOOLS + SETTINGS + " ORDER BY tool_name, tool_id").execute(Tuple.of(userId)))
-        .thenApply(ToolStore::access);
+                c.preparedQuery(TOOLS + RULES + " ORDER BY tool_name, tool_id").execute(Tuple.of(userId, userId)))
+        .thenApply(rows -> access(rows, userId));
   }
 
   public CompletableFuture<Optional<ToolAccess>> permitted(String userId, String toolId) {
     return database
         .read(
             c ->
-                c.preparedQuery(TOOLS + " AND t.id = ?" + SETTINGS).execute(Tuple.of(toolId, userId)))
-        .thenApply(rows -> access(rows).stream().findFirst());
+                c.preparedQuery(TOOLS + " AND t.id = ?" + RULES).execute(Tuple.of(toolId, userId, userId)))
+        .thenApply(rows -> access(rows, userId).stream().findFirst());
   }
 
   /** Only for {@link Access#recordings}: it has nothing about launches. */
@@ -160,32 +172,114 @@ public final class ToolStore {
     }
   }
 
-  private static List<ToolAccess> access(RowSet<Row> rows) {
-    Access access = new Access();
+  private static List<ToolAccess> access(RowSet<Row> rows, String userId) {
+    List<RuleRow> ruleRows = new ArrayList<>();
     List<Row> tools = new ArrayList<>();
     for (Row row : rows) {
-      String role = row.getString(7);
-      if (role == null) {
+      String kind = row.getString(7);
+      if (kind == null) {
         tools.add(row);
-        continue;
-      }
-      Access.Launch launch = launch(role, row.getString(8), row.getString(9), row.getString(10));
-      if (launch != null) {
-        access.setLaunch(role, row.getString(8), launch);
+      } else {
+        ruleRows.add(new RuleRow(kind, row.getString(8), row.getString(9), row.getString(10), row.getInteger(14),
+            row.getInteger(15)));
       }
     }
+    LaunchRules rules = rules(ruleRows);
+    Set<String> roles = roles(ruleRows);
     return tools.stream()
         // The others needn't be read any further
-        .filter(row -> access.hasLaunches(row.getString(11), row.getString(3), row.getString(12)))
-        .map(row -> usable(row, access))
+        .filter(row -> allowed(rules, row, userId, roles))
+        .map(ToolStore::usable)
         .flatMap(Optional::stream)
         .toList();
   }
 
+  /**
+   * A row of {@link #RULES}.
+   *
+   * @param kind SCOPE for a zone's, system's or tool's rule for all and its replacements, ROLE or USER for a rule
+   * @param target the role's or the user's id, null for SCOPE
+   * @param decision of the rule, or for all: as stored, which may not be valid
+   * @param rolesReplace for SCOPE only
+   */
+  record RuleRow(
+      String kind, String scope, @Nullable String target, @Nullable String decision, @Nullable Integer rolesReplace,
+      @Nullable Integer usersReplace) {}
+
+  /** The rules of the rows. What can't be understood denies, and any number but 0 replaces, as {@link Snapshot} has it. */
+  static LaunchRules rules(List<RuleRow> rows) {
+    Map<String, LaunchRules.Decision> all = new HashMap<>();
+    Map<String, boolean[]> replace = new HashMap<>();
+    Map<String, Map<String, LaunchRules.Decision>> roleRules = new HashMap<>();
+    Map<String, Map<String, LaunchRules.Decision>> userRules = new HashMap<>();
+    for (RuleRow row : rows) {
+      String scope = row.scope();
+      String target = Objects.requireNonNullElse(row.target(), "");
+      switch (row.kind()) {
+        case "SCOPE" -> {
+          if (row.decision() != null) {
+            all.put(scope, decision(scope, "all", row.decision()));
+          }
+          replace.put(scope, new boolean[] {flag(row.rolesReplace()), flag(row.usersReplace())});
+        }
+        case "ROLE" -> roleRules.computeIfAbsent(scope, s -> new HashMap<>())
+            .put(target, decision(scope, "role " + target, row.decision()));
+        default -> userRules.computeIfAbsent(scope, s -> new HashMap<>())
+            .put(target, decision(scope, "its user", row.decision()));
+      }
+    }
+    LaunchRules rules = new LaunchRules();
+    Set<String> scopes = new HashSet<>(all.keySet());
+    scopes.addAll(replace.keySet());
+    scopes.addAll(roleRules.keySet());
+    scopes.addAll(userRules.keySet());
+    for (String scope : scopes) {
+      boolean[] replaces = replace.getOrDefault(scope, new boolean[2]);
+      rules.set(scope, new LaunchRules.Block(all.get(scope), replaces[0], roleRules.getOrDefault(scope, Map.of()),
+          replaces[1], userRules.getOrDefault(scope, Map.of())));
+    }
+    return rules;
+  }
+
+  /** The user's roles that have rules: only those can decide. */
+  static Set<String> roles(List<RuleRow> rows) {
+    Set<String> roles = new HashSet<>();
+    rows.stream().filter(row -> row.kind().equals("ROLE")).forEach(row -> roles.add(Objects.requireNonNull(row.target())));
+    return roles;
+  }
+
+  private static boolean flag(@Nullable Integer stored) {
+    return stored != null && stored != 0;
+  }
+
+  /** Whether the rules along its path, as the row has it, let the user launch the tool. */
+  private static boolean allowed(LaunchRules rules, Row row, String userId, Set<String> roles) {
+    String zone = row.getString(12);
+    String parent = row.getString(3);
+    List<String> path = new ArrayList<>();
+    path.add(zone);
+    if (!parent.equals(zone)) {
+      path.add(parent);
+    }
+    path.add(row.getString(11));
+    return LaunchRules.decide(rules.effective(path), userId, roles).allowed();
+  }
+
+  /** What can't be understood denies: never what would be inherited instead. */
+  private static LaunchRules.Decision decision(String scope, String whose, @Nullable String stored) {
+    if ("ALLOW".equals(stored)) {
+      return LaunchRules.Decision.ALLOW;
+    }
+    if (!"DENY".equals(stored)) {
+      LOGGER.error("The launch rule of {} on {} denies, as it isn't valid", whose, scope);
+    }
+    return LaunchRules.Decision.DENY;
+  }
+
   /** Empty also if its definition can't be read, or lacks something: the other tools can still be used. */
-  private static Optional<ToolAccess> usable(Row row, Access access) {
+  private static Optional<ToolAccess> usable(Row row) {
     try {
-      return access(row, access);
+      return access(row);
     } catch (RuntimeException e) {
       // Only its kind, as the message could have values in it
       LOGGER.error(
@@ -195,8 +289,8 @@ public final class ToolStore {
     }
   }
 
-  /** Empty if the user may not run it, or nobody can. */
-  private static Optional<ToolAccess> access(Row row, Access access) {
+  /** Empty if nobody can run it: the rules allowed it to the user. */
+  private static Optional<ToolAccess> access(Row row) {
     Tool tool = tool(row.getString(2));
     String id = row.getString(0);
     // Otherwise the settings found for one id would be looked up by another, and an exception could be missed
@@ -213,16 +307,21 @@ public final class ToolStore {
       return Optional.empty();
     }
     ToolPath path = ToolPath.of(row.getString(3), row.getString(4), row.getString(5));
-    Access.Launches launches = access.launches(tool, path);
-    if (!launches.problems().isEmpty()) {
-      LOGGER.error("Tool {} has permissions that don't count: {}", tool.id(), launches.problems());
-    }
-    return launches.permissions().isEmpty()
-        ? Optional.empty()
-        : Optional.of(new ToolAccess(tool, row.getLong(1), path, recordingOptional, launches.permissions()));
+    return Optional.of(launchable(tool, row.getLong(1), path, recordingOptional));
   }
 
-  /** Null if it's inherited. What can't be understood allows nothing, rather than what would be inherited. */
+  /**
+   * What a user the rules allow may do with the tool. Unlimited: no role narrows it; a variant's own limits do, which
+   * {@link com.terminalia.tool.CommandResolver} checks on every launch, whatever the browser sent.
+   */
+  static ToolAccess launchable(Tool tool, long version, ToolPath path, boolean recordingOptional) {
+    return new ToolAccess(tool, version, path, recordingOptional, List.of(Map.of()));
+  }
+
+  /**
+   * A role's launch setting of version 8, for the migration: null if it's inherited. What can't be understood allows
+   * nothing, rather than what would be inherited.
+   */
   static Access.@Nullable Launch launch(
       String role, String scope, @Nullable String launch, @Nullable String limits) {
     if (launch == null && limits == null) {
@@ -448,9 +547,6 @@ public final class ToolStore {
   }
 
   private static final class Import {
-    /** Parents before what's in them. */
-    private static final List<String> KINDS = List.of("ZONE", "SYSTEM", "TOOL");
-
     private final SqlClient db;
     private final ImportFile file;
     private final @Nullable Revision expected;
@@ -459,18 +555,6 @@ public final class ToolStore {
       this.db = db;
       this.file = file;
       this.expected = expected;
-    }
-
-    private Future<RowSet<Row>> run(String sql, @Nullable Object... values) {
-      return db.preparedQuery(sql).execute(Tuple.from(values));
-    }
-
-    private static <T> Future<Void> each(Collection<T> items, Function<T, Future<?>> action) {
-      Future<Void> done = Future.succeededFuture();
-      for (T item : items) {
-        done = done.compose(ignored -> action.apply(item).mapEmpty());
-      }
-      return done;
     }
 
     Future<Imported> run() {
@@ -495,69 +579,9 @@ public final class ToolStore {
                       .map(revision -> new Imported(revision, plan.summary(), plan.report(exposure))));
     }
 
-    /** Only what's different, but for roles, memberships and permissions: they're few, and refer to each other. */
+    /** Only what's different, but for roles, memberships, permissions and rules: they're few, and refer to each other. */
     private Future<Void> write(Snapshot before, Snapshot after) {
-      List<Snapshot.Scope> scopes =
-          after.scopes().values().stream()
-              .filter(scope -> !scope.equals(before.scopes().get(scope.id())))
-              .sorted(Comparator.comparingInt(scope -> KINDS.indexOf(scope.kind())))
-              .toList();
-      return run("DELETE FROM role_permissions")
-          .compose(x -> run("DELETE FROM user_roles"))
-          .compose(x -> run("DELETE FROM roles"))
-          .compose(x -> each(after.roles().values(), r -> run(
-              "INSERT INTO roles (id, description, manage_terminals, admin) VALUES (?, ?, ?, ?)",
-              r.id(), r.description(), r.manageTerminals(), r.admin())))
-          .compose(x -> each(after.users().values(), user -> write(before.users().get(user.certIdentity()), user)))
-          .compose(x -> each(scopes, s -> run(
-              "INSERT INTO scopes (id, kind, parent_id, name, recording_optional, own_replay, retired)"
-                  + " VALUES (?, ?, ?, ?, ?, ?, ?)"
-                  + " ON DUPLICATE KEY UPDATE kind = VALUES(kind), parent_id = VALUES(parent_id), name = VALUES(name),"
-                  + " recording_optional = VALUES(recording_optional), own_replay = VALUES(own_replay),"
-                  + " retired = VALUES(retired)",
-              s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional(), s.ownReplay(), s.retired())))
-          .compose(x -> each(after.tools().values(), tool -> write(before.tools().get(tool.id()), tool)))
-          .compose(x -> each(after.permissions(), p -> run(
-              "INSERT INTO role_permissions (role_id, scope_id, launch, limits, own_recordings, others_recordings)"
-                  + " VALUES (?, ?, ?, ?, ?, ?)",
-              p.role(), p.scope(), p.launch(), p.limits(), p.own(), p.others())));
-    }
-
-    private Future<Void> write(Snapshot.@Nullable User before, Snapshot.User user) {
-      Future<?> saved = Future.succeededFuture();
-      if (before == null) {
-        saved =
-            run(
-                "INSERT INTO users (id, cert_identity, display_name, enabled, created_at) VALUES (?, ?, ?, ?, ?)",
-                user.id(), user.certIdentity(), user.displayName(), user.enabled(), Database.utc(Instant.now()));
-      } else if (!before.equals(user)) {
-        saved =
-            run(
-                "UPDATE users SET display_name = ?, enabled = ? WHERE id = ?",
-                user.displayName(), user.enabled(), user.id());
-      }
-      return saved.compose(x -> each(user.roles(), role ->
-          run("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)", user.id(), role)));
-    }
-
-    /** A tool that's only linked to the wrong scope keeps its version. */
-    private Future<Void> write(Snapshot.@Nullable StoredTool before, Snapshot.StoredTool tool) {
-      if (tool.equals(before)) {
-        return Future.succeededFuture();
-      }
-      if (before != null && before.version() == tool.version()) {
-        return run("UPDATE tools SET scope_id = ? WHERE id = ?", tool.scope(), tool.id()).mapEmpty();
-      }
-      LocalDateTime now = Database.utc(Instant.now());
-      return run(
-              "INSERT INTO tool_versions (tool_id, version, definition, created_at) VALUES (?, ?, ?, ?)",
-              tool.id(), tool.version(), tool.definition(), now)
-          .compose(x -> run(
-              before == null
-                  ? "INSERT INTO tools (scope_id, version, updated_at, id) VALUES (?, ?, ?, ?)"
-                  : "UPDATE tools SET scope_id = ?, version = ?, updated_at = ? WHERE id = ?",
-              tool.scope(), tool.version(), now, tool.id()))
-          .mapEmpty();
+      return SnapshotWrite.write(db, before, after, SnapshotWrite.Permissions.REPLACED);
     }
   }
 }

@@ -92,8 +92,9 @@ class ExportTest {
             mounts: [{ source: /srv, target: /data, writable: true }, { source: /etc/x, target: /x }]
       """;
 
+  /** As an import stores the file. */
   private static Snapshot stored(String yaml) {
-    return Snapshot.EMPTY.replacedBy(ImportFile.parse(yaml));
+    return Snapshot.EMPTY.imported(ImportFile.parse(yaml));
   }
 
   /** Exported, and that exported again, it's the same. */
@@ -114,16 +115,17 @@ class ExportTest {
   @Test
   void writesEverythingSoThatTheImportStoresItAsItIs() {
     String yaml = exported(stored(FILE));
-    assertTrue(yaml.startsWith("revision: 13-87ec6580-4a48-4430-a8dc-7b697df2f592\nzones:\n"), yaml);
+    assertTrue(yaml.startsWith("format: 2\nrevision: 13-87ec6580-4a48-4430-a8dc-7b697df2f592\nzones:\n"), yaml);
     for (String expected :
         List.of(
             "certIdentity: CN=bob", "enabled: false", "remoteUser: you", "hidden: true", "joined: true",
             "min: -9223372036854775808", "- 0.000001", "max: 123456789.012345", "network: none", "- \"5\"",
-            "manageTerminals: true", "empty: {}", "explicitLaunch: true", "recording: best_effort")) {
+            "manageTerminals: true", "empty: {}", "recording: best_effort", "variantOf: t", "generatedFor: support",
+            "all: deny", "mode: replace")) {
       assertTrue(yaml.contains(expected), expected + " in\n" + yaml);
     }
-    // Podman always has it
-    assertFalse(yaml.contains("backend: podman\n  runAs: me\n  explicitLaunch"), yaml);
+    // Launch rules took its place
+    assertFalse(yaml.contains("explicitLaunch"), yaml);
   }
 
   /** Only the references, which aren't resolved. Credentials written into a definition are, though: it says so. */
@@ -188,7 +190,7 @@ class ExportTest {
             .replace("description: Test", "description: \"" + escaped + "\"");
     Snapshot stored = stored(yaml);
     String exported = exported(stored);
-    assertEquals(List.of(), Configuration.changes(stored.items(), stored.replacedBy(ImportFile.parse(exported)).items()));
+    assertEquals(List.of(), Configuration.changes(stored.items(), stored.imported(ImportFile.parse(exported)).items()));
   }
 
   /** And keeps the exceptions of those that are, which the file lists for them then. */
@@ -197,7 +199,7 @@ class ExportTest {
     Snapshot stored = stored(FILE);
     // Without the tool and its exception, with the system it's in
     Snapshot omitted =
-        stored.replacedBy(
+        stored.imported(
             ImportFile.parse(
                 without(without(without(FILE, "(?m)^.*tool: restore.*\n"), "(?m)^.*id: restore.*\n"),
                     ", b5: \\{ name: Recovery \\}")));
@@ -208,7 +210,7 @@ class ExportTest {
     assertTrue(yaml.contains("    - tool: restore\n      othersRecordings: none\n"), yaml);
 
     // Without the exception only: it's inherited again, and the tool stays retired
-    Snapshot dropped = omitted.replacedBy(ImportFile.parse(without(yaml, "(?m)^    - tool: restore\n.*\n")));
+    Snapshot dropped = omitted.imported(ImportFile.parse(without(yaml, "(?m)^    - tool: restore\n.*\n")));
     assertEquals(1, dropped.scopes().get("tool:restore").retired());
     assertFalse(dropped.permissions().stream().anyMatch(p -> p.scope().equals("tool:restore")));
     String droppedYaml = exported(dropped);
@@ -219,7 +221,7 @@ class ExportTest {
         List.of(),
         Configuration.changes(
             dropped.items(),
-            dropped.replacedBy(ImportFile.parse(without(droppedYaml, "(?m)^- id: restore\n(  .*\n)*"))).items()));
+            dropped.imported(ImportFile.parse(without(droppedYaml, "(?m)^- id: restore\n(  .*\n)*"))).items()));
   }
 
   /** A retired tool needn't suit its zone's policy, which may have become stricter: only once it's back. */
@@ -227,13 +229,14 @@ class ExportTest {
   void writesRetiredToolsThatNoLongerSuitTheirZone() {
     String flagsOut = without(FILE, "(?m)^.*tool: flags.*\n");
     String lines = "(?m)^  - id: flags\n(    .*\n)*";
-    Snapshot retired = stored(FILE).replacedBy(ImportFile.parse(without(flagsOut, lines)));
+    Snapshot retired = stored(FILE).imported(ImportFile.parse(without(flagsOut, lines)));
     String yaml = exported(retired);
-    String tOut = without(without(yaml, "(?m)^    - tool: t\n(      .*\n)*"), "(?m)^- id: t\n(  .*\n)*");
+    // With its variant, which is derived from it
+    String tOut = without(without(yaml, "(?m)^- id: t-support\n(  .*\n)*"), "(?m)^- id: t\n(  .*\n)*");
     String stricter = tOut.replace("recordingOptional: true", "recordingOptional: false");
     assertFalse(stricter.equals(tOut));
     // Only flags is still in zone a, and it's retired
-    Snapshot strict = retired.replacedBy(ImportFile.parse(stricter));
+    Snapshot strict = retired.imported(ImportFile.parse(stricter));
     exported(strict);
     String back = Export.yaml(strict, REVISION).replace("  zone: a\n  retired: true\n", "  zone: a\n");
     var refused = assertThrows(ImportFile.InvalidFileException.class, () -> ImportFile.parse(back));
@@ -243,7 +246,7 @@ class ExportTest {
   private static Snapshot with(
       Snapshot s, Map<String, Snapshot.User> users, Map<String, Snapshot.Role> roles, Map<String, Snapshot.Scope> scopes,
       Map<String, Snapshot.StoredTool> tools, List<Snapshot.Permission> permissions) {
-    return new Snapshot(users, roles, scopes, tools, s.latestVersions(), permissions);
+    return new Snapshot(users, roles, scopes, tools, s.latestVersions(), permissions, s.launch(), s.variants());
   }
 
   private static void assertDamaged(Snapshot damaged, String expected) {
@@ -272,16 +275,16 @@ class ExportTest {
 
     for (String[] change :
         new String[][] {
-          {"limits", "nonsense", "its limits can't be read"},
-          {"launch", "MAYBE", "launch is MAYBE"},
+          {"launch", "ALLOW", "it has a launch setting or limits"},
+          {"limits", "{}", "it has a launch setting or limits"},
           {"others", "ALL", "othersRecordings is ALL"},
           {"empty", "", "it has no settings"},
         }) {
       List<Snapshot.Permission> permissions = new ArrayList<>();
       for (Snapshot.Permission p : s.permissions()) {
-        boolean t = p.scope().equals("tool:t");
+        boolean restore = p.scope().equals("tool:restore");
         permissions.add(
-            !t ? p
+            !restore ? p
                 : switch (change[0]) {
                   case "limits" -> new Snapshot.Permission(p.role(), p.scope(), p.launch(), change[1], p.own(), p.others());
                   case "launch" -> new Snapshot.Permission(p.role(), p.scope(), change[1], null, p.own(), p.others());
@@ -291,6 +294,36 @@ class ExportTest {
       }
       assertDamaged(with(s, s.users(), s.roles(), s.scopes(), s.tools(), permissions), change[2]);
     }
+    // Launch rules that aren't as an import writes them
+    for (String[] change :
+        new String[][] {
+          {"all", "MAYBE", "launch: all is MAYBE"},
+          {"role", "nobody", "launch: roles: nobody isn't stored"},
+          {"user", "999", "launch: users: 999 isn't stored"},
+          {"replace", "2", "launch: roles: replace is 2"},
+          {"nothing", "", "its launch rules change nothing"},
+        }) {
+      Map<String, Snapshot.Launch> launch = new TreeMap<>(s.launch());
+      Snapshot.Launch was = launch.get("tool:t");
+      launch.put(
+          "tool:t",
+          switch (change[0]) {
+            case "all" -> new Snapshot.Launch(change[1], was.rolesReplace(), was.roles(), was.usersReplace(), was.users());
+            case "role" -> new Snapshot.Launch(was.all(), was.rolesReplace(), Map.of(change[1], "ALLOW"), was.usersReplace(), was.users());
+            case "user" -> new Snapshot.Launch(was.all(), was.rolesReplace(), was.roles(), was.usersReplace(), Map.of(change[1], "DENY"));
+            case "replace" -> new Snapshot.Launch(was.all(), Integer.parseInt(change[1]), was.roles(), was.usersReplace(), was.users());
+            default -> new Snapshot.Launch(null, 0, Map.of(), 0, Map.of());
+          });
+      Snapshot damaged =
+          new Snapshot(s.users(), s.roles(), s.scopes(), s.tools(), s.latestVersions(), s.permissions(), launch, s.variants());
+      assertDamaged(damaged, change[2]);
+    }
+    // A variant whose base isn't there to derive it from
+    Map<String, Snapshot.Variant> variants = new TreeMap<>(s.variants());
+    variants.put("t-support", new Snapshot.Variant("restore", "support"));
+    assertDamaged(
+        new Snapshot(s.users(), s.roles(), s.scopes(), s.tools(), s.latestVersions(), s.permissions(), s.launch(), variants),
+        "tool t-support");
     assertThrows(Export.DamagedException.class, () -> Export.yaml(s, new Revision(0, REVISION.id())));
   }
 
