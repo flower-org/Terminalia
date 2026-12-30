@@ -5,7 +5,7 @@ import com.terminalia.api.model.RecordingProblem;
 import com.terminalia.api.model.RecordingState;
 import com.terminalia.api.model.TerminalState;
 import com.terminalia.api.model.TerminationReason;
-import com.terminalia.tool.Access;
+import com.terminalia.tool.RecordingAccess;
 import com.terminalia.tool.ToolPath;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Row;
@@ -15,10 +15,13 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.regex.Pattern;
@@ -458,6 +461,79 @@ public final class TerminalStore {
   }
 
   /**
+   * What a change exposes: how many recordings of others, each once however many may see it, up to {@link #COUNTED}, and
+   * who may see one of them.
+   *
+   * @param recordings -1 if it wasn't counted, as nothing changes
+   * @param people user ids, of those who newly see at least one of them
+   */
+  record Exposed(int recordings, Set<String> people) {
+    static final Exposed NOT_COUNTED = new Exposed(-1, Set.of());
+
+    /** Their certificate identities, sorted: of the snapshot they'll have, or the id of anyone it doesn't have. */
+    List<String> identities(Snapshot after) {
+      Map<String, String> identities = new HashMap<>();
+      after.users().values().forEach(user -> identities.put(user.id(), user.certIdentity()));
+      return people.stream().map(id -> identities.getOrDefault(id, id)).distinct().sorted().toList();
+    }
+  }
+
+  /**
+   * {@link #count}, and who newly sees at least one recording of someone else. A group shares its condition, which may
+   * find recordings of its own people too: up to two of their distinct owners say who of the group gains one.
+   */
+  static Future<Exposed> exposed(SqlClient db, List<Exposure.Group> groups) {
+    if (groups.isEmpty()) {
+      return Future.succeededFuture(new Exposed(0, Set.of()));
+    }
+    return count(db, groups.stream().map(Exposure.Group::condition).toList())
+        .compose(
+            counted -> {
+              if (counted == 0) {
+                return Future.succeededFuture(new Exposed(0, Set.of()));
+              }
+              List<String> owners = new ArrayList<>();
+              Tuple values = Tuple.tuple();
+              for (int i = 0; i < groups.size(); i++) {
+                // DISTINCT with LIMIT stops at the second owner it finds
+                owners.add(
+                    "SELECT " + i + " AS g, o.user_id FROM (SELECT DISTINCT r.user_id FROM recordings r JOIN terminals t"
+                        + " ON " + AVAILABLE + " WHERE r.state <> 'FAILED' AND r.deleted_at IS NULL AND "
+                        + groups.get(i).condition() + " LIMIT 2) o");
+                values.addLocalDateTime(now());
+              }
+              return db.preparedQuery(String.join(" UNION ALL ", owners))
+                  .execute(values)
+                  .map(
+                      rows -> {
+                        Map<Integer, Set<String>> found = new HashMap<>();
+                        rows.forEach(row -> found.computeIfAbsent(row.getInteger(0), g -> new TreeSet<>())
+                            .add(row.getString(1)));
+                        return new Exposed(counted, exposedPeople(groups, found));
+                      });
+            });
+  }
+
+  /**
+   * Of each group, those who see a recording of someone else: with two owners or more, everyone does, as nobody owns
+   * both; with one, everyone but the owner; with none, nobody.
+   *
+   * @param owners by the group's index: up to two distinct owners of the recordings its condition finds
+   */
+  static Set<String> exposedPeople(List<Exposure.Group> groups, Map<Integer, Set<String>> owners) {
+    Set<String> people = new TreeSet<>();
+    for (int i = 0; i < groups.size(); i++) {
+      Set<String> found = owners.getOrDefault(i, Set.of());
+      for (String person : groups.get(i).people()) {
+        if (found.size() > 1 || (found.size() == 1 && !found.contains(person))) {
+          people.add(person);
+        }
+      }
+    }
+    return people;
+  }
+
+  /**
    * How many recordings that can still be replayed meet any of these conditions, up to {@link #COUNTED}: each once, as
    * conditions on {@code r}, such as from {@link #condition}.
    */
@@ -472,20 +548,12 @@ public final class TerminalStore {
     return db.preparedQuery(sql).execute(Tuple.of(now())).map(rows -> rows.iterator().next().getInteger(0));
   }
 
-  /** In parentheses. The ids are in the text, as a statement can't have more than 65,535 parameters. */
-  static String condition(Access.Visible visible) {
-    List<String> either = new ArrayList<>();
-    if (!visible.tools().isEmpty()) {
-      either.add(
-          "r.tool_id IN " + list(visible.tools()) + " AND " + ANYWHERE);
-    }
-    visible
-        .places()
-        .forEach(
-            (hidden, places) ->
-                either.add(
-                    "r.parent_id IN " + list(places) + (hidden.isEmpty() ? "" : " AND r.tool_id NOT IN " + list(hidden))));
-    return either.isEmpty() ? "(1 = 0)" : "(" + String.join(" OR ", either) + ")";
+  /**
+   * Recordings of these tools, from a place, in parentheses. A recording goes by the tool it's of, wherever that was
+   * then. The ids are in the text, as a statement can't have more than 65,535 parameters.
+   */
+  static String condition(Set<String> tools) {
+    return tools.isEmpty() ? "(1 = 0)" : "(r.tool_id IN " + list(tools) + " AND " + ANYWHERE + ")";
   }
 
   /** Ids are ASCII. The import allows only plain ones; anything else is written as a number, so it can't be SQL. */
@@ -500,16 +568,15 @@ public final class TerminalStore {
   }
 
   /**
-   * Those that {@code access} lets {@code viewer} replay at least, or {@code all}, as admins see. Only {@code userId}'s
-   * if it isn't null.
+   * Those that {@code access} lets its user see, or {@code all}, for an admin to delete: those they only see the
+   * metadata of. Only {@code userId}'s if it isn't null.
    *
    * <p>If that's many, the newest have enough for a page. If it's few, an index finds them, but is slow for many. The
    * database can't tell which it is, and with the wrong one it reads all recordings there are. So this tries the newest
    * first, and names the indexes.
    */
   public CompletableFuture<Page<RecordingRow>> recordings(
-      String viewer,
-      Access access,
+      RecordingAccess access,
       boolean all,
       @Nullable String userId,
       @Nullable String toolId,
@@ -517,8 +584,9 @@ public final class TerminalStore {
       @Nullable LocalDateTime before,
       Page.@Nullable Cursor after,
       int limit) {
-    String own = all ? ANYWHERE : condition(access.visible(true));
-    String others = all ? ANYWHERE : condition(access.visible(false));
+    String viewer = access.userId();
+    String own = all ? ANYWHERE : condition(access.tools());
+    String others = all ? ANYWHERE : access.kind().seesOthers() ? condition(access.tools()) : "(1 = 0)";
     LocalDateTime now = now();
     Tuple range = Tuple.tuple();
     String newest = "SELECT r.started_at FROM recordings r WHERE 1 = 1" + between(from, before, after, range);

@@ -3,6 +3,7 @@ package com.terminalia.db;
 import com.flower.mysql.transactions.GuardedTransactions;
 import com.flower.mysql.transactions.HiddenRollbackException;
 import com.terminalia.TerminaliaProperties;
+import com.terminalia.tool.ImportFile;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -52,10 +53,7 @@ public final class Database implements AutoCloseable {
   private static final int RETRIES = 4;
 
   /** Of the tables. Increased with every change to terminalia-schema.sql, which has it as well. */
-  static final int SCHEMA_VERSION = 9;
-
-  /** Written by the upgrade from version 8 while it runs: everything else refuses it. */
-  static final int UPGRADING = -SCHEMA_VERSION;
+  static final int SCHEMA_VERSION = 11;
 
   private static final String TABLES =
       "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()";
@@ -103,14 +101,6 @@ public final class Database implements AutoCloseable {
 
   public <T> CompletableFuture<T> read(Function<SqlClient, Future<T>> body) {
     return completing(retried(() -> body.apply(pool)));
-  }
-
-  /**
-   * Runs {@code body} once, also if the connection is lost: for a schema change, which the upgrade checks again before
-   * it runs it a second time.
-   */
-  public <T> CompletableFuture<T> unretried(Function<SqlClient, Future<T>> body) {
-    return completing(body.apply(pool));
   }
 
   /**
@@ -193,11 +183,6 @@ public final class Database implements AutoCloseable {
             });
   }
 
-  /** Fails unless {@code schema_version} has this version now: for what began before an upgrade could have. */
-  public CompletableFuture<Void> recheck() {
-    return completing(checkVersion());
-  }
-
   /**
    * Checks that the database has the tables of this version, and otherwise fails before anything is changed. Creates
    * them if it's empty and {@code create} is set.
@@ -229,14 +214,10 @@ public final class Database implements AutoCloseable {
               if (version == SCHEMA_VERSION) {
                 return Future.succeededFuture();
               }
-              if (version == UPGRADING) {
-                return refused(
-                    "is being upgraded to version " + SCHEMA_VERSION + " of the tables, or the upgrade was interrupted."
-                        + " Run the upgrade command to finish it");
-              }
               return refused(
-                  "has version " + version + " of the tables, but this needs version " + SCHEMA_VERSION
-                      + (version == SCHEMA_VERSION - 1 ? ". Run the upgrade command first: see README" : ""));
+                  "has version " + version + " of the tables, but this build needs version " + SCHEMA_VERSION
+                      + ", and can't change them. Use a new, empty database and import a configuration file of format "
+                      + ImportFile.FORMAT + ". See README");
             });
   }
 

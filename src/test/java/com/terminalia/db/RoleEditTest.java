@@ -8,9 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.terminalia.db.AdminWriter.Confirmation;
 import com.terminalia.db.AdminWriter.Confirmed;
 import com.terminalia.db.AdminWriter.Impact;
-import com.terminalia.tool.Access;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.LaunchRules;
+import com.terminalia.tool.RecordingAccess;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Test;
 
 /** Roles added, changed and removed in the browser, and what removing one takes away. Without a database. */
 class RoleEditTest {
-  private static final Snapshot BEFORE = EffectiveAccessTest.migrated(EffectiveAccessTest.FILE);
+  private static final Snapshot BEFORE = EffectiveAccessTest.stored(EffectiveAccessTest.FILE);
 
   private static String id(Snapshot snapshot, String identity) {
     return snapshot.users().get(identity).id();
@@ -35,49 +35,50 @@ class RoleEditTest {
 
   @Test
   void addsARoleWithNothingOn() {
-    RoleEdit edit = RoleEdit.add("auditors", "Read others' casts", null, null);
+    RoleEdit edit = RoleEdit.add("auditors", "Read others' casts", null, null, null);
     Snapshot after = edit.apply(BEFORE);
-    assertEquals(new Snapshot.Role("auditors", "Read others' casts", 0, 0), after.roles().get("auditors"));
+    assertEquals(new Snapshot.Role("auditors", "Read others' casts", 0, 0, 0), after.roles().get("auditors"));
     assertEquals(List.of(new Configuration.Item("ROLE", "auditors")), changes(BEFORE, after).stream().map(Configuration.Change::item).toList());
     assertEquals("Added role auditors in the browser", edit.summary(BEFORE, after));
     assertEquals("auditors", edit.subject(after));
     // With the flags, and an empty description, which is none
-    Snapshot admins = RoleEdit.add("owners", "", true, true).apply(BEFORE);
-    assertEquals(new Snapshot.Role("owners", null, 1, 1), admins.roles().get("owners"));
+    Snapshot admins = RoleEdit.add("owners", "", true, true, null).apply(BEFORE);
+    assertEquals(new Snapshot.Role("owners", null, 1, 1, 0), admins.roles().get("owners"));
     assertEquals(
         "Added role owners in the browser: admin, manageTerminals",
-        RoleEdit.add("owners", "", true, true).summary(BEFORE, admins));
+        RoleEdit.add("owners", "", true, true, null).summary(BEFORE, admins));
   }
 
   @Test
   void refusesWhatTheImportWould() {
     var invalid =
-        assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("Auditors", "x".repeat(256), null, null).apply(BEFORE));
+        assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("Auditors", "x".repeat(256), null, null, null).apply(BEFORE));
     assertEquals(2, invalid.problems().size(), invalid.problems().toString());
     assertTrue(invalid.problems().get(0).startsWith("the role id isn't valid"), invalid.problems().toString());
     assertEquals("the description has more than 255 characters", invalid.problems().get(1));
-    assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("", null, null, null).apply(BEFORE));
-    assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("-x", null, null, null).apply(BEFORE));
-    assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("x".repeat(65), null, null, null).apply(BEFORE));
-    RoleEdit.add("x".repeat(64), "é".repeat(255), null, null).apply(BEFORE);
-    assertThrows(AdminWriter.TakenRole.class, () -> RoleEdit.add("support", null, null, null).apply(BEFORE));
-    assertThrows(AdminWriter.NotFound.class, () -> RoleEdit.change("nobody", "X", null, null).apply(BEFORE));
+    assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("", null, null, null, null).apply(BEFORE));
+    assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("-x", null, null, null, null).apply(BEFORE));
+    assertThrows(AdminWriter.Invalid.class, () -> RoleEdit.add("x".repeat(65), null, null, null, null).apply(BEFORE));
+    RoleEdit.add("x".repeat(64), "é".repeat(255), null, null, null).apply(BEFORE);
+    assertThrows(AdminWriter.TakenRole.class, () -> RoleEdit.add("support", null, null, null, null).apply(BEFORE));
+    assertThrows(AdminWriter.NotFound.class, () -> RoleEdit.change("nobody", "X", null, null, null).apply(BEFORE));
     assertThrows(AdminWriter.NotFound.class, () -> new RoleRemoval("nobody").apply(BEFORE));
   }
 
   @Test
   void changesOnlyWhatsGiven() {
-    RoleEdit edit = RoleEdit.change("support", "First line", null, true);
+    RoleEdit edit = RoleEdit.change("support", "First line", null, true, null);
     Snapshot after = edit.apply(BEFORE);
-    assertEquals(new Snapshot.Role("support", "First line", 0, 1), after.roles().get("support"));
-    assertEquals(BEFORE.permissions(), after.permissions());
+    // Its reviewer flag stays
+    assertEquals(new Snapshot.Role("support", "First line", 0, 1, 1), after.roles().get("support"));
+    assertEquals(BEFORE.launch(), after.launch());
     assertEquals(BEFORE.users(), after.users());
     assertEquals(List.of(new Configuration.Item("ROLE", "support")), changes(BEFORE, after).stream().map(Configuration.Change::item).toList());
     assertEquals("Changed role support in the browser: description, admin on", edit.summary(BEFORE, after));
     // An empty description takes it away
-    Snapshot without = RoleEdit.change("support", "", null, null).apply(after);
+    Snapshot without = RoleEdit.change("support", "", null, null, null).apply(after);
     assertEquals(null, without.roles().get("support").description());
-    RoleEdit flags = RoleEdit.change("support", null, true, false);
+    RoleEdit flags = RoleEdit.change("support", null, true, false, null);
     assertEquals("Changed role support in the browser: admin off, manageTerminals on", flags.summary(after, flags.apply(after)));
   }
 
@@ -86,8 +87,8 @@ class RoleEditTest {
   void whatsSoAlreadyIsNoChange() {
     for (RoleEdit edit :
         List.of(
-            RoleEdit.change("admins", null, false, true), RoleEdit.change("support", "", null, null),
-            RoleEdit.change("managers", null, null, null))) {
+            RoleEdit.change("admins", null, false, true, null), RoleEdit.change("support", "", null, null, null),
+            RoleEdit.change("managers", null, null, null, null))) {
       assertEquals(List.of(), changes(BEFORE, edit.apply(BEFORE)), edit.toString());
     }
   }
@@ -96,10 +97,11 @@ class RoleEditTest {
   @Test
   void leavesWhatsStoredAsItIs() {
     Map<String, Snapshot.Role> roles = new java.util.TreeMap<>(BEFORE.roles());
-    roles.put("managers", new Snapshot.Role("managers", null, 2, 0));
-    Snapshot odd = new Snapshot(BEFORE.users(), roles, BEFORE.scopes(), BEFORE.tools(), BEFORE.latestVersions(), BEFORE.permissions());
-    assertEquals(2, RoleEdit.change("managers", "Leads", null, null).apply(odd).roles().get("managers").manageTerminals());
-    assertEquals(1, RoleEdit.change("managers", null, true, null).apply(odd).roles().get("managers").manageTerminals());
+    roles.put("managers", new Snapshot.Role("managers", null, 2, 0, 0));
+    Snapshot odd = new Snapshot(BEFORE.users(), roles, BEFORE.scopes(), BEFORE.tools(), BEFORE.latestVersions(), BEFORE.launch(),
+        BEFORE.variants());
+    assertEquals(2, RoleEdit.change("managers", "Leads", null, null, null).apply(odd).roles().get("managers").manageTerminals());
+    assertEquals(1, RoleEdit.change("managers", null, true, null, null).apply(odd).roles().get("managers").manageTerminals());
   }
 
   @Test
@@ -108,9 +110,7 @@ class RoleEditTest {
     Snapshot after = removal.apply(BEFORE);
     assertFalse(after.roles().containsKey("support"));
     assertEquals(Set.of("ops"), after.users().get("bob@example.com").roles());
-    assertTrue(after.permissions().stream().noneMatch(p -> p.role().equals("support")));
-    // Also the one kept for a retired tool
-    assertTrue(BEFORE.permissions().stream().anyMatch(p -> p.role().equals("support") && p.scope().equals("tool:old-restore")));
+    assertEquals(RecordingAccess.Kind.REVIEWER, BEFORE.roles().get("support").kind());
     // And its launch rules, which change those of where they were
     assertTrue(after.launch().values().stream().noneMatch(l -> l.roles().containsKey("support")));
     assertEquals(
@@ -121,56 +121,36 @@ class RoleEditTest {
             new Configuration.Item("USER", id(BEFORE, "bob@example.com"))),
         changes(BEFORE, after).stream().map(Configuration.Change::item).sorted().toList());
     assertEquals(
-        "Removed role support in the browser: 1 membership, 5 settings (1 for what's retired)",
+        "Removed role support in the browser: 1 membership, 4 settings",
         removal.summary(BEFORE, after));
   }
 
   @Test
   void listsWhatGoesAndWhatEachMemberLoses() {
-    // Without support, Bob still launches Verify backup through ops, but not the variant made for support, and sees
-    // fewer recordings
-    RoleView.Removal support = RoleView.removal(BEFORE, new RoleRemoval("support").apply(BEFORE), "support", null, Set.of());
+    // Without support, Bob still launches Verify backup through ops, but not the variant made for support, and is no
+    // longer a reviewer
+    RoleView.Removal support = RoleView.removal(BEFORE, new RoleRemoval("support").apply(BEFORE), "support", null);
     assertEquals(List.of("bob@example.com"), support.members().stream().map(RoleView.Member::certIdentity).toList());
     assertEquals(
-        List.of("b5", "old-restore", "restore-backup", "verify-backup", "verify-backup-support"),
+        // Its launch rules
+        List.of("b5", "restore-backup", "verify-backup", "verify-backup-support"),
         support.settings().stream().map(x -> x.scope().id()).sorted().toList());
-    RoleView.Setting old =
-        support.settings().stream().filter(s -> s.scope().id().equals("old-restore")).findFirst().orElseThrow();
-    assertTrue(old.retired());
-    assertEquals(Access.Level.NONE, old.others());
     RoleView.Loss bob = loss(support, "bob@example.com");
     assertEquals(List.of("ops"), bob.otherRoles());
     assertEquals(List.of("verify-backup-support"), bob.launches().stream().map(c -> c.tool().id()).toList());
     assertFalse(bob.launches().get(0).allowed());
     assertFalse(bob.admin() || bob.manageTerminals());
-    RoleView.LostRecordings recovery =
-        bob.recordings().stream().filter(r -> r.scope().id().equals("b5")).findFirst().orElseThrow();
-    assertEquals(Access.Level.REPLAY, recovery.othersBefore());
-    assertEquals(Access.Level.NONE, recovery.othersAfter());
-    // His own stay, by the zone's default
-    assertEquals(recovery.ownBefore(), recovery.ownAfter());
-  }
-
-  /** The zone lets everyone replay their own, whatever their roles: losing a tool's exception doesn't change that. */
-  @Test
-  void aZoneDefaultIsntLost() {
-    RoleView.Removal support = RoleView.removal(BEFORE, new RoleRemoval("support").apply(BEFORE), "support", null, Set.of());
-    RoleView.Loss bob = loss(support, "bob@example.com");
-    assertTrue(
-        bob.recordings().stream().noneMatch(r -> r.scope().id().equals("restore-backup") || r.scope().id().equals("old-restore")),
-        bob.recordings().toString());
-    // What's lost is only what a zone or system gave through support
-    assertEquals(List.of("b5"), bob.recordings().stream().map(r -> r.scope().id()).toList());
+    assertEquals(RecordingAccess.Kind.REVIEWER, bob.kindBefore());
+    assertEquals(RecordingAccess.Kind.USER, bob.kindAfter());
+    assertFalse(bob.isEmpty());
   }
 
   private static final String PLACES =
       """
+      format: 3
       roles:
-        auditors:
-          access:
-            - { zone: z, system: s1, othersRecordings: replay }
-            - { tool: t, ownRecordings: download, othersRecordings: download }
-        readers: { access: [{ zone: z, othersRecordings: replay }] }
+        auditors: { reviewer: true }
+        readers: { reviewer: true }
       users:
         - { certIdentity: bob@example.com, displayName: Bob, roles: [auditors, readers] }
       zones:
@@ -179,59 +159,36 @@ class RoleEditTest {
         - { id: t, name: Tool, zone: z, system: s2, runAs: ops, executable: /bin/true }
       """;
 
-  /** What another role gives through inheritance stays: only the difference is lost. */
+  /** A kind another role gives as well stays: only the difference is lost. */
   @Test
-  void anInheritedGrantOfAnotherRoleStays() {
-    Snapshot before = EffectiveAccessTest.migrated(PLACES);
+  void aKindAnotherRoleGivesStays() {
+    Snapshot before = EffectiveAccessTest.stored(PLACES);
     RoleView.Loss bob =
-        loss(RoleView.removal(before, new RoleRemoval("auditors").apply(before), "auditors", null, Set.of()), "bob@example.com");
-    RoleView.LostRecordings tool =
-        bob.recordings().stream().filter(r -> r.scope().id().equals("t")).findFirst().orElseThrow();
-    assertEquals("system:z/s2", tool.path().parentId());
-    assertEquals(Access.Level.DOWNLOAD, tool.othersBefore());
-    // Readers still give replay, from the zone
-    assertEquals(Access.Level.REPLAY, tool.othersAfter());
-    // Their own: the zone's default, by which everyone may replay theirs
-    assertEquals(Access.Level.DOWNLOAD, tool.ownBefore());
-    assertEquals(Access.Level.REPLAY, tool.ownAfter());
-    // Readers give the zone and its systems what auditors gave the first one
-    assertTrue(bob.recordings().stream().noneMatch(r -> r.scope().id().equals("s1") || r.scope().id().equals("z")), bob.toString());
+        loss(RoleView.removal(before, new RoleRemoval("auditors").apply(before), "auditors", null), "bob@example.com");
+    assertEquals(RecordingAccess.Kind.REVIEWER, bob.kindBefore());
+    assertEquals(RecordingAccess.Kind.REVIEWER, bob.kindAfter());
+    assertTrue(bob.isEmpty(), bob.toString());
+    // Without readers as well, he's a user
+    Snapshot onlyAuditors = EffectiveAccessTest.stored(PLACES.replace("roles: [auditors, readers]", "roles: [auditors]"));
+    RoleView.Loss alone =
+        loss(RoleView.removal(onlyAuditors, new RoleRemoval("auditors").apply(onlyAuditors), "auditors", null),
+            "bob@example.com");
+    assertEquals(RecordingAccess.Kind.USER, alone.kindAfter());
+    assertFalse(alone.isEmpty());
   }
 
-  /** Recordings stay where they were launched: those of a tool from before it moved are compared there. */
+  /** An admin role demoted leaves a reviewer only if its reviewer flag is on. */
   @Test
-  void recordingsOfAMovedToolCountWhereTheyWereLaunched() {
-    // Others' recordings of the tool go by where each was launched: the first system gave replay of them, the second none
-    Snapshot before =
-        EffectiveAccessTest.migrated(
-            PLACES.replace("readers: { access: [{ zone: z, othersRecordings: replay }] }", "readers: {}")
-                .replace("{ tool: t, ownRecordings: download, othersRecordings: download }", "{ tool: t, ownRecordings: download }"));
-    Snapshot after = new RoleRemoval("auditors").apply(before);
-    RoleView.Loss moved =
-        loss(RoleView.removal(before, after, "auditors", null, Set.of(List.of("t", "system:z/s1"))), "bob@example.com");
-    List<String> paths =
-        moved.recordings().stream().filter(r -> r.scope().id().equals("t")).map(r -> r.path().parentId()).sorted().toList();
-    assertEquals(List.of("system:z/s1", "system:z/s2"), paths);
-    RoleView.LostRecordings first =
-        moved.recordings().stream()
-            .filter(r -> r.scope().id().equals("t") && r.path().parentId().equals("system:z/s1"))
-            .findFirst()
-            .orElseThrow();
-    assertEquals("First", first.path().systemName());
-    assertEquals(Access.Level.REPLAY, first.othersBefore());
-    assertEquals(Access.Level.NONE, first.othersAfter());
-    RoleView.LostRecordings now =
-        moved.recordings().stream()
-            .filter(r -> r.scope().id().equals("t") && r.path().parentId().equals("system:z/s2"))
-            .findFirst()
-            .orElseThrow();
-    assertEquals(Access.Level.NONE, now.othersBefore());
-    assertEquals(Access.Level.DOWNLOAD, now.ownBefore());
-    // Without recordings launched elsewhere, only where it is now
-    RoleView.Loss here = loss(RoleView.removal(before, after, "auditors", null, Set.of()), "bob@example.com");
+  void aDemotedAdminRoleIsAReviewerOnlyByItsFlag() {
+    Snapshot flagged = RoleEdit.change("admins", null, null, null, true).apply(BEFORE);
+    assertEquals(RecordingAccess.Kind.ADMIN, flagged.roles().get("admins").kind());
     assertEquals(
-        List.of("system:z/s2"),
-        here.recordings().stream().filter(r -> r.scope().id().equals("t")).map(r -> r.path().parentId()).toList());
+        RecordingAccess.Kind.REVIEWER, RoleEdit.change("admins", null, null, false, null).apply(flagged).roles().get("admins").kind());
+    assertEquals(
+        RecordingAccess.Kind.USER, RoleEdit.change("admins", null, null, false, null).apply(BEFORE).roles().get("admins").kind());
+    assertEquals(
+        "Changed role admins in the browser: reviewer on",
+        RoleEdit.change("admins", null, null, null, true).summary(BEFORE, flagged));
   }
 
   private static Map<String, Boolean> launches(List<EffectiveAccess.LaunchChange> changes) {
@@ -245,7 +202,7 @@ class RoleEditTest {
   void removingARoleThatDeniesIsAGain() {
     Snapshot before = LaunchFixture.snapshot();
     Snapshot after = new RoleRemoval("viewers").apply(before);
-    RoleView.Loss val = loss(RoleView.removal(before, after, "viewers", null, Set.of()), "CN=val");
+    RoleView.Loss val = loss(RoleView.removal(before, after, "viewers", null), "CN=val");
     assertEquals(Map.of("mine", true, "open", true), launches(val.launches()));
     EffectiveAccess.LaunchChange open =
         val.launches().stream().filter(c -> c.tool().id().equals("open")).findFirst().orElseThrow();
@@ -261,7 +218,7 @@ class RoleEditTest {
   void removingARoleThatAllowsIsALossUnlessTheirOwnRuleAllows() {
     Snapshot before = LaunchFixture.snapshot();
     Snapshot after = new RoleRemoval("support").apply(before);
-    RoleView.Removal removal = RoleView.removal(before, after, "support", null, Set.of());
+    RoleView.Removal removal = RoleView.removal(before, after, "support", null);
     // Inherited from zone a, and the variant's own rule
     assertEquals(Map.of("purge", false, "sweep", false, "t-billing", false),
         launches(loss(removal, "CN=bob").launches()));
@@ -271,7 +228,7 @@ class RoleEditTest {
     assertTrue(loss(removal, "CN=off").launches().isEmpty());
     // Sam keeps t, by his own rule, and loses only what ops allowed on system s
     Snapshot withoutOps = new RoleRemoval("ops").apply(before);
-    RoleView.Loss sam = loss(RoleView.removal(before, withoutOps, "ops", null, Set.of()), "CN=sam");
+    RoleView.Loss sam = loss(RoleView.removal(before, withoutOps, "ops", null), "CN=sam");
     assertEquals(Map.of("sweep", false), launches(sam.launches()));
   }
 
@@ -330,18 +287,16 @@ class RoleEditTest {
     Map<String, String> roles = new java.util.TreeMap<>(zone.roles());
     roles.put("ops", "dummy-maybe");
     launch.put("zone:b", new Snapshot.Launch(zone.all(), zone.rolesReplace(), roles, zone.usersReplace(), zone.users()));
-    List<Snapshot.Permission> permissions = new ArrayList<>(before.permissions());
-    permissions.add(new Snapshot.Permission("ops", "zone:b", null, null, "dummy-sometimes", null));
     Snapshot damaged =
-        new Snapshot(before.users(), before.roles(), before.scopes(), before.tools(), before.latestVersions(),
-            permissions, launch, before.variants());
+        new Snapshot(before.users(), before.roles(), before.scopes(), before.tools(), before.latestVersions(), launch,
+            before.variants());
     RoleView.Role ops = RoleView.roles(damaged, null).stream().filter(r -> r.id().equals("ops")).findFirst().orElseThrow();
     RoleView.Setting b = ops.settings().stream().filter(x -> x.scope().id().equals("b")).findFirst().orElseThrow();
     assertEquals(LaunchRules.Decision.DENY, b.launch());
-    assertEquals("its launch rule isn't valid, so it denies, a recording setting isn't valid", b.problem());
+    assertEquals("its launch rule isn't valid, so it denies", b.problem());
     RoleView.Setting s = ops.settings().stream().filter(x -> x.scope().id().equals("s")).findFirst().orElseThrow();
     assertEquals(LaunchRules.Decision.ALLOW, s.launch());
-    RoleView.Removal removal = RoleView.removal(damaged, new RoleRemoval("ops").apply(damaged), "ops", null, Set.of());
+    RoleView.Removal removal = RoleView.removal(damaged, new RoleRemoval("ops").apply(damaged), "ops", null);
     for (Object shown : List.of(ops, removal)) {
       String all = Json.write(shown);
       assertFalse(all.contains("dummy"), all);
@@ -355,6 +310,7 @@ class RoleEditTest {
   void anotherRoleKeepsWhatItGives() {
     String file =
         """
+        format: 3
         roles:
           admins: { admin: true }
           owners: { admin: true, manageTerminals: true }
@@ -364,9 +320,9 @@ class RoleEditTest {
           - { certIdentity: bob@example.com, displayName: Bob, roles: [owners] }
           - { certIdentity: carol@example.com, displayName: Carol, roles: [owners, staff] }
         """;
-    Snapshot before = EffectiveAccessTest.migrated(file);
+    Snapshot before = EffectiveAccessTest.stored(file);
     Snapshot after = new RoleRemoval("owners").apply(before);
-    RoleView.Removal removal = RoleView.removal(before, after, "owners", null, Set.of());
+    RoleView.Removal removal = RoleView.removal(before, after, "owners", null);
     RoleView.Loss alice = loss(removal, "alice@example.com");
     assertFalse(alice.admin());
     assertTrue(alice.manageTerminals());
@@ -380,7 +336,7 @@ class RoleEditTest {
     // Taking away the last admin role is refused, as for people
     Snapshot none = new RoleRemoval("admins").apply(after);
     assertTrue(AdminWriter.problems(after, none, null).get(0).contains("nobody could administer"));
-    assertTrue(AdminWriter.problems(after, RoleEdit.change("admins", null, null, false).apply(after), null).get(0).contains("nobody could administer"));
+    assertTrue(AdminWriter.problems(after, RoleEdit.change("admins", null, null, false, null).apply(after), null).get(0).contains("nobody could administer"));
     assertEquals(List.of(), AdminWriter.problems(after, none, "alice@example.com"));
   }
 
@@ -388,7 +344,7 @@ class RoleEditTest {
   void aRemovalHasToBeConfirmed() {
     RoleView.Removal removal = new RoleView.Removal("support", List.of(), List.of(), List.of());
     Impact impact =
-        new Impact(List.of(), List.of(), false, List.of(), 0, 0, List.of(), List.of(), "", removal, List.of());
+        new Impact(List.of(), List.of(), false, List.of(), 0, 0, List.of(), List.of(), "", removal, List.of(), List.of());
     assertEquals(List.of(Confirmation.REMOVAL), impact.needs());
     assertFalse(impact.isConfirmed(Confirmed.NOTHING));
     assertFalse(impact.isConfirmed(new Confirmed(true, true, 0)));
@@ -396,7 +352,8 @@ class RoleEditTest {
     // Managing all terminals is shown, not asked
     Impact managing =
         new Impact(
-            List.of(), List.of(), false, List.of(), 0, 0, List.of("bob@example.com"), List.of(), "", null, List.of());
+            List.of(), List.of(), false, List.of(), 0, 0, List.of("bob@example.com"), List.of(), "", null, List.of(),
+            List.of());
     assertEquals(List.of(), managing.needs());
     assertTrue(managing.isConfirmed(Confirmed.NOTHING));
   }

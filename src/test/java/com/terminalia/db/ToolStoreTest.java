@@ -9,58 +9,23 @@ import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.Secrets;
-import com.terminalia.tool.Limit;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolAccess;
 import com.terminalia.tool.ToolPath;
 import com.terminalia.web.ApiException;
-import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
 
 /** What's stored about roles and tools, which may have been changed without the import. */
 class ToolStoreTest {
-  @Test
-  void readsLimitsAsTheyWereWritten() {
-    Map<String, Limit> limits =
-        Map.of(
-            "count", new Limit(null, BigDecimal.ONE, null),
-            "ratio", new Limit(null, new BigDecimal("0.000001"), new BigDecimal("123456789.012345")),
-            "text", new Limit(List.of("", "5", "é\"\\"), null, null));
-    assertEquals(limits, ToolStore.limits(Json.write(limits)));
-  }
-
-  /** Read leniently, some of these would allow more than they seem to. */
-  @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "{\"count\":{\"min\":1,\"mx\":2}}",
-        "{\"count\":{\"max\":5,\"max\":10}}",
-        "{\"count\":{\"max\":5},\"count\":{\"max\":10}}",
-        "{\"count\":{\"min\":1,\"max\":\"\"}}",
-        "{\"count\":{\"min\":1,\"max\":\"2\"}}",
-        "{\"count\":{\"max\":5}} {}",
-        "{\"count\":{\"max\":5}",
-        "{\"count\":null}",
-        "{\"text\":{\"values\":[null]}}",
-        "{\"text\":{\"values\":\"a\"}}",
-        "[]",
-        "\"\"",
-        "null",
-        "",
-      })
-  void refusesLimitsThatAreMalformed(String json) {
-    assertThrows(RuntimeException.class, () -> ToolStore.limits(json));
-  }
-
   private static final Tool TOOL =
       ImportFile.parse(
               """
+              format: 3
               tools:
                 - id: t
                   runAs: me

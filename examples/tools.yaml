@@ -1,37 +1,21 @@
 # The complete list of users, roles, zones and tools. Import it with: java -jar Terminalia.jar import tools.yaml
 # Users that aren't in the file are disabled, and zones, systems and tools are retired: their history stays, and so do
-# the roles' permissions for them, until they're back. Roles that aren't in the file are deleted.
+# their launch rules, until they're back. Roles that aren't in the file are deleted.
 # A setting without a value, such as "enabled:", is refused: leave it out for its default
+format: 3
+
+# Roles say what their users are: admin, manageTerminals, reviewer. Who may launch what is in the launch rules of
+# zones, systems and tools, below
 roles:
-  # What a role allows for a zone applies to everything in it, also to tools added later. An entry for a system or a tool
-  # takes its place there. With several roles, it's enough if one of them allows a launch
   support:
     description: First-line support
-    access:
-      - { zone: applications, launch: allow }
-      # Limits are only for tools. A launch must fit all those of one role
-      - { tool: tail-app-log, launch: allow, limits: { service: [billing, orders], lines: { max: 1000 } } }
-      # Takes away what this role has for the zone, but not what other roles have
-      - { tool: restart-app, launch: none }
-      - { tool: queue-status, launch: allow }
-      # Limited, so support can't leave depth out
-      - { tool: disk-usage, launch: allow, limits: { depth: { max: 2 } } }
   dba:
     description: Database administrators
-    access:
-      - { zone: applications, system: logs, launch: allow }
-      - { zone: databases, launch: allow }
-      - { tool: purge-reports, launch: allow }
-      - { tool: python, launch: allow }
-  # Recordings have two settings: ownRecordings for the user's own, and othersRecordings. Each is none, replay or
-  # download, and is inherited on its own, like launch. Downloads are files that aren't encrypted, don't expire, and
-  # anyone can play. A recording stays where its tool was when it was launched
+  # Everyone sees their own recordings of the tools they may launch. A reviewer sees everyone's recordings of those
+  # tools: the auditor those of tail-app-log and queue-status, which it may launch. A recording stays where its tool
+  # was when it was launched
   auditor:
-    access:
-      - { zone: general, ownRecordings: download, othersRecordings: download }
-      - { zone: applications, ownRecordings: download, othersRecordings: download }
-      - { zone: databases, othersRecordings: replay }
-      - { tool: db-console, othersRecordings: none }
+    reviewer: true
 
 users:
   - { certIdentity: alice@example.com, displayName: Alice, roles: [support, dba] }
@@ -40,15 +24,20 @@ users:
 
 # The start page has a tab for each zone, with its systems and its own tools. Names can change, but IDs are what
 # tools, terminals and recordings refer to. There's always a zone general, also if it isn't here
+#
+# Launch rules allow or deny all, roles, and users by their certIdentity. A rule of a system takes the place of the
+# zone's for the same role or user, and one of a tool that of its system or zone. A user's own rule decides first, then
+# their roles', where one Allow is enough, then the rule for all. Without any, the launch is denied
 zones:
   applications:
     name: Applications
+    launch: { roles: { rules: { support: allow } } }
     systems:
-      logs: { name: Logs }
+      logs: { name: Logs, launch: { roles: { rules: { dba: allow } } } }
   databases:
     name: Databases
     recordingOptional: false # the default: all tools in it must have recording: required
-    ownReplay: true # the default: all users may replay their own recordings of its tools, whatever their roles say
+    launch: { roles: { rules: { dba: allow } } }
     systems:
       reporting: { name: Reporting }
 
@@ -65,6 +54,8 @@ tools:
     params:
       lines: { type: integer, min: 1, max: 10000, default: 100 }
       service: { type: enum, values: [billing, orders, auth] }
+    # Support may only follow some services, with the variant tail-app-log-support, below. The auditor may follow all
+    launch: { roles: { rules: { support: deny, auditor: allow } } }
 
   - id: restart-app
     zone: applications
@@ -74,6 +65,7 @@ tools:
     args: ["{service}"]
     params:
       service: { type: enum, values: [billing, orders, auth] }
+    launch: { roles: { rules: { support: deny } } } # what support has for the zone, but not what other roles have
 
   - id: db-console
     zone: databases
@@ -95,7 +87,8 @@ tools:
     name: Purge old reports
     runAs: reporting
     executable: /usr/local/bin/purge-reports
-    explicitLaunch: true # only a role with an entry for this tool can allow it; the default is false, but podman's always so
+    # Only dba, whatever's inherited: all denies, and the rules of roles and users replace those of the zone
+    launch: { all: deny, roles: { mode: replace, rules: { dba: allow } }, users: { mode: replace } }
 
   # The image must already be installed for the account in runAs: Terminalia never pulls images
   - id: python
@@ -110,6 +103,7 @@ tools:
       pids: 64
       mounts:
         - { source: /srv/datasets, target: /data } # read-only unless writable: true
+    launch: { all: deny, roles: { mode: replace, rules: { dba: allow } }, users: { mode: replace } }
 
   - id: queue-status
     name: Queue status
@@ -118,11 +112,13 @@ tools:
     # A file in terminalia.secrets.directory. The value is masked in output, recordings and the audit log. Not for
     # tools that can open a shell, as psql can: their users could get at the value
     env: { QUEUE_TOKEN: "{secret:queue-token}" }
+    launch: { roles: { rules: { support: allow, auditor: allow } } }
 
   - id: disk-usage
     name: Disk usage
     runAs: logs-reader
     executable: /usr/bin/du
+    launch: { roles: { rules: { support: deny } } }
     showCommand: true # users see the executable, the constants and a preview; the default is false
     args:
       - { constant: --one-file-system } # the same as just writing --one-file-system
@@ -137,3 +133,19 @@ tools:
       # The user can leave these out. The form starts without them, unless there's included: true
       depth: { type: integer, min: 0, max: 5, default: 1, optional: true, included: true }
       threshold: { type: integer, min: 0, max: 1000000000, optional: true, suggestions: [1000000, 100000000] } # or any other
+
+  # A variant is its base with limits, and its own launch rules. A launch of it must fit them all
+  - id: tail-app-log-support
+    zone: applications
+    system: logs
+    name: Follow an application log (support)
+    variantOf: tail-app-log
+    limits: { service: [billing, orders], lines: { max: 1000 } }
+    launch: { all: deny, roles: { mode: replace, rules: { support: allow } }, users: { mode: replace } }
+
+  # Limited, so support can't leave depth out
+  - id: disk-usage-support
+    name: Disk usage (support)
+    variantOf: disk-usage
+    limits: { depth: { max: 2 } }
+    launch: { all: deny, roles: { mode: replace, rules: { support: allow } }, users: { mode: replace } }

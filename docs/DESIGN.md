@@ -184,20 +184,54 @@ Points that need care:
 
 ## Access control
 
-Access is denied unless one of the user's roles allows it.
+A launch is denied unless a launch rule allows it.
 
 - A **tool** is a program users may be allowed to run: its executable, arguments, parameters and where it runs.
 - A **terminal** is one running instance of a tool, started by one user.
-- A **role** has an `access` list. Each entry is for a [zone, a system in one](#zones-and-systems), or a tool. It says `launch: allow` or `launch: none`, or something about [recordings](#rights-to-recordings), or both. For a tool, `allow` can have `limits` on the parameter values.
+- A **role** says what its users are: `admin`, `reviewer` or `manageTerminals`. It allows no launch by itself.
+- **Launch rules** are on [zones, systems](#zones-and-systems) and tools, under `launch`: a rule for all, one per role and one per user, by their certificate identity, each `allow` or `deny`.
 
-What a role allows is decided for each role on its own:
+```yaml
+zones:
+  applications:
+    name: Applications
+    launch: { roles: { rules: { support: allow } } }
+tools:
+  - id: restart-app
+    zone: applications
+    launch: { roles: { rules: { support: deny } } }
+  - id: purge-reports
+    launch: { all: deny, roles: { mode: replace, rules: { dba: allow } }, users: { mode: replace } }
+```
 
-- **The nearest entry counts**: the tool's, or else its system's, or else its zone's. Without an entry the role allows nothing. An entry for a zone or system also applies to tools added later.
-- **`none` only takes away what the same role would inherit.** It isn't a ban: another role can still allow the tool.
-- **One role must allow the whole launch.** Limits from different roles are not combined, and a role without limits makes those of another one pointless.
-- **`explicitLaunch: true` on a tool** means that only an entry for the tool itself allows it, not one for its zone or system. For Podman it is always so.
+Which rules reach a tool:
 
-The start page, the preview and the launch all use the same code for this, `Access`. So does everything that has to do with recordings.
+- **The nearest rule counts, for each role and user on their own**: the tool's, or else its system's, or else its zone's. So does the rule for all. A rule of a zone or system also applies to tools added later.
+- **`mode: replace`** makes the roles', or users', rules start empty at that zone, system or tool, instead of with those inherited. Without rules of its own, none apply there. The default, `merge`, keeps what's inherited and adds its own.
+
+Whether a person may launch it, from those rules, in this order:
+
+1. **Their own rule decides**, Allow or Deny.
+2. **Else their roles' rules**: if any allows it, it's allowed, as one Allow is enough; if they only deny, it's denied.
+3. **Else the rule for all.**
+4. **Else it's denied.**
+
+A deny of a role is no ban: another role of theirs can allow the tool, and their own rule decides before both.
+
+**A variant is a narrower right.** It is a tool of its own, with `variantOf` and `limits`, and runs exactly what its base runs with those parameters narrowed: an enum to some of its values, a number to a smaller range, a parameter that may otherwise be left out to one that must be given. It has its own launch rules and its own recordings, and needs no right to its base. Its base can't be a variant, and the import refuses limits that don't suit the base, or that narrow nothing.
+
+```yaml
+  - id: tail-app-log-support
+    zone: applications
+    system: logs
+    variantOf: tail-app-log
+    limits: { service: [billing, orders], lines: { max: 1000 } }
+    launch: { all: deny, roles: { mode: replace, rules: { support: allow } }, users: { mode: replace } }
+```
+
+- **A variant the database has otherwise than the import would leave it can't be used**, whatever its rules say: one without limits, or limits that don't suit its base; one stored without its base, or whose base is retired, unreadable or a variant itself; and one that doesn't run what its base runs. The gateway, People and the import's report all go by this, and its recordings are seen by nobody. An import repairs it, unless the stored base itself has changed, which it refuses: what a tool is a variant of never changes.
+
+The start page, the preview, the launch, the recordings and the People page all decide this with the same code: `LaunchRules` for the rules, and `Launchability` for whether a tool can be used at all.
 
 ### Admins
 
@@ -209,28 +243,27 @@ The start page, the preview and the launch all use the same code for this, `Acce
 - **An identity cannot begin or end with a space**, neither in the settings nor in the file, and has at most 512 characters. The database ignores spaces at the end, so another user could otherwise take the place of this admin.
 - **To remove this admin, change the setting and restart the gateway.** Disabling the user in the file is not enough.
 - **The Admin pages are for admins only, checked on the server.** Every `/api/v1/admin` request first looks at whether the caller is an admin, as their certificate's user is read again for each request, and answers 403 otherwise, whatever it asks for, so that nobody else learns even whether someone exists. Revoking admin refuses the very next request. The page at `/admin` is only a page; the start page links to it only for admins. When it gets a 403, it takes away what it showed.
-- **People shows what someone may do and why, from the same rules as the gateway.** `EffectiveAccess` reads the configuration as the export does, one revision, and asks `Access`, which the gateway's own checks go through, for its explanations: for each tool a role has a setting for, whether it allows it, where from (the tool, its system or its zone) and with which limits; a nearer `none` that takes the place of a grant further out; a grant of the zone or system that an explicit-launch or Podman tool doesn't take; limits that don't suit the tool; and whether another role allows it without limits, which makes the others' narrow nothing. An inherited `none` that only repeats nothing isn't listed. For recordings: each zone and system, also retired, with the person's own and others' levels and where they come from, the zone's own-replay default included, and each tool, also retired, that a role of theirs has a setting for, as that counts wherever a recording was launched, while what it inherits goes by where each was launched. Admin and Manage terminals are shown apart, and so is the recovery admin, with why. Never a definition, and never limits of a parameter that is sensitive or no longer there.
+- **People shows what someone may do and why, from the same rules as the gateway.** `EffectiveAccess` reads the configuration as the export does, one revision, and decides with `LaunchRules` and `Launchability`, which the gateway's own checks go through. For each tool: whether the person may launch it; the tier that decided, their own rule, their roles' or the rule for all, and the rules of that tier that did, with the zone, system or tool that has each and whether it's inherited; for a variant, its base and limits; and why nobody may launch it, whatever the rules say, such as a damaged variant or a place that's retired. A tool no rule is for is left out, as it's denied. Their kind, user, reviewer or admin, with the role that makes it, decides which recordings of those tools they see. Admin and Manage terminals are shown apart, and so is the recovery admin, with why. Never a definition, and never limits of a parameter that is sensitive or no longer there.
 - **A save in the browser changes one thing, against the revision the admin saw.** Every Admin page saves through `AdminWriter`. In one transaction it locks the configuration row; checks again, from the configuration as it is then, that the caller is an admin who may sign in, before it says anything of the revision; refuses with 409 and the current revision if that isn't the one the caller gave, number and UUID; applies only the change to the snapshot and validates the result as the import would; and writes nothing if nothing changes. Otherwise it writes the rows that change, the new revision with the caller as its author, the history, and an audit entry `CONFIGURE`, together: if the audit entry can't be written, nothing is. The first such save sets `admin_edited` for good, so a file without a revision is refused from then on. A retry checks all of it again against what the caller gave.
 - **What a save does is shown first, and confirmed where it matters.** A preview works out the same, writing nothing: who becomes an admin or stops being one, the caller included; who can no longer sign in, and how many of their terminals are running; and how many of others' recordings someone may replay or download and couldn't, counted as the import counts them. Becoming an admin, being disabled and newly visible recordings have to be confirmed. The save works it out again, after the lock: if it needs a confirmation that wasn't given, or more recordings than were confirmed, it's refused with 409 `confirmation_needed` and what it does now. Losing admin rights, also one's own, is only warned of. Refusals of a non-admin's save, or of any save when read-only, are logged as `DENIED` on their own, so that a log that can't be written still refuses; conflicts, invalid changes and confirmations aren't logged.
 - **People are added with their certificate identity, which then stays.** One that someone has, also if disabled, is refused with 409 `identity_taken`. What a change leaves out stays as it is: renaming the admin the settings name leaves their stored flag alone, and they can be disabled here only if they are already. No save may leave nobody who administers Terminalia: an admin who may sign in, or the admin the settings name, with a user of exactly that identity. Disabling someone ends their terminals, as the gateway checks every few seconds; taking away what they may launch leaves those running.
-- **Roles are added with an ID that then stays, and removed as an import removes them.** One that exists is refused with 409 `role_taken`. Their description, Admin and Manage all terminals change in the browser; what they allow changes only by import until the [permission model](PERMISSION-RULES.md) has its editor. Removing a role deletes its memberships and all its settings, also those kept for retired scopes, and needs `confirmed.removal`, which the server checks. Its preview lists what goes and, for each member, what they lose compared with their other roles: admin, Manage all terminals, tools they can no longer launch or keep only within narrower limits, as far as limits can be compared parameter by parameter, and lower recording levels. Those go through `Access` as the gateway decides each recording: for each zone and system, what it gives its tools that have no exception, and for each tool a role of theirs has an exception for, at every place its recordings were launched, from the recordings themselves, and where it is now. A setting for a retired scope still counts for recordings launched before, so the Roles page says so; only its launch setting does nothing. Limits are shown as on People, never values of a sensitive parameter. Who gains or loses Manage all terminals is shown with every save, not confirmed. The People and Roles pages share one editor, so both behave the same on conflicts, stale previews and saves on their way.
+- **Roles are added with an ID that then stays, and removed as an import removes them.** One that exists is refused with 409 `role_taken`. Their description, Admin, Reviewer and Manage all terminals change in the browser, and the page shows the kind they make; launch rules change only by import until the [permission model](PERMISSION-RULES.md) has its editor. Removing a role deletes its memberships and its launch rules, also those kept for retired scopes, and needs `confirmed.removal`, which the server checks. Its preview lists what goes and, for each member, what changes for them, measured against their other roles and their own rules: admin, Manage all terminals, their kind before and after, and each tool they can no longer launch, or may launch now, as a Deny of the role goes, with why. Who gains or loses Manage all terminals is shown with every save, not confirmed; who may see others' recordings and couldn't has to be confirmed, with how many. The People and Roles pages share one editor, so both behave the same on conflicts, stale previews and saves on their way.
 - **The page sends only what the admin changed.** A field changed back counts as unchanged, and roles go as the person's current ones with those ticked or unticked added or taken away, so a change made meanwhile by someone else isn't undone. Only the answer to the latest preview counts, and changing anything takes back what was confirmed. While a save is on its way nothing can be changed. After a 409 it reads the person and the roles again, at one revision, keeps what was typed and asks for a new preview; it never saves by itself.
 - **`terminalia.admin.read-only=true` refuses every save with 403**, whatever the database account may do, and previews too. The pages say so and show nothing to change. Looking, the import, terminals and deleting recordings work as before, also with an account that may only read the configuration: see the README. It changes nothing stored, so `admin_edited` stays as it is.
 
-Tools and roles are stored in the database. In the first version an administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction. Admin screens can come later. The format:
+Tools and roles are stored in the database. An administrator loads them from a YAML file with an import command, which validates the file and applies it in one transaction; people and roles can also be changed in the Admin pages. Every file has `format: 3` among its top-level keys. The format:
 
 ```yaml
-zones:
-  applications: { name: Applications }
+format: 3
 
 roles:
-  support:
-    access:
-      - { zone: applications, launch: allow }
-      - { tool: tail-app-log, launch: allow, limits: { service: [billing, orders] } }
-  dba:
-    access:
-      - { tool: db-console, launch: allow }
+  support: {}
+  dba: {}
+
+zones:
+  applications:
+    name: Applications
+    launch: { roles: { rules: { support: allow } } }
 
 tools:
   - id: tail-app-log
@@ -242,6 +275,13 @@ tools:
     params:
       lines:   { type: integer, min: 1, max: 10000, default: 100 }
       service: { type: enum, values: [billing, orders, auth] }
+    launch: { roles: { rules: { support: deny } } }
+
+  - id: tail-app-log-support
+    zone: applications
+    variantOf: tail-app-log
+    limits: { service: [billing, orders] }
+    launch: { roles: { rules: { support: allow } } }
 
   - id: db-console
     backend: ssh
@@ -251,6 +291,7 @@ tools:
     args: ["--dbname", "{database}"]
     params:
       database: { type: enum, values: [orders, reporting] }
+    launch: { roles: { rules: { dba: allow } } }
 
   - id: queue-status
     zone: applications
@@ -260,16 +301,16 @@ tools:
     env: { QUEUE_TOKEN: "{secret:queue-token}" }
 ```
 
-Launch rules:
+What every launch must meet:
 
 - The executable is an absolute path, and arguments are passed as an array. No shell is involved locally.
 - Every parameter is typed. Free text must match a full-string pattern, and cannot start with `-` unless the tool allows it; otherwise a value could become an option.
 - A placeholder expands within one argument and never splits into several.
-- A limit that does not suit the tool, such as one on a parameter it no longer has, allows nothing. The import refuses it. If the database has one, that role does not allow the tool at all, not even through its zone. Other roles still do, and the gateway's log says why.
-- What a role limits can't be left out: the program's own default might be more than the role allows.
+- A variant's limit that does not suit its base, such as one on a parameter the base no longer has, allows nothing. The import refuses it. If the database has one, the variant can't be used at all, and the gateway's log says why.
+- What a variant limits can't be left out: the program's own default might be more than the variant allows.
 - The environment is built from an allowlist. The gateway's own environment is not inherited.
 - Access is checked at launch. The resolved command and tool version are stored with the terminal.
-- Changing a tool or a role affects new launches only. Running terminals continue, also without the right to start them, unless an administrator ends them or the user is disabled.
+- Changing a tool, a launch rule or a role affects new launches only. Running terminals continue, also without the right to start them, unless an administrator ends them or the user is disabled.
 
 **The allowlist controls what starts, not what the tool does next.** Many interactive programs can open a shell: `vim`, `less`, `psql` (`\!`) and others. In the example above, `db-console` effectively grants a shell as `dbread`. The real boundary is the operating-system account the tool runs as, so each tool needs a low-privilege `runAs` user and, where practical, a sandbox. Adding a tool should include a check for shell escapes.
 
@@ -286,26 +327,15 @@ Launch rules:
 
 ### Rights to recordings
 
-An entry in a role's `access` list can also say what the role allows with recordings:
+What someone may see goes by what they may launch now, and by their kind: user, reviewer or admin, the highest of their roles'.
 
-```yaml
-roles:
-  support:
-    access:
-      - { zone: clickhouse, launch: allow, ownRecordings: download, othersRecordings: replay }
-      - { tool: restore-backup, othersRecordings: none }
-```
-
-- **`ownRecordings` is for the user's own recordings, `othersRecordings` for everyone else's.** Each is `none`, `replay` or `download`, which includes replay.
-- **Each setting is inherited on its own.** In the example, support can launch `restore-backup` and download their own recordings of it, but not see those of others. As with launches, the nearest entry counts, and `none` only takes away what the same role would inherit. With several roles, the highest level counts.
-- **All users may replay their own recordings**, whatever their roles say, unless the zone has `ownReplay: false`. That gives nothing for other users' recordings, and no downloads.
-- **What counts is where the tool was when it was launched**, not where it is now. An entry for the tool itself goes wherever the tool does.
-- **Rights are for past recordings too**, and also for tools that are retired. A change counts from the next request. They are separate from launches: they need no right to run the tool, and give none, nor access to a running terminal.
-- **A recording that the user may not replay does not exist for them.** Only admins see that it is there. It is not in the list, also not as a gap in a page, and asking for it by ID gives 404, as for an ID that was never used. The response for a terminal leaves out its ID. The audit log has the attempt.
+- **A user sees their own recordings of the tools they may launch now.** A role with `reviewer: true` makes its users reviewers, who see everyone's recordings of those tools. An admin does too, whatever `reviewer` says: that flag says what's left if `admin` is taken away. Seeing a recording means replaying and downloading it.
+- **A recording goes by its tool**, wherever the tool was when it was launched. A variant's recordings are its own, not its base's.
+- **Rights are for past recordings too.** A change counts from the next request. Without the right to launch a tool now, nobody sees its recordings: the same for a tool that is retired or can't be used.
+- **A recording that the user may not see does not exist for them.** Only admins see that it is there, to delete it. It is not in the list, also not as a gap in a page, and asking for it by ID gives 404, as for an ID that was never used. The response for a terminal leaves out its ID. The audit log has the attempt.
 - **Each recording comes with its `actions`**, which the pages use to offer *Replay* and *Download*. The gateway checks again with every request.
-- **A list is as fast with a long history as with a short one.** Its query has the role's entries as conditions, such as a zone without the tools that are hidden there, and not each tool and place there is in the history. The gateway first looks through the 2,000 newest recordings, which is enough for users who may see much. If that does not fill the page, it asks again, separately for the user's own recordings and for others', through the indexes for users, places and tools. The queries name these, as with a wrong one the database reads the whole history. What remains slower is a page of recordings that are many but all older than those 2,000, as they are sorted first.
+- **A list is as fast with a long history as with a short one.** Its query has the tools the user may launch as conditions, and not each place there is in the history. The gateway first looks through the 2,000 newest recordings, which is enough for users who may see much. If that does not fill the page, it asks again, separately for the user's own recordings and for others', through the indexes for users and tools. The queries name these, as with a wrong one the database reads the whole history. What remains slower is a page of recordings that are many but all older than those 2,000, as they are sorted first.
 - **Filters never decide about rights.** Whether a recording is the user's own is decided in the query, by the owner stored with it, and not by the `userId` that the request asks for.
-- A setting in the database that is not valid counts as `none` for that role, and the gateway's log says so.
 - The owner, tool and path are stored with the recording and with its terminal. If they do not agree, nobody can see the recording.
 
 ### Deleting recordings
@@ -324,7 +354,7 @@ Admins can delete any recording that is finished, with *Delete* on the start pag
 
 A **zone**, such as ClickHouse, is a team's area, and a **system** in it, such as Recovery, groups tools. A tool names its zone and system by ID, and both are defined under `zones` in the import file. Without a zone, a tool is in `general`, which always exists. The start page has a tab for each zone, with its systems as sections that open, and below them the tools that have no system, like folders and files. Zones and systems are in alphabetical order, and the tools in a system in the order `GET /tools` gives them. If all of a user's tools are directly in `general`, they get a plain list.
 
-- **Roles can allow a whole zone or system**, see [Access control](#access-control). A tool's ID is unique everywhere.
+- **Launch rules of a zone or system are for everything in it**, see [Access control](#access-control). A tool's ID is unique everywhere.
 - **IDs stay, names can change.** Zones, and the systems in one, must have different names, because users only see those.
 - **A tool can move within its zone, but not to another one.** The import refuses that, also for a tool that is retired. To transfer a tool, give it a new ID there and leave the old one out.
 - **All tools in a zone must have `recording: required`**, unless the zone has `recordingOptional: true`. This is checked at launch too: a tool that breaks the rule in the database cannot be used.
@@ -332,7 +362,7 @@ A **zone**, such as ClickHouse, is a team's area, and a **system** in it, such a
 - **Terminals and recordings keep the path of their launch**, as `ClickHouse → Recovery → Verify backup`, with the names of that time. It stays the same if the tool moves, is renamed or is retired. The arrow beside it goes to the tool where it is now, and is disabled if the user may not run it.
 - **What is no longer in the file is retired, not deleted**: zones, systems and tools. If the same ID comes back, it is the same zone, system or tool again, and a tool's versions continue. The import's summary says what was retired and what came back.
 - **A tool in a retired system or zone cannot be launched**, even if the tool itself is not retired. An import never leaves it so, but the database may. The gateway, People and the import's report all go by this, and by whether the tool's row is in its own scope. Recordings made there stay as they were.
-- **Roles keep their entries for what is retired.** If it comes back, the file's entries count again. The import names each kept entry that the file no longer has, as it is then inherited. It also names each zone whose `ownReplay` was off and is now on, as that is for earlier recordings too. Its summary goes to the audit log too, cut off after 60,000 characters. A role that is not in the file is deleted, with everything it had: another one with the same ID starts with only what the file says.
+- **What is retired keeps its launch rules.** If it comes back, the file's rules count again. The import names each kept rule that the file no longer has, as what's inherited then counts instead. Its summary goes to the audit log too, cut off after 60,000 characters. A role that is not in the file is deleted, with its launch rules: another one with the same ID starts with only what the file says.
 - **Tabs and sections only hide what's in them**, so what a user has entered stays until they leave the page. None of it is kept in the browser's storage.
 
 ## Arguments
@@ -476,7 +506,7 @@ stateDiagram-v2
 - A tool that has just ended keeps its last output for the same 2 minutes, so a quick one can still be read.
 - **An end that cannot be saved is kept in memory and tried again** until the database takes it, waiting longer after each failure, up to 30 seconds. Its audit entry is saved with it, exactly once, with the time it really ended. If only saving fails, but the database can be read, the gateway meanwhile shows the end from memory. The state of recordings is kept and saved in the same way, but not shown from memory: a recording counts as still being recorded, and cannot be replayed, until its state is saved.
 - Up to 4 such changes are tried at once, so one that takes long does not hold up the others. If all 4 take long, the others wait for longer than their 30 seconds.
-- **A silent database connection is closed.** If nothing is sent or received on it for 20 seconds (`terminalia.database.response-timeout`), the operation waiting for it fails. An operation that keeps exchanging data may take longer. Upgrading the tables at startup is the exception, as it may take long.
+- **A silent database connection is closed.** If nothing is sent or received on it for 20 seconds (`terminalia.database.response-timeout`), the operation waiting for it fails. An operation that keeps exchanging data may take longer.
 - If the connection is lost during a launch's commit, the gateway may not know whether the launch was saved. It then does not start the tool. Every 5 minutes, and soon after such a launch, it marks terminals `FAILED` that are in the database but that it does not have.
 - Stopping the gateway waits up to 5 seconds for what is not saved yet. If the database is still away, or the gateway crashes, those ends and their audit entries are lost, as they are only in memory. When stopping, the log names them. The next start marks these terminals terminated and audits that.
 - **Only one gateway can use a database**, because each ends the terminals there that it does not have. It claims the database when it starts, renews the claim every 5 seconds, and gives it back when it stops. A second gateway refuses to start. If the first one crashed, its claim expires after 90 seconds.
@@ -521,17 +551,20 @@ The audit log is separate from recordings and append-only. It covers sign-in fai
 
 ## Data model
 
-The database holds users, roles and what they allow, zones, systems, tools, terminals, recording metadata and the audit log, and which gateway is using it. Recording contents stay on disk.
+The database holds users, roles, zones, systems, tools and their launch rules, terminals, recording metadata and the audit log, and which gateway is using it. Recording contents stay on disk.
 
 ```mermaid
 erDiagram
     users ||--o{ user_roles : has
     roles ||--o{ user_roles : "given to"
-    roles ||--o{ role_permissions : allows
+    roles ||--o{ launch_role_rules : "decides in"
+    users ||--o{ launch_user_rules : "decides in"
     scopes |o--o{ scopes : contains
     scopes ||--o| tools : "is"
     scopes ||--o{ terminals : "launched from"
-    scopes ||--o{ role_permissions : "allowed by"
+    scopes ||--o{ launch_role_rules : has
+    scopes ||--o{ launch_user_rules : has
+    tools |o--o{ tools : "is the base of"
     tools ||--o{ terminals : "launched as"
     tool_versions ||--o| tools : "is now"
     tool_versions ||--o{ terminals : "launched with"
@@ -559,6 +592,7 @@ erDiagram
         varchar description
         boolean manage_terminals "may end everyone's"
         boolean admin "its users are admins"
+        boolean reviewer "its users see everyone's recordings of what they may launch"
     }
     scopes {
         varchar id PK "such as zone:clickhouse, system:clickhouse/recovery or tool:verify-backup"
@@ -567,13 +601,16 @@ erDiagram
         varchar name
         boolean retired
         boolean recording_optional "null unless a zone"
-        boolean own_replay "null unless a zone"
+        varchar launch_all "allow or deny for all, null if inherited"
+        boolean roles_replace "the roles' rules start empty here"
+        boolean users_replace "the users' rules start empty here"
     }
     tools {
         varchar id PK "such as tail-app-log"
         varchar scope_id FK, UK
         bigint version FK "the definition that is launched now"
         datetime updated_at
+        varchar variant_of FK "the base of a variant, never changed; null for others"
     }
     tool_versions {
         varchar tool_id PK
@@ -600,13 +637,15 @@ erDiagram
         varchar item_id PK
         json details "values before and after, without those that may be secret"
     }
-    role_permissions {
-        varchar role_id PK, FK
+    launch_role_rules {
         varchar scope_id PK, FK
-        varchar launch "allow or none, null if inherited"
-        json limits "for a tool: narrower limits, null for none"
-        varchar own_recordings "none, replay or download, null if inherited"
-        varchar others_recordings "the same, for those of other users"
+        varchar role_id PK, FK
+        varchar decision "allow or deny"
+    }
+    launch_user_rules {
+        varchar scope_id PK, FK
+        varchar user_id PK, FK
+        varchar decision "allow or deny"
     }
     terminals {
         varchar id PK
@@ -667,18 +706,18 @@ Conventions, following Poplavok's Ephemra schema:
 - Times are `DATETIME(3)` in UTC.
 - JSON is stored as `TEXT`, because MySQL and MariaDB implement a JSON column differently.
 - States are `VARCHAR`, not `ENUM`, so adding one needs no table rebuild.
-- `schema_version` has one row with the version of the tables. The gateway and the import check it before they do anything else, and refuse another version, or tables without one. There are no upgrades yet: a new version needs an empty database. With `terminalia.database.create-schema`, an empty database gets the tables.
+- `schema_version` has one row with the version of the tables. The gateway and the import check it before they do anything else, and refuse another version, or tables without one. This build has version 11. There are no upgrades: another version is refused with a message to use a new, empty database and import a file of format 3. With `terminalia.database.create-schema`, an empty database gets the tables.
 
 Rules for the tables:
 
 - **Users are disabled, and zones, systems and tools retired, not deleted**, so terminals and audit entries always point to a real one.
 - **Every definition of a tool is kept**, in `tool_versions`. The import adds a version when the definition has changed, which includes the tool's name. It adds none when a tool moves, when its zone or system is renamed, when it is retired or comes back, or when the same file is imported again. Versions are never changed or deleted, and a foreign key makes sure that the one a terminal was launched with, and the one a tool has now, exist. So a password written into a definition by mistake stays in its old version: change the password.
-- **Configuration changes one at a time.** Users, roles, permissions, zones, systems and tools have one revision together, such as `13-` and a UUID, in the single row of `configuration`. Whatever changes them locks that row before it reads anything, and updates it. On Galera, where a lock is only seen by its own node, two changes then conflict in that row, and one of them is retried from the start. A change can name the revision it was made for: if there has been another since, it is refused, also when it is retried. Launches, recordings and the audit log have no part in this.
-- **An export is a file the import takes back unchanged.** `export FILE` writes users, roles, permissions, zones, systems and tools at one revision, which is the file's first line. Retired ones are there with `retired: true`. It reads the file back with the import's own parser, and writes nothing if importing it would change anything, or if the file doesn't have every user, role, permission, zone, system and tool that's stored, and nothing else. Then something stored is damaged, and the message names it, but not why the import would refuse it, which could quote a definition. Tool definitions are read strictly here: each must be just as it would be written again, so a field that's there twice or isn't a tool's, or a value only taken for another, such as `0` for the first choice or `null` for false, is damage, though launching takes it. Only fields newer than the definition may be missing. The file is new, and only its owner can read it. Secrets are written as they are referred to, `{secret:name}`, never resolved. A password written into a definition is in the file, though. Its read locks the row of `configuration` in share mode, which `SELECT` alone allows everywhere but on MySQL 8.0.21: see the README.
-- **The file has the exceptions of what it names**, also of what it has as retired: removing one there makes it inherited again. What the file leaves out entirely is retired, and keeps its exceptions. An active system or tool can't be in a retired zone or system. A retired tool is checked against its zone's recording policy only when it comes back.
+- **Configuration changes one at a time.** Users, roles, launch rules, zones, systems and tools have one revision together, such as `13-` and a UUID, in the single row of `configuration`. Whatever changes them locks that row before it reads anything, and updates it. On Galera, where a lock is only seen by its own node, two changes then conflict in that row, and one of them is retried from the start. A change can name the revision it was made for: if there has been another since, it is refused, also when it is retried. Launches, recordings and the audit log have no part in this.
+- **An export is a file the import takes back unchanged.** `export FILE` writes users, roles, zones, systems, tools and their launch rules at one revision, which follows `format: 3` at the top of the file. Retired ones are there with `retired: true`. It reads the file back with the import's own parser, and writes nothing if importing it would change anything, or if the file doesn't have every user, role, launch rule, zone, system and tool that's stored, and nothing else. Then something stored is damaged, and the message names it, but not why the import would refuse it, which could quote a definition. Tool definitions are read strictly here: each must be just as it would be written again, so a field that's there twice or isn't a tool's, or a value only taken for another, such as `0` for the first choice or `null` for false, is damage, though launching takes it. Only fields newer than the definition may be missing. The file is new, and only its owner can read it. Secrets are written as they are referred to, `{secret:name}`, never resolved. A password written into a definition is in the file, though. Its read locks the row of `configuration` in share mode, which `SELECT` alone allows everywhere but on MySQL 8.0.21: see the README.
+- **The file has the launch rules of what it names**, also of what it has as retired: removing one there makes what's inherited count again. What the file leaves out entirely is retired, and keeps its rules. A variant stays the variant of its base, and a tool that isn't one can't become one: the import refuses either change, and a variant whose base would no longer suit its limits. An active system or tool can't be in a retired zone or system. A retired tool is checked against its zone's recording policy only when it comes back.
 - **An import that changes nothing writes nothing**: no revision, no history, no audit entry. It works out the whole result first and compares it with what is stored. Stored values that are not valid count as a change, so importing again repairs them.
 - **An import needs the revision it was made for.** In this order: a file whose result is invalid is refused; one that changes nothing is **Already current**, however old it is or if it has no revision, so a retry after a lost connection is safe; an installation still at revision 0 takes any file, also one exported elsewhere, and starts at 1; otherwise the file's `revision` must be the current one, number and UUID, as two databases can both reach 13. A file without a revision is taken only while `admin_edited` is off. Everything else is refused, with how to reconcile: export, carry the changes over, preview, import. There is no switch to force it. The revision is checked after the configuration row is locked, also when the transaction is retried, against what the caller gave.
-- **Preview and import decide the same way**, in `ImportPlan`, from the configuration's state and a snapshot. The import locks the row first. `import FILE --preview` reads in share mode, and checks that the revision is the same after reading everything, as an export does; it holds nothing once it has printed. It writes nothing, not even the tables: `Database.inspect` tells an empty database from one with other tables, or another version. It goes by `schema_version`, and doesn't look for missing tables, which a read-only account may not even see; an import that needs one fails and rolls back. Both print the same report: changes by kind and which fields, never their values; retirements and returns; the settings roles keep for what's retired now; who gains or loses admin rights, with the admin the settings name counted as the gateway does; each exception removed, with the role, scope, setting and what's inherited instead, all of them, also of what's retired or back now; which roles may launch a tool now, no longer, or otherwise, with where that comes from; and one count of distinct recordings of others that someone may replay or download now and couldn't, by where they were launched, without deleted, failed or expired ones, up to 1,001. That count is only looked up if the import changes something and someone's rights to others' recordings grow.
+- **Preview and import decide the same way**, in `ImportPlan`, from the configuration's state and a snapshot. The import locks the row first. `import FILE --preview` reads in share mode, and checks that the revision is the same after reading everything, as an export does; it holds nothing once it has printed. It writes nothing, not even the tables: `Database.inspect` tells an empty database from one with other tables, or another version. It goes by `schema_version`, and doesn't look for missing tables, which a read-only account may not even see; an import that needs one fails and rolls back. Both print the same report: changes by kind and which fields, never their values; retirements and returns; the settings roles keep for what's retired now; who gains or loses admin rights, with the admin the settings name counted as the gateway does; which roles make reviewers now or no longer; each launch rule removed, with whose it is, the scope and what's inherited instead, all of them, also of what's retired or back now; which roles may launch a tool now, no longer, or otherwise, with where that comes from; variants that may allow more as their base changed; and one count of distinct recordings of others that someone may replay or download now and couldn't, without deleted, failed or expired ones, up to 1,001. That count is only looked up if the import changes something and someone's rights to others' recordings grow.
 - **The history says what each revision changed**, in `configuration_changes`: the values before and after, for each user, role, zone, system and tool. Of arguments, environment variables, parameters and limits it has only the names of those that were added, changed or removed, and the order of parameters. For arguments, only that they have changed.
 - **Audit entries are append-only.** The gateway's database account can insert and read them, but not update or delete them.
 - **A recording belongs to the user who ran the terminal.** `user_id` is copied from the terminal when recording starts and never changes, so listing a user's recordings needs no join.

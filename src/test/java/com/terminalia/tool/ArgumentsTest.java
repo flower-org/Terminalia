@@ -12,11 +12,9 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -32,9 +30,7 @@ class ArgumentsTest {
 
   private static final String FILE =
       """
-      roles:
-        limited: { access: [{ tool: t, launch: allow, limits: { fix: [true], ratio: [0.50, 1], enabled: [false] } }] }
-        free: { access: [{ tool: t, launch: allow, limits: { package: [nginx] } }] }
+      format: 3
       tools:
         - id: t
           runAs: nobody
@@ -61,6 +57,8 @@ class ArgumentsTest {
             comment: { type: string, optional: true }
             token: { type: string, sensitive: true, optional: true }
             service: { type: enum, values: [billing, orders], default: billing }
+        - { id: t-limited, variantOf: t, limits: { fix: [true], ratio: [0.50, 1], enabled: [false] } }
+        - { id: t-free, variantOf: t, limits: { package: [nginx] } }
       """;
 
   @TempDir static Path directory;
@@ -72,13 +70,14 @@ class ArgumentsTest {
     secrets = new Secrets(directory);
   }
 
-  /** With the permission of that number, or all. */
-  private static ToolAccess access(String yaml, int... permissions) {
-    ImportFile file = ImportFile.parse(yaml);
-    var limits = file.permissions().stream().map(p -> Objects.requireNonNull(Objects.requireNonNull(p.launch()).limits())).toList();
-    return new ToolAccess(
-        file.tools().get(0), 1, PATH, true,
-        permissions.length == 0 ? limits : Arrays.stream(permissions).mapToObj(limits::get).toList());
+  /** The variant of that number, 0 limited and 1 free, as the gateway has it for a user its rules allow. */
+  private static ToolAccess access(String yaml, int variant) {
+    return new ToolAccess(ImportFile.parse(yaml).tools().get(variant + 1), 1, PATH, true);
+  }
+
+  /** Its base, which isn't limited. */
+  private static ToolAccess access(String yaml) {
+    return new ToolAccess(ImportFile.parse(yaml).tools().get(0), 1, PATH, true);
   }
 
   private static Map<String, @Nullable Object> given(@Nullable Object... params) {
@@ -162,13 +161,10 @@ class ArgumentsTest {
       assertEquals(403, status(without), name);
     }
     assertEquals(403, refused(0, "fix", false, "ratio", 1, "enabled", false));
-    // Neither role allows both a curl and no --fix
-    assertEquals(
-        403,
-        assertThrows(
-                ApiException.class, () -> CommandResolver.resolve(access(FILE), given("package", "curl"), secrets))
-            .status()
-            .value());
+    // Neither variant allows both a curl and no --fix; their base does
+    assertEquals(403, refused(0, "package", "curl"));
+    assertEquals(403, refused(1, "package", "curl"));
+    CommandResolver.resolve(access(FILE), given("package", "curl"), secrets);
   }
 
   private static int status(Map<String, @Nullable Object> given) {
@@ -183,32 +179,37 @@ class ArgumentsTest {
     Tool tool = access(FILE).tool();
     String stored = Json.write(tool).replace("\"name\":\"comment\"", "\"name\":\"secret:api-key\"")
         .replace("\"param\":\"comment\"", "\"param\":\"secret:api-key\"");
-    ToolAccess access = new ToolAccess(ToolStore.tool(stored), 1, PATH, true, List.of(Map.of()));
+    ToolAccess access = new ToolAccess(ToolStore.tool(stored), 1, PATH, true);
     assertTrue(ToolAccess.problems(access.tool(), true).toString().contains("secret:api-key: the name isn't valid"));
     assertTrue(ToolAccess.problems(access(FILE).tool(), true).isEmpty());
     var args = CommandResolver.resolve(access, given(), secrets).args();
     assertFalse(args.contains("--comment"), args.toString());
   }
 
-  /** As if the tool had been changed without its permissions. */
+  /**
+   * A stored limit that doesn't suit its parameter, a range on text, allows nothing: the gateway doesn't use such a
+   * variant anyway, but the resolver mustn't rely on that.
+   */
   @Test
-  void limitsThatDontSuitTheToolAllowNothing() throws IOException {
-    Tool tool = access(FILE).tool();
-    for (Map<String, Limit> limits :
-        List.of(
-            Map.of("renamed", new Limit(List.of("x"), null, null)),
-            Map.of("comment", new Limit(null, null, BigDecimal.TEN)))) {
-      ToolAccess access = new ToolAccess(tool, 1, PATH, true, List.of(limits));
-      Map<String, ?> params = given("comment", "x");
-      for (Executable use :
-          List.<Executable>of(
-              () -> CommandResolver.resolve(access, params, secrets),
-              () -> CommandResolver.preview(access, params))) {
-        assertEquals(403, assertThrows(ApiException.class, use).status().value());
-      }
-      // Another permission still does
-      CommandResolver.preview(new ToolAccess(tool, 1, PATH, true, List.of(limits, Map.of())), params);
+  void aLimitThatDoesntSuitItsParameterAllowsNothing() throws IOException {
+    Tool base = access(FILE).tool();
+    Tool tool = new Tool(
+        base.id(), base.name(), base.description(), base.backend(), base.host(), base.runAs(), base.executable(),
+        base.args(), base.env(), base.container(),
+        base.params().stream()
+            .map(p -> p.name().equals("comment") ? p.limited(new Limit(null, null, BigDecimal.TEN)) : p)
+            .toList(),
+        base.recording(), base.showCommand());
+    ToolAccess access = new ToolAccess(tool, 1, PATH, true);
+    Map<String, ?> params = given("comment", "x");
+    for (Executable use :
+        List.<Executable>of(
+            () -> CommandResolver.resolve(access, params, secrets),
+            () -> CommandResolver.preview(access, params))) {
+      assertEquals(403, assertThrows(ApiException.class, use).status().value());
     }
+    // Its base still does
+    CommandResolver.preview(new ToolAccess(base, 1, PATH, true), params);
   }
 
   @Test
@@ -262,6 +263,7 @@ class ArgumentsTest {
         "allowLeadingDash":false}],"recording":"REQUIRED"}""";
     String yaml =
         """
+        format: 3
         tools:
           - id: read-file
             name: Read
@@ -281,7 +283,7 @@ class ArgumentsTest {
   @Test
   void keepsPlainArgumentsAsWritten() {
     var tool =
-        ImportFile.parse("tools: [{ id: t, runAs: me, executable: /bin/echo, args: [-n, 5, 1.50, 007, yes, '', \"a b\"] }]")
+        ImportFile.parse("format: 3\ntools: [{ id: t, runAs: me, executable: /bin/echo, args: [-n, 5, 1.50, 007, yes, '', \"a b\"] }]")
             .tools()
             .get(0);
     assertEquals(

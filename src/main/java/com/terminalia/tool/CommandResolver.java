@@ -141,8 +141,11 @@ public final class CommandResolver {
     return parts;
   }
 
-  /** The values by name, without those left out, if the tool accepts them and one of the user's roles allows them. */
-  private static Map<String, String> values(ToolAccess access, Map<String, ?> given, boolean preview) {
+  /**
+   * The values by name, without those left out, if the tool accepts them and they fit its limits, if it's a variant.
+   * Not private for the tests, which compare a variant with its base.
+   */
+  static Map<String, String> values(ToolAccess access, Map<String, ?> given, boolean preview) {
     Tool tool = access.tool();
     List<Field> errors = new ArrayList<>();
     Map<String, String> values = new LinkedHashMap<>();
@@ -177,10 +180,8 @@ public final class CommandResolver {
     if (!errors.isEmpty()) {
       throw ApiException.invalidParameters(errors);
     }
-    // A variant's own limits are met as a role's were: by the whole launch, with nothing that's limited left out
-    Map<String, Limit> own = limits(tool);
-    if (access.permissions().stream().noneMatch(limits -> fits(tool, limits, values))
-        || (!own.isEmpty() && !fits(tool, own, values))) {
+    // A variant's limits are met by the whole launch, with nothing that's limited left out
+    if (!fits(tool, limits(tool), values)) {
       throw ApiException.denied("Your permissions don't allow these parameter values");
     }
     return values;
@@ -191,15 +192,6 @@ public final class CommandResolver {
     Map<String, Limit> limits = new LinkedHashMap<>();
     tool.params().stream().filter(p -> p.limit() != null).forEach(p -> limits.put(p.name(), p.limit()));
     return limits;
-  }
-
-  /**
-   * What the user's permissions allow of the tool, for the form: a variant's own limits, which then take the place of
-   * the roles'. Roles have no limits on a variant: the migration that makes variants takes them away.
-   */
-  public static List<Map<String, Limit>> permissions(ToolAccess access) {
-    Map<String, Limit> own = limits(access.tool());
-    return own.isEmpty() ? access.permissions() : List.of(own);
   }
 
   private static Map<String, String> masked(Tool tool, Map<String, String> values) {

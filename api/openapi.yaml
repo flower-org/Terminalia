@@ -1231,7 +1231,7 @@ components:
 
     Person:
       type: object
-      required: [id, certIdentity, displayName, enabled, signsIn, roles, admin, recoveryAdmin, adminRoles, manageTerminals, manageRoles]
+      required: [id, certIdentity, displayName, enabled, signsIn, roles, admin, recoveryAdmin, adminRoles, kind, kindRoles, manageTerminals, manageRoles]
       properties:
         id: { type: string }
         certIdentity: { type: string }
@@ -1245,7 +1245,9 @@ components:
           items: { type: string }
         admin:
           type: boolean
-          description: Through `adminRoles`, or as the recovery admin. That alone gives no rights to tools or recordings
+          description: >
+            Through `adminRoles`, or as the recovery admin. That alone gives no rights to tools. Only admin roles make
+            them see everyone's recordings, and an admin may delete recordings
         recoveryAdmin:
           type: boolean
           description: Whether the settings name them as the admin
@@ -1253,6 +1255,11 @@ components:
           type: array
           items: { type: string }
           description: Their roles that make them an admin
+        kind: { $ref: "#/components/schemas/RecordingKind" }
+        kindRoles:
+          type: array
+          items: { type: string }
+          description: Their roles that give them their kind. None for USER
         manageTerminals:
           type: boolean
           description: Whether they may see and end everyone's terminals. Being an admin doesn't give this
@@ -1263,11 +1270,12 @@ components:
 
     RoleChoice:
       type: object
-      required: [id, admin, manageTerminals]
+      required: [id, admin, reviewer, manageTerminals]
       properties:
         id: { type: string }
         description: { type: string }
         admin: { type: boolean }
+        reviewer: { type: boolean }
         manageTerminals: { type: boolean }
 
     PersonChange:
@@ -1312,7 +1320,7 @@ components:
     Impact:
       type: object
       description: What a change does that matters before it's saved
-      required: [needs, newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, exposureCapped, gainedManage, lostManage, launches]
+      required: [needs, newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, exposureCapped, exposedPeople, gainedManage, lostManage, launches]
       properties:
         needs:
           type: array
@@ -1342,10 +1350,18 @@ components:
         exposure:
           type: integer
           format: int32
-          description: Others' recordings someone may replay or download that they couldn't before
+          description: >
+            Earlier recordings of others that someone may see, and couldn't before: each once, however many people
+            may see it
         exposureCapped:
           type: boolean
           description: Whether there are more than that, which isn't counted further
+        exposedPeople:
+          type: array
+          items: { type: string }
+          description: >
+            Certificate identities of everyone who newly sees one of those recordings, each once and sorted: all of
+            them, also when many see the same recording
         gainedManage:
           type: array
           items: { type: string }
@@ -1383,13 +1399,21 @@ components:
 
     RoleDetails:
       type: object
-      required: [id, admin, manageTerminals, members, settings]
+      required: [id, admin, reviewer, kind, manageTerminals, members, settings]
       properties:
         id: { type: string }
         description: { type: string }
         admin:
           type: boolean
-          description: Whether its users are admins. That alone gives no rights to tools or recordings
+          description: >
+            Whether its users are admins: they may change the configuration and delete recordings, and see what a
+            reviewer sees. That alone gives no rights to tools
+        reviewer:
+          type: boolean
+          description: >
+            Whether its users see everyone's recordings of the tools they may launch. An admin role does anyway: this
+            says what's left if admin is taken away
+        kind: { $ref: "#/components/schemas/RecordingKind" }
         manageTerminals:
           type: boolean
           description: Whether its users may see and end everyone's terminals. Being an admin doesn't give this
@@ -1399,7 +1423,7 @@ components:
           items: { $ref: "#/components/schemas/RoleMember" }
         settings:
           type: array
-          description: Its own settings, by zone, also those kept for what's retired
+          description: Its own launch rules, by zone, also those kept for what's retired
           items: { $ref: "#/components/schemas/RoleSetting" }
 
     RoleMember:
@@ -1413,25 +1437,17 @@ components:
 
     RoleSetting:
       type: object
-      description: A role's own settings for a zone, system or tool. What's absent is inherited
-      required: [scope, retired]
+      description: A role's own launch rule for a zone, system or tool
+      required: [scope, retired, launch]
       properties:
         scope: { $ref: "#/components/schemas/Scope" }
         retired:
           type: boolean
-          description: >
-            Whether it, or what it's in, is retired. Then its launch rule does nothing, but its settings for
-            recordings still count for those launched before
-        launch:
-          allOf: [{ $ref: "#/components/schemas/LaunchDecision" }]
-          description: The role's launch rule there. Absent if it has none
-        own: { $ref: "#/components/schemas/RecordingLevel" }
-        others: { $ref: "#/components/schemas/RecordingLevel" }
+          description: Whether it, or what it's in, is retired. Then its launch rule does nothing
+        launch: { $ref: "#/components/schemas/LaunchDecision" }
         problem:
           type: string
-          description: >
-            Why some of it can't be read: a launch rule that can't denies, a recording setting gives nothing.
-            Without values
+          description: Why it can't be read, so that it denies. Without values
 
     RoleChange:
       type: object
@@ -1446,6 +1462,7 @@ components:
           type: string
           description: An empty one takes it away
         admin: { type: boolean }
+        reviewer: { type: boolean }
         manageTerminals: { type: boolean }
         confirmed: { $ref: "#/components/schemas/Confirmed" }
 
@@ -1467,7 +1484,7 @@ components:
           items: { $ref: "#/components/schemas/RoleMember" }
         settings:
           type: array
-          description: All its settings, which go, also those kept for what's retired
+          description: All its launch rules, which go, also those kept for what's retired
           items: { $ref: "#/components/schemas/RoleSetting" }
         losses:
           type: array
@@ -1476,7 +1493,7 @@ components:
 
     MemberLoss:
       type: object
-      required: [member, otherRoles, admin, manageTerminals, launches, recordings]
+      required: [member, otherRoles, admin, manageTerminals, kindBefore, kindAfter, launches]
       properties:
         member: { $ref: "#/components/schemas/RoleMember" }
         otherRoles:
@@ -1488,15 +1505,16 @@ components:
         manageTerminals:
           type: boolean
           description: Whether they no longer may see and end everyone's terminals
+        kindBefore: { $ref: "#/components/schemas/RecordingKind" }
+        kindAfter:
+          allOf: [{ $ref: "#/components/schemas/RecordingKind" }]
+          description: As a user, they see only their own recordings, of the tools they may still launch
         launches:
           type: array
           description: >
             Tools they may no longer launch, and those they may launch now, as a Deny of the role goes, measured
             against their other roles and their own rules
           items: { $ref: "#/components/schemas/LaunchChange" }
-        recordings:
-          type: array
-          items: { $ref: "#/components/schemas/LostRecordings" }
 
     LaunchChange:
       type: object
@@ -1533,21 +1551,6 @@ components:
         changes:
           type: array
           items: { $ref: "#/components/schemas/LaunchChange" }
-
-    LostRecordings:
-      type: object
-      description: >
-        Recordings they may see less of, as each recording's tool and launch path decide: of a zone's or system's
-        tools that have no exception, or of a tool launched in `zone` and `system`, which may not be where it is now
-      required: [scope, ownBefore, ownAfter, othersBefore, othersAfter]
-      properties:
-        scope: { $ref: "#/components/schemas/Scope" }
-        zone: { $ref: "#/components/schemas/Place" }
-        system: { $ref: "#/components/schemas/Place" }
-        ownBefore: { $ref: "#/components/schemas/RecordingLevel" }
-        ownAfter: { $ref: "#/components/schemas/RecordingLevel" }
-        othersBefore: { $ref: "#/components/schemas/RecordingLevel" }
-        othersAfter: { $ref: "#/components/schemas/RecordingLevel" }
 
     AdminPreview:
       type: object
@@ -1600,7 +1603,7 @@ components:
 
     PersonAccess:
       type: object
-      required: [revision, person, launches, recordings]
+      required: [revision, person, launches]
       properties:
         revision: { $ref: "#/components/schemas/Revision" }
         person: { $ref: "#/components/schemas/Person" }
@@ -1613,12 +1616,6 @@ components:
             Tools that can be launched, and that one of their roles has a setting for, by name. A setting that
             only repeats what's inherited, and allows nothing, isn't explained
           items: { $ref: "#/components/schemas/LaunchAccess" }
-        recordings:
-          type: array
-          description: >
-            Zones and systems, also retired, where they may replay or download recordings, or a setting takes that
-            away; and tools, also retired, one of their roles has a setting for
-          items: { $ref: "#/components/schemas/RecordingAccess" }
 
     ScopeKind:
       type: string
@@ -1723,60 +1720,13 @@ components:
           allOf: [{ $ref: "#/components/schemas/VariantOf" }]
           description: Absent unless it's a variant
 
-    RecordingLevel:
+    RecordingKind:
       type: string
-      description: Each includes those before it
-      enum: [NONE, REPLAY, DOWNLOAD]
-
-    RecordingSource:
-      type: object
-      required: [scope, level]
-      properties:
-        role:
-          type: string
-          description: Absent for the zone's default, by which everyone may replay their own
-        scope: { $ref: "#/components/schemas/Scope" }
-        level: { $ref: "#/components/schemas/RecordingLevel" }
-        overrides:
-          allOf: [{ $ref: "#/components/schemas/Scope" }]
-          description: For NONE, the setting further out that it takes the place of
-
-    ToolRecordingSetting:
-      type: object
-      required: [role]
-      properties:
-        role: { type: string }
-        own:
-          allOf: [{ $ref: "#/components/schemas/RecordingLevel" }]
-          description: Absent if inherited
-        others:
-          allOf: [{ $ref: "#/components/schemas/RecordingLevel" }]
-          description: Absent if inherited
-
-    RecordingAccess:
-      type: object
       description: >
-        A recording goes by where it was launched, which stays when the tool moves, and by the setting for the
-        tool itself, wherever it was launched
-      required: [scope, own, others, ownSources, othersSources, settings]
-      properties:
-        scope: { $ref: "#/components/schemas/Scope" }
-        zone:
-          allOf: [{ $ref: "#/components/schemas/Place" }]
-          description: For a tool, where it is now, which `own` and `others` are of. Absent if that is damaged
-        system: { $ref: "#/components/schemas/Place" }
-        own: { $ref: "#/components/schemas/RecordingLevel" }
-        others: { $ref: "#/components/schemas/RecordingLevel" }
-        ownSources:
-          type: array
-          items: { $ref: "#/components/schemas/RecordingSource" }
-        othersSources:
-          type: array
-          items: { $ref: "#/components/schemas/RecordingSource" }
-        settings:
-          type: array
-          description: For a tool, its roles' settings for it, which stay while it is retired
-          items: { $ref: "#/components/schemas/ToolRecordingSetting" }
+        Which recordings someone sees, of the tools they may launch now: a USER their own, a REVIEWER and an ADMIN
+        everyone's. Of other tools, nobody sees any. The highest of their roles; a role is an ADMIN if it's admin,
+        else a REVIEWER if it's reviewer
+      enum: [USER, REVIEWER, ADMIN]
 
     Problem:
       type: object

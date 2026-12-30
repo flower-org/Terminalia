@@ -23,9 +23,6 @@ import org.jspecify.annotations.Nullable;
  * Makes sure that only one gateway uses the database: each ends all terminals there that it doesn't have itself, so
  * two would end each other's. The gateway keeps renewing its claim. If it can't, it has to stop before the claim
  * expires, by its own clock: without the database, it can't find out that another one has taken over.
- *
- * <p>The upgrade takes the same lease while it runs. Gateways of version 8 look for it in gateway_claims, which the
- * upgrade renames, so they fail to start.
  */
 public final class GatewayClaim implements AutoCloseable {
   private static final Logger LOGGER = LogManager.getLogger(GatewayClaim.class);
@@ -61,18 +58,9 @@ public final class GatewayClaim implements AutoCloseable {
   private final String name;
   private final Times times;
   private final Runnable onLost;
-  /** False for the upgrade, which holds it while the tables aren't of this version yet. */
-  private final boolean checksVersion;
   private final String instance = UUID.randomUUID().toString();
-  /** As the table has it: of the upgrade, with {@link #UPGRADE} first. */
+  /** As the table has it. */
   private final String host;
-
-  /**
-   * Begins the host of the upgrade's lease, telling it from a gateway's claim. Gateways write what {@link
-   * InetAddress#getHostName} gives, a name or an address, which never has a bracket or a space: nor did those of
-   * version 8.
-   */
-  static final String UPGRADE = "[upgrade] ";
 
   /** Two threads, so that a renewal that gets stuck, even in logging, doesn't hold up the check of the deadline. */
   private final ScheduledExecutorService timer =
@@ -95,31 +83,11 @@ public final class GatewayClaim implements AutoCloseable {
    *     not block, and everything has to have stopped when the claim expires
    */
   public GatewayClaim(Database database, String name, Times times, Runnable onLost) {
-    this(database, name, times, onLost, true);
-  }
-
-  GatewayClaim(Database database, String name, Times times, Runnable onLost, boolean checksVersion) {
     this.database = database;
     this.name = name;
     this.times = times;
     this.onLost = onLost;
-    this.checksVersion = checksVersion;
-    this.host = checksVersion ? host() : UPGRADE + host();
-  }
-
-  /** Of this one, as the table has it. */
-  String instance() {
-    return instance;
-  }
-
-  /**
-   * Stops renewing it, and gives it back with what else {@code db} commits: for the upgrade, whose last transaction
-   * gives it back. If that isn't committed, it expires.
-   */
-  Future<Void> giveBack(SqlConnection db) {
-    ended.set(true);
-    timer.shutdown();
-    return db.preparedQuery(GIVE_BACK).execute(Tuple.of(name, instance)).mapEmpty();
+    this.host = host();
   }
 
   /** Returns once this gateway has the claim. Fails if another one is running, which it shows by renewing its own. */
@@ -138,16 +106,6 @@ public final class GatewayClaim implements AutoCloseable {
         Thread.sleep(1000);
         now = tryToTake();
       }
-    }
-    // An upgrade holds the lease while it runs. One that began after this gateway checked the version at its start may
-    // have finished, or stopped half way, before the lease was free: only this version's tables are used
-    try {
-      if (checksVersion) {
-        database.recheck().join();
-      }
-    } catch (CompletionException e) {
-      close();
-      throw e.getCause() instanceof RuntimeException cause ? cause : e;
     }
     long millis = times.renewal().toMillis();
     var unused = timer.scheduleWithFixedDelay(this::checkDeadline, millis, millis, TimeUnit.MILLISECONDS);

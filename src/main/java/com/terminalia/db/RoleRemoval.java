@@ -5,7 +5,6 @@ import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.Tuple;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import org.jspecify.annotations.Nullable;
@@ -35,8 +34,6 @@ public record RoleRemoval(String roleId) implements AdminWriter.Edit {
               }
               users.put(identity, u);
             });
-    List<Snapshot.Permission> permissions =
-        before.permissions().stream().filter(p -> !p.role().equals(roleId)).toList();
     // Its rules go for good. A replacement stays, also if it's empty now: it still keeps out what's inherited
     Map<String, Snapshot.Launch> launch = new TreeMap<>();
     before.launch().forEach(
@@ -51,8 +48,7 @@ public record RoleRemoval(String roleId) implements AdminWriter.Edit {
           }
         });
     return new Snapshot(
-        users, roles, before.scopes(), before.tools(), before.latestVersions(), permissions, launch,
-        before.variants());
+        users, roles, before.scopes(), before.tools(), before.latestVersions(), launch, before.variants());
   }
 
   @Override
@@ -66,7 +62,6 @@ public record RoleRemoval(String roleId) implements AdminWriter.Edit {
     Tuple id = Tuple.of(roleId);
     return db.preparedQuery("DELETE FROM user_roles WHERE role_id = ?")
         .execute(id)
-        .compose(x -> db.preparedQuery("DELETE FROM role_permissions WHERE role_id = ?").execute(id))
         // Its launch rules. The replace flags stay, also where it had the only rule
         .compose(x -> db.preparedQuery("DELETE FROM launch_role_rules WHERE role_id = ?").execute(id))
         .compose(x -> db.preparedQuery("DELETE FROM roles WHERE id = ?").execute(id))
@@ -89,8 +84,7 @@ public record RoleRemoval(String roleId) implements AdminWriter.Edit {
   }
 
   @Override
-  public RoleView.Removal removal(
-      Snapshot before, Snapshot after, @Nullable String configuredAdmin, Set<List<String>> launchPaths) {
-    return RoleView.removal(before, after, roleId, configuredAdmin, launchPaths);
+  public RoleView.Removal removal(Snapshot before, Snapshot after, @Nullable String configuredAdmin) {
+    return RoleView.removal(before, after, roleId, configuredAdmin);
   }
 }

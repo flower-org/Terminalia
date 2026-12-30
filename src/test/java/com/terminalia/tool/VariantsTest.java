@@ -19,9 +19,9 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 /**
- * A variant accepts exactly the launches its base accepted with the same limits as a role's, and runs exactly the same
- * command for them: compared through typed values as the API gets them, with left out and null values, defaults, and
- * the arguments, environment and preview that come of them.
+ * A variant accepts exactly the launches of its base whose values fit its limits, and runs exactly the same command for
+ * them: compared through typed values as the API gets them, with left out and null values, defaults, and the
+ * arguments, environment and preview that come of them.
  */
 public class VariantsTest {
   private static final ToolPath PATH = new ToolPath(ToolPath.GENERAL, "General", null, null);
@@ -60,8 +60,7 @@ public class VariantsTest {
               param("note", Tool.Type.STRING, false, null, null, null, null, List.of(), true, true),
               param("level", Tool.Type.INTEGER, false, "3", "1", "9", null, List.of(), true, false)),
           Tool.Recording.OFF,
-          true,
-          false);
+          true);
 
   private static Limit values(String... values) {
     return new Limit(List.of(values), null, null);
@@ -71,7 +70,7 @@ public class VariantsTest {
     return new Limit(null, min == null ? null : new BigDecimal(min), max == null ? null : new BigDecimal(max));
   }
 
-  /** Each as one role's limits on the base, and as a variant's. */
+  /** Each as a variant's limits. */
   private static final List<Map<String, Limit>> LIMITS =
       List.of(
           Map.of("force", values("true")),
@@ -121,24 +120,57 @@ public class VariantsTest {
     return new Outcome(ran, preview);
   }
 
-  private static ToolAccess limitedBase(Map<String, Limit> limits) {
-    return new ToolAccess(BASE, 1, PATH, true, List.of(limits));
-  }
+  private static final ToolAccess UNLIMITED = new ToolAccess(BASE, 1, PATH, true);
 
   private static ToolAccess variant(Map<String, Limit> limits) {
     Tool variant = Variants.derive(BASE, "export-support", "Export (support)", null, limits);
-    return new ToolAccess(variant, 1, PATH, true, List.of(Map.of()));
+    return new ToolAccess(variant, 1, PATH, true);
+  }
+
+  /** How a launch is refused that the base accepts, but whose values don't fit the variant's limits. */
+  private static final Object DENIED = refusal(ApiException.denied("Your permissions don't allow these parameter values"));
+
+  private static Object refusal(ApiException e) {
+    return List.of(e.status(), e.code(), e.getMessage(), e.fields());
+  }
+
+  /**
+   * What the variant should do: what the base does with the same values, if they fit every limit, and nothing that's
+   * limited is left out, as the tool would use its own default then; otherwise it's denied. What the base refuses, the
+   * variant refuses the same way.
+   */
+  private static Outcome expected(Map<String, Limit> limits, Map<String, ?> given) {
+    Outcome base = launch(UNLIMITED, given);
+    return new Outcome(
+        expected(base.ran(), limits, given, false), expected(base.preview(), limits, given, true));
+  }
+
+  private static @Nullable Object expected(
+      @Nullable Object base, Map<String, Limit> limits, Map<String, ?> given, boolean preview) {
+    Map<String, String> values;
+    try {
+      values = CommandResolver.values(UNLIMITED, given, preview);
+    } catch (ApiException e) {
+      return base;
+    }
+    for (Map.Entry<String, Limit> limit : limits.entrySet()) {
+      Param param = BASE.params().stream().filter(p -> p.name().equals(limit.getKey())).findFirst().orElseThrow();
+      String value = values.get(limit.getKey());
+      if (value == null || !limit.getValue().allows(param, value)) {
+        return DENIED;
+      }
+    }
+    return base;
   }
 
   @Test
-  void acceptsAndRunsExactlyWhatTheBaseDidWithTheSameLimits() {
+  void acceptsAndRunsExactlyWhatTheBaseDoesWithinItsLimits() {
     Random random = new Random(48);
     List<String> names = new ArrayList<>(CANDIDATES.keySet());
     names.sort(null);
     int accepted = 0;
     int refused = 0;
     for (Map<String, Limit> limits : LIMITS) {
-      ToolAccess before = limitedBase(limits);
       ToolAccess after = variant(limits);
       for (int i = 0; i < 1500; i++) {
         Map<String, Object> given = new LinkedHashMap<>();
@@ -150,9 +182,9 @@ public class VariantsTest {
           // A null is what the form sends for an optional one left out
           given.put(name, pick == 1 ? null : CANDIDATES.get(name).get(pick - 2));
         }
-        Outcome old = launch(before, given);
-        assertEquals(old, launch(after, given), limits + " with " + given);
-        if (old.ran() instanceof List<?> list && list.get(0) instanceof List) {
+        Outcome expected = expected(limits, given);
+        assertEquals(expected, launch(after, given), limits + " with " + given);
+        if (expected.ran() instanceof List<?> list && list.get(0) instanceof List) {
           accepted++;
         } else {
           refused++;
@@ -168,21 +200,21 @@ public class VariantsTest {
   void keepsTypesOmissionAndDefaults() {
     Map<String, Object> minimal = new HashMap<>(Map.of("db", "reporting"));
     // A boolean flag stays a flag: only true adds it
-    assertSame(Map.of("force", values("true")), with(minimal, "force", true));
-    assertSame(Map.of("force", values("true")), minimal);
+    assertRuns(true, Map.of("force", values("true")), with(minimal, "force", true));
+    assertRuns(false, Map.of("force", values("true")), minimal);
     // Integer and decimal values and ranges
-    assertSame(Map.of("count", range("5", null)), with(minimal, "count", 999));
-    assertSame(Map.of("count", range("5", null)), with(minimal, "count", 4));
-    assertSame(Map.of("ratio", values("0.5", "1")), with(minimal, "ratio", new BigDecimal("1.0")));
+    assertRuns(true, Map.of("count", range("5", null)), with(minimal, "count", 999));
+    assertRuns(false, Map.of("count", range("5", null)), with(minimal, "count", 4));
+    assertRuns(true, Map.of("ratio", values("0.5", "1")), with(minimal, "ratio", new BigDecimal("1.0")));
     // A string keeps its own checks
-    assertSame(Map.of("db", values("reporting")), Map.of("db", "Reporting"));
+    assertRuns(false, Map.of("db", values("reporting")), Map.of("db", "Reporting"));
     // A limited optional one can't be left out, explicitly or by starting omitted
-    assertSame(Map.of("note", values("hello")), minimal);
-    assertSame(Map.of("note", values("hello")), with(minimal, "note", null));
-    assertSame(Map.of("level", values("3")), with(minimal, "level", null));
+    assertRuns(false, Map.of("note", values("hello")), minimal);
+    assertRuns(false, Map.of("note", values("hello")), with(minimal, "note", null));
+    assertRuns(false, Map.of("level", values("3")), with(minimal, "level", null));
     // A default inside the limit counts, one outside it is refused
-    assertSame(Map.of("level", values("3")), minimal);
-    assertSame(Map.of("level", values("4")), minimal);
+    assertRuns(true, Map.of("level", values("3")), minimal);
+    assertRuns(false, Map.of("level", values("4")), minimal);
   }
 
   private static Map<String, Object> with(Map<String, Object> given, String name, @Nullable Object value) {
@@ -191,8 +223,11 @@ public class VariantsTest {
     return more;
   }
 
-  private static void assertSame(Map<String, Limit> limits, Map<String, ?> given) {
-    assertEquals(launch(limitedBase(limits), given), launch(variant(limits), given), limits + " with " + given);
+  /** As {@link #expected}, and run or refused as said. */
+  private static void assertRuns(boolean runs, Map<String, Limit> limits, Map<String, ?> given) {
+    Outcome outcome = launch(variant(limits), given);
+    assertEquals(expected(limits, given), outcome, limits + " with " + given);
+    assertEquals(runs, outcome.ran() instanceof List<?> list && list.get(0) instanceof List, limits + " with " + given);
   }
 
   @Test
@@ -214,25 +249,21 @@ public class VariantsTest {
   void runsAsComparesAllThatRuns() {
     Tool variant = Variants.derive(BASE, "v", "V", null, Map.of("db", values("reporting")));
     Tool renamed = new Tool("other", "Other", "Else", BASE.backend(), BASE.host(), BASE.runAs(), BASE.executable(),
-        BASE.args(), BASE.env(), BASE.container(), BASE.params(), BASE.recording(), BASE.showCommand(),
-        BASE.explicitLaunch());
+        BASE.args(), BASE.env(), BASE.container(), BASE.params(), BASE.recording(), BASE.showCommand());
     assertTrue(Variants.runsAs(variant, renamed));
     List<Tool> different =
         List.of(
             new Tool("v", "V", null, BASE.backend(), BASE.host(), "root2", BASE.executable(), BASE.args(), BASE.env(),
-                BASE.container(), variant.params(), BASE.recording(), BASE.showCommand(), BASE.explicitLaunch()),
+                BASE.container(), variant.params(), BASE.recording(), BASE.showCommand()),
             new Tool("v", "V", null, BASE.backend(), BASE.host(), BASE.runAs(), BASE.executable(),
                 BASE.args().subList(1, BASE.args().size()), BASE.env(), BASE.container(), variant.params(),
-                BASE.recording(), BASE.showCommand(), BASE.explicitLaunch()),
+                BASE.recording(), BASE.showCommand()),
             new Tool("v", "V", null, BASE.backend(), BASE.host(), BASE.runAs(), BASE.executable(), BASE.args(),
-                Map.of("EXPORT_MODE", "all"), BASE.container(), variant.params(), BASE.recording(), BASE.showCommand(),
-                BASE.explicitLaunch()),
+                Map.of("EXPORT_MODE", "all"), BASE.container(), variant.params(), BASE.recording(), BASE.showCommand()),
             new Tool("v", "V", null, BASE.backend(), BASE.host(), BASE.runAs(), BASE.executable(), BASE.args(),
-                BASE.env(), BASE.container(), variant.params(), Tool.Recording.REQUIRED, BASE.showCommand(),
-                BASE.explicitLaunch()),
+                BASE.env(), BASE.container(), variant.params(), Tool.Recording.REQUIRED, BASE.showCommand()),
             new Tool("v", "V", null, BASE.backend(), BASE.host(), BASE.runAs(), BASE.executable(), BASE.args(),
-                BASE.env(), BASE.container(), variant.params().subList(0, 6), BASE.recording(), BASE.showCommand(),
-                BASE.explicitLaunch()));
+                BASE.env(), BASE.container(), variant.params().subList(0, 6), BASE.recording(), BASE.showCommand()));
     for (Tool tool : different) {
       assertFalse(Variants.runsAs(tool, BASE), tool.toString());
     }
@@ -269,7 +300,7 @@ public class VariantsTest {
       params.replaceAll(p -> p.name().equals(limit.getKey()) ? p.limited(limit.getValue()) : p);
       Tool stored =
           new Tool("v", "V", null, BASE.backend(), BASE.host(), BASE.runAs(), BASE.executable(), BASE.args(),
-              BASE.env(), BASE.container(), params, BASE.recording(), BASE.showCommand(), BASE.explicitLaunch());
+              BASE.env(), BASE.container(), params, BASE.recording(), BASE.showCommand());
       List<String> problems = ToolAccess.problems(stored, true);
       assertEquals(List.of("parameter " + limit.getKey() + ": its limit doesn't suit it"), problems, limit.getKey());
       assertFalse(problems.toString().contains("secret"), problems.toString());

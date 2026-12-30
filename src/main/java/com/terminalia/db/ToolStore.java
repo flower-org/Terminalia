@@ -1,11 +1,9 @@
 package com.terminalia.db;
 
 import com.terminalia.db.Configuration.Revision;
-import com.terminalia.db.Snapshot.Permission;
-import com.terminalia.tool.Access;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.LaunchRules;
-import com.terminalia.tool.Limit;
+import com.terminalia.tool.RecordingAccess;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolAccess;
 import com.terminalia.tool.ToolPath;
@@ -15,11 +13,7 @@ import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlClient;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
-import java.time.Instant;
-import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -30,23 +24,18 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
-import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
-import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Tools and permissions. Only the import writes them. */
+/** Tools and who may launch them. Only the import writes them. */
 public final class ToolStore {
   private static final Logger LOGGER = LogManager.getLogger(ToolStore.class);
-  private static final TypeReference<Map<String, Limit>> LIMITS = new TypeReference<>() {};
 
   /** A name that isn't known or is there twice, or an empty number, could have been a limit. */
   private static final JsonMapper STRICT =
@@ -75,13 +64,13 @@ public final class ToolStore {
 
   /**
    * All tools with their zone, and the system if they're in one: the parent is either. Not if any of them is retired,
-   * which an import never leaves so for a tool that isn't, but the database may have it.
+   * which an import never leaves so for a tool that isn't, but the database may have it. With the base of each variant.
    */
   private static final String TOOLS =
       "SELECT t.id AS tool_id, t.version, v.definition, parent.id AS parent_id, zone.name AS zone_name,"
           + " IF(parent.id = zone.id, NULL, parent.name) AS system_name, zone.recording_optional, NULL AS rule_kind,"
           + " NULL AS rule_scope, NULL AS rule_target, NULL AS rule_decision, s.id AS scope_id, zone.id AS zone_id,"
-          + " s.name AS tool_name, NULL AS roles_replace, NULL AS users_replace"
+          + " s.name AS tool_name, NULL AS roles_replace, NULL AS users_replace, t.variant_of"
           + CURRENT + " JOIN scopes s ON s.id = t.scope_id JOIN scopes parent ON parent.id = s.parent_id"
           + " JOIN scopes zone ON zone.id = COALESCE(parent.parent_id, parent.id)"
           + " WHERE s.retired = 0 AND parent.retired = 0 AND zone.retired = 0";
@@ -95,22 +84,24 @@ public final class ToolStore {
   private static final String RULES =
       // MySQL only combines text of the same character set
       " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, _ascii 'SCOPE' COLLATE ascii_bin, id, NULL,"
-          + " launch_all, NULL, NULL, NULL, roles_replace, users_replace FROM scopes"
+          + " launch_all, NULL, NULL, NULL, roles_replace, users_replace, NULL FROM scopes"
           + " WHERE launch_all IS NOT NULL OR roles_replace <> 0 OR users_replace <> 0"
           + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, _ascii 'ROLE' COLLATE ascii_bin, r.scope_id,"
-          + " r.role_id, r.decision, NULL, NULL, NULL, NULL, NULL FROM user_roles ur"
+          + " r.role_id, r.decision, NULL, NULL, NULL, NULL, NULL, NULL FROM user_roles ur"
           + " JOIN launch_role_rules r ON r.role_id = ur.role_id WHERE ur.user_id = ?"
           + " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, _ascii 'USER' COLLATE ascii_bin, scope_id,"
-          + " user_id, decision, NULL, NULL, NULL, NULL, NULL FROM launch_user_rules WHERE user_id = ?";
+          + " user_id, decision, NULL, NULL, NULL, NULL, NULL, NULL FROM launch_user_rules WHERE user_id = ?";
 
-  /** What a user's roles say of recordings, and all zones and systems, with whether all may replay their own there. */
-  private static final String RECORDING_RIGHTS =
-      "SELECT p.role_id, p.scope_id, p.own_recordings, p.others_recordings FROM user_roles ur"
-          + " JOIN role_permissions p ON p.role_id = ur.role_id WHERE ur.user_id = ?"
-          + " AND (p.own_recordings IS NOT NULL OR p.others_recordings IS NOT NULL)"
-          // MySQL only combines text of the same character set
-          + " UNION ALL SELECT NULL, id, IF(own_replay = 1, _ascii 'REPLAY' COLLATE ascii_bin, NULL), NULL FROM scopes"
-          + " WHERE kind IN ('ZONE', 'SYSTEM')";
+  /**
+   * The user's roles with their flags, in rows of {@link #RULES}' shape: in the same statement as the tools and the rules,
+   * so that the kind and the tools are of one configuration. A single statement reads one view of the database, also at
+   * READ COMMITTED, and two reads in a row, at that level, may not: an import in between could pair the launches before
+   * it with the kind after it.
+   */
+  private static final String KINDS =
+      " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, _ascii 'KIND' COLLATE ascii_bin, NULL, r.id, NULL,"
+          + " NULL, NULL, NULL, r.admin, r.reviewer, NULL FROM user_roles ur JOIN roles r ON r.id = ur.role_id"
+          + " WHERE ur.user_id = ?";
 
   private final Database database;
 
@@ -127,49 +118,41 @@ public final class ToolStore {
         .thenApply(rows -> access(rows, userId));
   }
 
+  /** With its base, if it's a variant: whether the variant can be used depends on it. */
   public CompletableFuture<Optional<ToolAccess>> permitted(String userId, String toolId) {
     return database
         .read(
             c ->
-                c.preparedQuery(TOOLS + " AND t.id = ?" + RULES).execute(Tuple.of(toolId, userId, userId)))
-        .thenApply(rows -> access(rows, userId).stream().findFirst());
+                c.preparedQuery(TOOLS + " AND (t.id = ? OR t.id = (SELECT variant_of FROM tools WHERE id = ?))" + RULES)
+                    .execute(Tuple.of(toolId, toolId, userId, userId)))
+        .thenApply(rows -> access(rows, userId).stream().filter(a -> a.tool().id().equals(toolId)).findFirst());
   }
 
-  /** Only for {@link Access#recordings}: it has nothing about launches. */
-  public CompletableFuture<Access> recordingAccess(String userId) {
+  /**
+   * Which recordings the user sees: of the tools they may launch now, as {@link #permitted} finds them, their own or
+   * everyone's, by their roles. In one read, so that a change in between can't mix the two.
+   */
+  public CompletableFuture<RecordingAccess> recordingAccess(String userId) {
     return database
-        .read(c -> c.preparedQuery(RECORDING_RIGHTS).execute(Tuple.of(userId)))
-        .thenApply(
-            rows -> {
-              Access access = new Access();
-              for (Row row : rows) {
-                String role = row.getString(0);
-                String scope = row.getString(1);
-                if (role == null) {
-                  access.addPlace(scope);
-                  if (row.getString(2) != null) {
-                    access.setOwnReplay(scope);
-                  }
-                } else {
-                  access.setRecordings(
-                      role, scope, level(role, scope, row.getString(2)), level(role, scope, row.getString(3)));
-                }
-              }
-              return access;
-            });
+        .read(c -> c.preparedQuery(TOOLS + RULES + KINDS).execute(Tuple.of(userId, userId, userId)))
+        .thenApply(rows -> {
+          List<RecordingAccess.Role> own = new ArrayList<>();
+          for (Row row : rows) {
+            if (KIND.equals(row.getString(7))) {
+              own.add(new RecordingAccess.Role(
+                  Objects.requireNonNull(row.getString(9)), flag(row.getInteger(14)), reviewer(row.getInteger(15))));
+            }
+          }
+          List<String> launchable = access(rows, userId).stream().map(a -> a.tool().id()).toList();
+          return RecordingAccess.of(userId, own, launchable);
+        });
   }
 
-  /** Null if it's inherited. Like {@link #launch}, what can't be understood allows nothing. */
-  static Access.@Nullable Level level(String role, String scope, @Nullable String level) {
-    if (level == null) {
-      return null;
-    }
-    try {
-      return Access.Level.valueOf(level);
-    } catch (IllegalArgumentException e) {
-      LOGGER.error("Role {} gives no access to recordings of {}, as its setting isn't valid", role, scope);
-      return Access.Level.NONE;
-    }
+  private static final String KIND = "KIND";
+
+  /** Only 1: a damaged flag makes nobody a reviewer, as {@link Snapshot.Role#reviewer} reads it too. */
+  static boolean reviewer(@Nullable Integer stored) {
+    return stored != null && stored == 1;
   }
 
   private static List<ToolAccess> access(RowSet<Row> rows, String userId) {
@@ -179,19 +162,30 @@ public final class ToolStore {
       String kind = row.getString(7);
       if (kind == null) {
         tools.add(row);
-      } else {
+      } else if (!kind.equals(KIND)) {
         ruleRows.add(new RuleRow(kind, row.getString(8), row.getString(9), row.getString(10), row.getInteger(14),
             row.getInteger(15)));
       }
     }
     LaunchRules rules = rules(ruleRows);
     Set<String> roles = roles(ruleRows);
-    return tools.stream()
-        // The others needn't be read any further
-        .filter(row -> allowed(rules, row, userId, roles))
-        .map(ToolStore::usable)
-        .flatMap(Optional::stream)
-        .toList();
+    Map<String, @Nullable String> variantOf = new HashMap<>();
+    tools.forEach(row -> variantOf.put(row.getString(0), row.getString(16)));
+    List<Row> allowed = tools.stream().filter(row -> allowed(rules, row, userId, roles)).toList();
+    // The others needn't be read any further, but for the bases of variants: whether they may launch those or not
+    Set<String> needed = new HashSet<>();
+    allowed.forEach(row -> {
+      needed.add(row.getString(0));
+      if (row.getString(16) != null) {
+        needed.add(row.getString(16));
+      }
+    });
+    Map<String, ToolAccess> alone = new HashMap<>();
+    tools.stream()
+        .filter(row -> needed.contains(row.getString(0)))
+        .forEach(row -> usable(row).ifPresent(access -> alone.put(row.getString(0), access)));
+    Map<String, ToolAccess> usable = Launchability.asStored(alone, variantOf::get, true);
+    return allowed.stream().map(row -> usable.get(row.getString(0))).filter(Objects::nonNull).toList();
   }
 
   /**
@@ -278,85 +272,30 @@ public final class ToolStore {
 
   /** Empty also if its definition can't be read, or lacks something: the other tools can still be used. */
   private static Optional<ToolAccess> usable(Row row) {
-    try {
-      return access(row);
-    } catch (RuntimeException e) {
-      // Only its kind, as the message could have values in it
-      LOGGER.error(
-          "Tool {} can't be used until it's corrected and imported again: its definition isn't valid ({})",
-          row.getString(0), e.getClass().getSimpleName());
-      return Optional.empty();
-    }
-  }
-
-  /** Empty if nobody can run it: the rules allowed it to the user. */
-  private static Optional<ToolAccess> access(Row row) {
-    Tool tool = tool(row.getString(2));
-    String id = row.getString(0);
-    // Otherwise the settings found for one id would be looked up by another, and an exception could be missed
-    if (!id.equals(tool.id()) || !row.getString(11).equals(ToolPath.toolId(id))
-        || !ToolPath.isIn(row.getString(3), row.getString(12))) {
-      LOGGER.error("Tool {} can't be used until it's corrected and imported again: its ids don't agree", id);
-      return Optional.empty();
-    }
-    boolean recordingOptional = row.getBoolean(6);
-    // Checked before anything can use the tool: not even an error message may have a value from such a one
-    List<String> problems = ToolAccess.problems(tool, recordingOptional);
-    if (!problems.isEmpty()) {
-      LOGGER.error("Tool {} can't be used until it's corrected and imported again: {}", tool.id(), problems);
-      return Optional.empty();
-    }
-    ToolPath path = ToolPath.of(row.getString(3), row.getString(4), row.getString(5));
-    return Optional.of(launchable(tool, row.getLong(1), path, recordingOptional));
+    String parent = row.getString(3);
+    return Launchability.usable(
+        row.getString(0), row.getLong(1), row.getString(2), row.getString(11), parent, row.getString(12),
+        row.getString(4), row.getString(5), row.getBoolean(6), true);
   }
 
   /**
-   * What a user the rules allow may do with the tool. Unlimited: no role narrows it; a variant's own limits do, which
+   * What a user the rules allow may do with the tool. Only a variant's limits narrow it, which
    * {@link com.terminalia.tool.CommandResolver} checks on every launch, whatever the browser sent.
    */
   static ToolAccess launchable(Tool tool, long version, ToolPath path, boolean recordingOptional) {
-    return new ToolAccess(tool, version, path, recordingOptional, List.of(Map.of()));
+    return new ToolAccess(tool, version, path, recordingOptional);
   }
 
-  /**
-   * A role's launch setting of version 8, for the migration: null if it's inherited. What can't be understood allows
-   * nothing, rather than what would be inherited.
-   */
-  static Access.@Nullable Launch launch(
-      String role, String scope, @Nullable String launch, @Nullable String limits) {
-    if (launch == null && limits == null) {
-      return null;
-    }
-    if ("ALLOW".equals(launch)) {
-      try {
-        return limits == null ? Access.Launch.ALLOW : new Access.Launch(true, limits(limits));
-      } catch (JacksonException | IllegalArgumentException e) {
-        // Without the reason, which could have values in it
-        LOGGER.error("Role {} allows nothing on {}, as its limits can't be read", role, scope);
-      }
-    } else if (!"NONE".equals(launch)) {
-      LOGGER.error("Role {} allows nothing on {}, as its launch setting isn't valid", role, scope);
-    }
-    return Access.Launch.NONE;
-  }
-
-  /** Fails if they aren't just as the import writes them. */
-  static Map<String, Limit> limits(String json) {
-    Map<String, Limit> limits = STRICT.readValue(json, LIMITS);
-    if (limits == null
-        || limits.values().stream()
-            .anyMatch(l -> l == null || (l.values() != null && l.values().stream().anyMatch(Objects::isNull)))) {
-      throw new IllegalArgumentException("null");
-    }
-    return limits;
-  }
-
-  /** From the database, where earlier versions may have stored it: what's new since then is missing, and off. */
+  /** Fails for anything that isn't a tool, also for JSON null, which would read as no tool at all. */
   public static Tool tool(String definition) {
-    return Json.MAPPER
+    Tool tool = Json.MAPPER
         .readerFor(Tool.class)
         .without(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
         .readValue(definition);
+    if (tool == null) {
+      throw new IllegalArgumentException("The definition is null");
+    }
+    return tool;
   }
 
   /**
@@ -369,7 +308,7 @@ public final class ToolStore {
   static Tool strictTool(String definition) {
     Tool tool =
         STRICT.readerFor(Tool.class).without(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES).readValue(definition);
-    if (!isAsWritten(EXACT.readTree(definition), EXACT.readTree(Json.write(tool)))) {
+    if (tool == null || !isAsWritten(EXACT.readTree(definition), EXACT.readTree(Json.write(tool)))) {
       throw new IllegalArgumentException("Not as it would be written");
     }
     return tool;
@@ -455,10 +394,11 @@ public final class ToolStore {
    * once it's done. Only for a database that has the tables: see {@link ImportPlan#ofEmpty}.
    *
    * @param exposure of the report: -1 if it isn't counted, as there's nothing to do
+   * @param exposedPeople the certificate identities of those who newly see one of those recordings
    */
-  public record Preview(ImportPlan plan, int exposure) {
+  public record Preview(ImportPlan plan, int exposure, List<String> exposedPeople) {
     public String report() {
-      return plan.report(exposure);
+      return plan.report(exposure, exposedPeople);
     }
   }
 
@@ -487,17 +427,18 @@ public final class ToolStore {
                     .compose(
                         before -> {
                           ImportPlan plan = ImportPlan.of(first, before, file, null);
-                          Future<Integer> exposure =
+                          Future<TerminalStore.Exposed> exposure =
                               plan.verdict() == ImportPlan.Verdict.CURRENT
-                                  ? Future.succeededFuture(-1)
-                                  : TerminalStore.count(db, plan.exposure());
+                                  ? Future.succeededFuture(TerminalStore.Exposed.NOT_COUNTED)
+                                  : TerminalStore.exposed(db, plan.exposedGroups());
                           return exposure.compose(
                               counted ->
                                   Configuration.read(db)
                                       .compose(
                                           last ->
                                               last.equals(first)
-                                                  ? Future.succeededFuture(new Preview(plan, counted))
+                                                  ? Future.succeededFuture(new Preview(
+                                                      plan, counted.recordings(), counted.identities(plan.after())))
                                                   : Future.failedFuture(new ChangedException())));
                         }));
   }
@@ -570,18 +511,20 @@ public final class ToolStore {
       if (plan.verdict() == ImportPlan.Verdict.CURRENT) {
         return Future.succeededFuture(new Imported(current.revision(), null, null));
       }
-      return TerminalStore.count(db, plan.exposure())
+      return TerminalStore.exposed(db, plan.exposedGroups())
           .compose(
-              exposure ->
+              exposed ->
                   write(plan.before(), plan.after())
                       .compose(
                           x -> Configuration.commit(db, current, Configuration.Source.IMPORT, null, plan.changes()))
-                      .map(revision -> new Imported(revision, plan.summary(), plan.report(exposure))));
+                      .map(revision -> new Imported(
+                          revision, plan.summary(),
+                          plan.report(exposed.recordings(), exposed.identities(plan.after())))));
     }
 
-    /** Only what's different, but for roles, memberships, permissions and rules: they're few, and refer to each other. */
+    /** Only what's different, but for roles, memberships and rules: they're few, and refer to each other. */
     private Future<Void> write(Snapshot before, Snapshot after) {
-      return SnapshotWrite.write(db, before, after, SnapshotWrite.Permissions.REPLACED);
+      return SnapshotWrite.write(db, before, after);
     }
   }
 }

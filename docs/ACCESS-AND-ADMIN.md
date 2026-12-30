@@ -2,6 +2,8 @@
 
 **Agreed design.** Simple by default. Sophisticated if and when needed. See [DESIGN.md](DESIGN.md) for current behavior and the [implementation roadmap](ACCESS-ROADMAP.md) for delivery order and acceptance checks.
 
+**Partly superseded in 4.8.** The [permission model](PERMISSION-RULES.md) replaced how launch and recording rights work: launch rules on zones, systems and tools instead of a role's settings and exceptions; variants instead of a role's parameter limits; and recordings that follow launch, with a role's `reviewer` flag, instead of own and others' levels, the zone's own-replay setting and explicit launch permission. Where this document says otherwise, about the Roles grid, `role_permissions`, limits on grants or own replay, DESIGN.md describes what is built. Configuration files have one format, `format: 3`, and the database one schema, version 11, with no upgrade. The rest, recording deletion, administration, deployment and the acceptance cases' intent, still holds.
+
 Start with one row on the Roles screen.
 
 | Role | Zone | Launch |
@@ -50,7 +52,7 @@ Creating a recording and removing it after a failed launch both require verified
 | Storage | What to keep |
 | --- | --- |
 | `scopes` | Stable ID, kind (zone, system or tool), parent, name and retired status. Use stable IDs in YAML too. |
-| `role_permissions` | One row per role and scope. One nullable column per setting. SQL `NULL` means Inherit. Limits belong only to tool grants. |
+| `launch_role_rules`, `launch_user_rules` | Since 4.8, instead of `role_permissions`: one row per scope and role, or user, with Allow or Deny. A scope's rule for all and its replace modes are columns of `scopes`. A variant's limits are in its definition, and `tools.variant_of` names its base. |
 | `terminals` | Owner, tool ID and version, one launch parent ID (system or zone), display names and effective recording requirement at launch. |
 | `tool_versions` | Every definition a tool has had, by tool ID and version. Rows are only added. A tool points to its current version and a terminal to the one it launched with. |
 | `configuration` | One row: the current revision, and whether the browser has ever changed anything. Every configuration change locks and updates it. |

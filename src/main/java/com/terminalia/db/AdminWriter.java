@@ -59,13 +59,8 @@ public final class AdminWriter {
       return false;
     }
 
-    /**
-     * If it removes a role, what that takes away.
-     *
-     * @param launchPaths each tool and where it was launched, as in its recordings, as {@link TerminalStore#launchPaths}
-     */
-    default RoleView.@Nullable Removal removal(
-        Snapshot before, Snapshot after, @Nullable String configuredAdmin, Set<List<String>> launchPaths) {
+    /** If it removes a role, what that takes away. */
+    default RoleView.@Nullable Removal removal(Snapshot before, Snapshot after, @Nullable String configuredAdmin) {
       return null;
     }
   }
@@ -110,16 +105,18 @@ public final class AdminWriter {
    * @param you the identity of the one saving, as these lists have it
    * @param removal what removing a role takes away, if the change does
    * @param launches who may launch a tool they couldn't before, or the other way round: shown, not confirmed
+   * @param exposedPeople identities of everyone who newly sees one of the {@link #exposure} recordings: all of them, also
+   *     when many see the same one, which counts once
    */
   public record Impact(
       List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled, int runningTerminals,
       int exposure, List<String> gainedManage, List<String> lostManage, String you, RoleView.@Nullable Removal removal,
-      List<EffectiveAccess.PersonLaunches> launches) {
+      List<EffectiveAccess.PersonLaunches> launches, List<String> exposedPeople) {
     public Impact(
         List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled,
         int runningTerminals, int exposure) {
       this(newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, List.of(), List.of(), "", null,
-          List.of());
+          List.of(), List.of());
     }
 
     public List<Confirmation> needs() {
@@ -389,19 +386,14 @@ public final class AdminWriter {
     List<String> lost = without(adminsBefore, adminsAfter);
     Set<String> manageBefore = managers(was);
     Set<String> manageAfter = managers(is);
-    // Recordings stay where they were launched, also of a tool that has moved since: a removal compares each of those
-    Future<Set<List<String>>> launchPaths =
-        edit.removesRole() ? TerminalStore.launchPaths(db) : Future.succeededFuture(Set.of());
-    return launchPaths.compose(
-        paths -> {
-          RoleView.Removal removal = edit.removal(before, after, configuredAdmin, paths);
-          return TerminalStore.running(
+    RoleView.Removal removal = edit.removal(before, after, configuredAdmin);
+    return TerminalStore.running(
                   db, disabled.stream().map(EffectiveAccess.Person::id).collect(Collectors.toSet()))
               .compose(
                   running ->
-                      TerminalStore.count(db, Exposure.conditions(before, after, configuredAdmin))
+                      TerminalStore.exposed(db, Exposure.groups(before, after, configuredAdmin))
                           .map(
-                              exposure ->
+                              exposed ->
                                   new Planned(
                                       current, before, after, changes,
                                       new Preview(
@@ -409,10 +401,10 @@ public final class AdminWriter {
                                           new Impact(
                                               without(adminsAfter, adminsBefore), lost, lost.contains(own),
                                               disabled.stream().map(EffectiveAccess.Person::certIdentity).sorted().toList(),
-                                              running, exposure, without(manageAfter, manageBefore),
+                                              running, exposed.recordings(), without(manageAfter, manageBefore),
                                               without(manageBefore, manageAfter), own, removal,
-                                              EffectiveAccess.changes(before, after, configuredAdmin))))));
-        });
+                                              EffectiveAccess.changes(before, after, configuredAdmin),
+                                              exposed.identities(after))))));
   }
 
   /** As the gateway has it: may sign in, and is an admin. */

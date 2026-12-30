@@ -56,8 +56,7 @@ public final class Configuration {
    */
   public record State(Revision revision, boolean adminEdited) {}
 
-  /** UPGRADE is the revision the upgrade to version 9 writes, with what it changed. */
-  public enum Source { IMPORT, ADMIN, UPGRADE }
+  public enum Source { IMPORT, ADMIN }
 
   /**
    * Something that can change.
@@ -88,36 +87,14 @@ public final class Configuration {
    */
   public record Change(Item item, String details) {}
 
-  /**
-   * Waits until no other transaction changes the configuration, and keeps others waiting until this one ends. Then fails
-   * unless the tables are still of this version: an upgrade marks them while it holds this lock, so what checked the
-   * version before it began doesn't write what it no longer understands.
-   */
+  /** Waits until no other transaction changes the configuration, and keeps others waiting until this one ends. */
   public static Future<State> lock(SqlClient db) {
-    return state(db, "FOR UPDATE")
-        .compose(
-            state ->
-                db.query("SELECT version FROM schema_version").execute()
-                    .compose(
-                        rows -> {
-                          Integer version = rows.size() == 1 ? rows.iterator().next().getInteger(0) : null;
-                          return version != null && version == Database.SCHEMA_VERSION
-                              ? Future.succeededFuture(state)
-                              : Future.failedFuture(
-                                  new IllegalStateException(
-                                      "The tables are of version " + version + " now, not " + Database.SCHEMA_VERSION
-                                          + ": an upgrade has begun. Nothing was changed"));
-                        }));
+    return state(db, "FOR UPDATE");
   }
 
   /** Keeps others from changing it until this transaction ends, without waiting for those that only read it. */
   static Future<State> share(SqlClient db) {
     return state(db, "LOCK IN SHARE MODE");
-  }
-
-  /** Only for the upgrade, which locks it while the tables aren't of this version. */
-  static Future<State> lockForUpgrade(SqlClient db) {
-    return state(db, "FOR UPDATE");
   }
 
   /**

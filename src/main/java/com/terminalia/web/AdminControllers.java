@@ -9,6 +9,7 @@ import com.terminalia.api.model.Confirmed;
 import com.terminalia.api.model.Impact;
 import com.terminalia.api.model.LastChange;
 import com.terminalia.api.model.PersonChange;
+import com.terminalia.api.model.RecordingKind;
 import com.terminalia.api.model.RoleChoice;
 import com.terminalia.db.AdminWriter;
 import com.terminalia.db.Audit;
@@ -23,7 +24,6 @@ import com.terminalia.api.model.LaunchDecision;
 import com.terminalia.api.model.LaunchTier;
 import com.terminalia.api.model.PersonLaunchChanges;
 import com.terminalia.api.model.VariantOf;
-import com.terminalia.api.model.LostRecordings;
 import com.terminalia.api.model.MemberLoss;
 import com.terminalia.api.model.RoleChange;
 import com.terminalia.api.model.RoleDetails;
@@ -43,17 +43,12 @@ import com.terminalia.api.model.PeopleList;
 import com.terminalia.api.model.Person;
 import com.terminalia.api.model.PersonAccess;
 import com.terminalia.api.model.Place;
-import com.terminalia.api.model.RecordingAccess;
-import com.terminalia.api.model.RecordingLevel;
-import com.terminalia.api.model.RecordingSource;
 import com.terminalia.api.model.RecoveryAdmin;
 import com.terminalia.api.model.Scope;
 import com.terminalia.api.model.ScopeKind;
-import com.terminalia.api.model.ToolRecordingSetting;
 import com.terminalia.db.EffectiveAccess;
 import com.terminalia.db.People;
 import com.terminalia.security.AppUser;
-import com.terminalia.tool.Access;
 import com.terminalia.tool.ToolPath;
 import java.math.BigDecimal;
 import java.util.List;
@@ -207,13 +202,14 @@ public class AdminControllers implements AdminApi {
       throw ApiException.invalidParameters(
           List.of(new ApiException.Field("id", "can't be changed: add a role with the new one instead")));
     }
-    return RoleEdit.change(roleId, change.getDescription(), change.getManageTerminals(), change.getAdmin());
+    return RoleEdit.change(
+        roleId, change.getDescription(), change.getManageTerminals(), change.getAdmin(), change.getReviewer());
   }
 
   private static RoleEdit roleAdd(RoleChange change) {
     return RoleEdit.add(
         Objects.requireNonNullElse(change.getId(), ""), change.getDescription(), change.getManageTerminals(),
-        change.getAdmin());
+        change.getAdmin(), change.getReviewer());
   }
 
   /** Who may save is checked first, before anything of the change: {@code edit} may refuse it as invalid. */
@@ -330,7 +326,8 @@ public class AdminControllers implements AdminApi {
     Impact impact =
         new Impact(
             i.needs().stream().map(n -> Impact.NeedsEnum.fromValue(n.name())).toList(), i.newAdmins(), i.lostAdmins(),
-            i.ownAdminLost(), i.disabled(), i.runningTerminals(), i.exposure(), i.exposureCapped(), i.gainedManage(),
+            i.ownAdminLost(), i.disabled(), i.runningTerminals(), i.exposure(), i.exposureCapped(), i.exposedPeople(),
+            i.gainedManage(),
             i.lostManage(),
             i.launches().stream()
                 .map(l -> new PersonLaunchChanges(
@@ -355,21 +352,16 @@ public class AdminControllers implements AdminApi {
   }
 
   private static RoleSetting setting(RoleView.Setting s) {
-    RoleSetting setting = new RoleSetting(scope(s.scope()), s.retired());
-    if (s.launch() != null) {
-      setting.setLaunch(LaunchDecision.fromValue(s.launch().name()));
-    }
-    setting.setOwn(s.own() == null ? null : level(s.own()));
-    setting.setOthers(s.others() == null ? null : level(s.others()));
+    RoleSetting setting =
+        new RoleSetting(scope(s.scope()), s.retired(), LaunchDecision.fromValue(s.launch().name()));
     setting.setProblem(s.problem());
     return setting;
   }
 
   private static MemberLoss loss(RoleView.Loss l) {
     return new MemberLoss(
-        member(l.member()), l.otherRoles(), l.admin(), l.manageTerminals(),
-        l.launches().stream().map(AdminControllers::change).toList(),
-        l.recordings().stream().map(AdminControllers::lostRecordings).toList());
+        member(l.member()), l.otherRoles(), l.admin(), l.manageTerminals(), kind(l.kindBefore()), kind(l.kindAfter()),
+        l.launches().stream().map(AdminControllers::change).toList());
   }
 
   private static LaunchChange change(EffectiveAccess.LaunchChange c) {
@@ -380,18 +372,6 @@ public class AdminControllers implements AdminApi {
             c.sources().stream().map(AdminControllers::source).toList());
     change.setSystem(system(c.path()));
     return change;
-  }
-
-  private static LostRecordings lostRecordings(RoleView.LostRecordings r) {
-    LostRecordings lost =
-        new LostRecordings(
-            scope(r.scope()), level(r.ownBefore()), level(r.ownAfter()), level(r.othersBefore()),
-            level(r.othersAfter()));
-    if (r.path() != null) {
-      lost.setZone(new Place(r.path().zone(), r.path().zoneName()));
-      lost.setSystem(system(r.path()));
-    }
-    return lost;
   }
 
   private static AdminSaved saved(AdminWriter.Saved s) {
@@ -433,7 +413,8 @@ public class AdminControllers implements AdminApi {
   private static RoleDetails role(RoleView.Role r) {
     RoleDetails role =
         new RoleDetails(
-            r.id(), r.admin(), r.manageTerminals(), r.members().stream().map(AdminControllers::member).toList(),
+            r.id(), r.admin(), r.reviewer(), kind(r.kind()), r.manageTerminals(),
+            r.members().stream().map(AdminControllers::member).toList(),
             r.settings().stream().map(AdminControllers::setting).toList());
     role.setDescription(r.description());
     return role;
@@ -456,8 +437,7 @@ public class AdminControllers implements AdminApi {
     PersonAccess result =
         new PersonAccess(
             details.revision().toString(), person(access.person()),
-            access.launches().stream().map(AdminControllers::launch).toList(),
-            access.recordings().stream().map(AdminControllers::recordings).toList());
+            access.launches().stream().map(AdminControllers::launch).toList());
     People.LastChange last = details.lastChange();
     if (last != null) {
       LastChange change =
@@ -471,7 +451,7 @@ public class AdminControllers implements AdminApi {
   }
 
   private static RoleChoice role(People.RoleChoice r) {
-    RoleChoice role = new RoleChoice(r.id(), r.admin(), r.manageTerminals());
+    RoleChoice role = new RoleChoice(r.id(), r.admin(), r.reviewer(), r.manageTerminals());
     role.setDescription(r.description());
     return role;
   }
@@ -479,7 +459,7 @@ public class AdminControllers implements AdminApi {
   private static Person person(EffectiveAccess.Person p) {
     return new Person(
         p.id(), p.certIdentity(), p.displayName(), p.enabled(), p.signsIn(), p.roles(), p.admin(), p.recoveryAdmin(),
-        p.adminRoles(), p.manageTerminals(), p.manageRoles());
+        p.adminRoles(), kind(p.kind()), p.kindRoles(), p.manageTerminals(), p.manageRoles());
   }
 
   private static Scope scope(EffectiveAccess.Scope s) {
@@ -487,10 +467,6 @@ public class AdminControllers implements AdminApi {
     scope.setZone(s.zone());
     scope.setSystem(s.system());
     return scope;
-  }
-
-  private static @Nullable Scope scopeOrNull(EffectiveAccess.@Nullable Scope s) {
-    return s == null ? null : scope(s);
   }
 
   private static LaunchAccess launch(EffectiveAccess.Launch l) {
@@ -539,35 +515,8 @@ public class AdminControllers implements AdminApi {
     return number == null ? null : number.toPlainString();
   }
 
-  private static RecordingAccess recordings(EffectiveAccess.Recordings r) {
-    RecordingAccess access =
-        new RecordingAccess(
-            scope(r.scope()), level(r.own()), level(r.others()), r.ownSources().stream().map(AdminControllers::source).toList(),
-            r.othersSources().stream().map(AdminControllers::source).toList(),
-            r.settings().stream().map(AdminControllers::setting).toList());
-    if (r.path() != null) {
-      access.setZone(new Place(r.path().zone(), r.path().zoneName()));
-      access.setSystem(system(r.path()));
-    }
-    return access;
-  }
-
-  private static RecordingSource source(EffectiveAccess.RecordingSource s) {
-    RecordingSource source = new RecordingSource(scope(s.scope()), level(s.level()));
-    source.setRole(s.role());
-    source.setOverrides(scopeOrNull(s.overrides()));
-    return source;
-  }
-
-  private static ToolRecordingSetting setting(EffectiveAccess.ToolSetting s) {
-    ToolRecordingSetting setting = new ToolRecordingSetting(s.role());
-    setting.setOwn(s.own() == null ? null : level(s.own()));
-    setting.setOthers(s.others() == null ? null : level(s.others()));
-    return setting;
-  }
-
-  private static RecordingLevel level(Access.Level level) {
-    return RecordingLevel.fromValue(level.name());
+  private static RecordingKind kind(com.terminalia.tool.RecordingAccess.Kind kind) {
+    return RecordingKind.fromValue(kind.name());
   }
 
   /** For tests: what's sent for these people. */

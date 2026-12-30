@@ -79,7 +79,7 @@ final class ImportCommand {
       schema = database.inspect().join();
       preview =
           schema == Database.Schema.EMPTY
-              ? new ToolStore.Preview(ImportPlan.ofEmpty(withAdmin), 0)
+              ? new ToolStore.Preview(ImportPlan.ofEmpty(withAdmin), 0, List.of())
               : new ToolStore(database).preview(withAdmin).join();
     } catch (CompletionException e) {
       err.println("Nothing can be previewed: " + e.getCause());

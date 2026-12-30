@@ -9,7 +9,6 @@ import com.terminalia.web.ApiException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,9 +24,7 @@ class ToolsTest {
 
   private static final String FILE =
       """
-      roles:
-        support: { access: [{ tool: t, launch: allow, limits: { service: [billing], lines: { max: 20 } } }] }
-        dba: { access: [{ tool: t, launch: allow, limits: { service: [orders] } }] }
+      format: 3
       tools:
         - id: t
           runAs: nobody
@@ -38,26 +35,37 @@ class ToolsTest {
             service: { type: enum, values: [billing, orders, auth] }
             text: { type: string, pattern: "[^;]*", default: "" }
             secret: { type: string, sensitive: true }
+        - { id: t-billing, variantOf: t, limits: { service: [billing], lines: { max: 20 } } }
       """;
 
+  /** As the gateway has a tool its rules let the user launch: only a variant's own limits narrow it. */
+  private static ToolAccess access(String yaml, int tool) {
+    return new ToolAccess(ImportFile.parse(yaml).tools().get(tool), 1, PATH, true);
+  }
+
   private static ToolAccess access(String yaml) {
-    ImportFile file = ImportFile.parse(yaml);
-    List<Map<String, Limit>> limits = new ArrayList<>();
-    file.permissions().forEach(p -> limits.add(p.launch().limits() == null ? Map.of() : p.launch().limits()));
-    return new ToolAccess(file.tools().get(0), 1, PATH, true, limits);
+    return access(yaml, 0);
   }
 
   private static CommandResolver.Resolved resolve(Object... params) throws IOException {
+    return resolveTool(0, params);
+  }
+
+  private static CommandResolver.Resolved resolveTool(int tool, Object... params) throws IOException {
     Map<String, Object> given = new HashMap<>();
     for (int i = 0; i < params.length; i += 2) {
       given.put((String) params[i], params[i + 1]);
     }
     given.putIfAbsent("secret", "open-sesame");
-    return CommandResolver.resolve(access(FILE), given, new Secrets(null));
+    return CommandResolver.resolve(access(FILE, tool), given, new Secrets(null));
   }
 
   private static ApiException refused(Object... params) {
     return assertThrows(ApiException.class, () -> resolve(params));
+  }
+
+  private static ApiException refusedByTheVariant(Object... params) {
+    return assertThrows(ApiException.class, () -> resolveTool(1, params));
   }
 
   @Test
@@ -73,7 +81,7 @@ class ToolsTest {
     ToolAccess access =
         access(
             """
-            roles: { r: { access: [{ tool: t, launch: allow }] } }
+            format: 3
             tools:
               - id: t
                 runAs: nobody
@@ -146,18 +154,19 @@ class ToolsTest {
   }
 
   @Test
-  void oneOfThePermissionsMustAllowTheWholeLaunch() throws IOException {
-    assertEquals("20", resolve("service", "billing", "lines", 20).args().get(1));
-    assertEquals("100", resolve("service", "orders", "lines", 100).args().get(1));
-    // Each limit is met by one of the roles, but both by neither
-    assertEquals(403, refused("service", "billing", "lines", 21).status().value());
-    assertEquals(403, refused("service", "auth").status().value());
+  void aVariantsLimitsMustAllowTheWholeLaunch() throws IOException {
+    assertEquals("20", resolveTool(1, "service", "billing", "lines", 20).args().get(1));
+    // Each limit on its own isn't enough
+    assertEquals(403, refusedByTheVariant("service", "billing", "lines", 21).status().value());
+    assertEquals(403, refusedByTheVariant("service", "orders", "lines", 20).status().value());
+    // Its base isn't limited
+    assertEquals("100", resolve("service", "auth", "lines", 100).args().get(1));
   }
 
   @Test
   void readsTheExamples() throws Exception {
     ImportFile file = ImportFile.parse(Files.readString(Path.of("examples/tools.yaml")));
-    assertEquals(7, file.tools().size());
+    assertEquals(9, file.tools().size());
     assertEquals("dbread", file.tools().get(2).runAs());
     assertEquals("system:databases/reporting", file.paths().get("db-console").parentId());
     assertEquals("zone:general", file.paths().get("python").parentId());
@@ -173,7 +182,8 @@ class ToolsTest {
         "max: 100,=>maks: 100,",
         ", default: 10 }=>, default: 1000 }",
         "[billing]=>[billling]",
-        "dba: {=>dba2: { access: [{ tool: nobody, launch: allow }] }\n  dba: {",
+        "variantOf: t,=>variantOf: nobody,",
+        "lines: { max: 20 }=>lines: { min: 200 }",
         "text: { type: string, pattern: \"[^;]*\", default=>text: { type: string, required: false, description",
         "runAs: nobody=>runAs: nobody\n    host: example.com",
       })
@@ -186,6 +196,7 @@ class ToolsTest {
 
   private static final String ZONES =
       """
+      format: 3
       zones:
         a: { name: Service A, recordingOptional: true, systems: { files: { name: Files }, plain: } }
         b: { systems: { files: { name: Files } } }
@@ -256,6 +267,6 @@ class ToolsTest {
   }
 
   private static String container(String image) {
-    return "tools: [{ id: c, backend: podman, runAs: nobody, container: { image: '" + image + "' } }]";
+    return "format: 3\ntools: [{ id: c, backend: podman, runAs: nobody, container: { image: '" + image + "' } }]";
   }
 }

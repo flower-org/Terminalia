@@ -11,30 +11,19 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Writes what's changed from one snapshot to the next, in the tables of version 9: for an import, and for the upgrade's
- * data stage. Only after {@link Configuration#lock}, in the same transaction.
+ * Writes what's changed from one snapshot to the next: for an import, or an admin's change. Roles, memberships and launch
+ * rules are written again, as they're few and refer to each other. Only after {@link Configuration#lock}, in the same
+ * transaction.
  */
 final class SnapshotWrite {
   /** Parents before what's in them. */
   private static final List<String> KINDS = List.of("ZONE", "SYSTEM", "TOOL");
-
-  /** How the rows of role_permissions are written. */
-  enum Permissions {
-    /** All again: they're few, and refer to roles, which are written again as well. */
-    REPLACED,
-    /**
-     * Only added to or changed, by their recording settings: the upgrade's data stage keeps the launch settings of
-     * version 8 in the rows it finds, for the validation that follows. Roles and users aren't written then.
-     */
-    KEPT
-  }
 
   private final SqlClient db;
 
@@ -42,8 +31,8 @@ final class SnapshotWrite {
     this.db = db;
   }
 
-  static Future<Void> write(SqlClient db, Snapshot before, Snapshot after, Permissions permissions) {
-    return new SnapshotWrite(db).write(before, after, permissions);
+  static Future<Void> write(SqlClient db, Snapshot before, Snapshot after) {
+    return new SnapshotWrite(db).write(before, after);
   }
 
   private Future<RowSet<Row>> run(String sql, @Nullable Object... values) {
@@ -58,7 +47,7 @@ final class SnapshotWrite {
     return done;
   }
 
-  private Future<Void> write(Snapshot before, Snapshot after, Permissions mode) {
+  private Future<Void> write(Snapshot before, Snapshot after) {
     List<Snapshot.Scope> scopes =
         after.scopes().values().stream()
             .filter(scope -> !scope.equals(before.scopes().get(scope.id())))
@@ -69,27 +58,20 @@ final class SnapshotWrite {
         after.tools().values().stream()
             .sorted(Comparator.comparing((Snapshot.StoredTool tool) -> after.variants().containsKey(tool.id())))
             .toList();
-    Future<Void> done = run("DELETE FROM launch_role_rules").compose(x -> run("DELETE FROM launch_user_rules")).mapEmpty();
-    if (mode == Permissions.REPLACED) {
-      done =
-          done.compose(x -> run("DELETE FROM role_permissions"))
-              .compose(x -> run("DELETE FROM user_roles"))
-              .compose(x -> run("DELETE FROM roles"))
-              .compose(x -> each(after.roles().values(), r -> run(
-                  "INSERT INTO roles (id, description, manage_terminals, admin) VALUES (?, ?, ?, ?)",
-                  r.id(), r.description(), r.manageTerminals(), r.admin())))
-              .compose(x -> each(after.users().values(), user -> user(before.users().get(user.certIdentity()), user)));
-    }
-    return done
+    return run("DELETE FROM launch_role_rules")
+        .compose(x -> run("DELETE FROM launch_user_rules"))
+        .compose(x -> run("DELETE FROM user_roles"))
+        .compose(x -> run("DELETE FROM roles"))
+        .compose(x -> each(after.roles().values(), r -> run(
+            "INSERT INTO roles (id, description, manage_terminals, admin, reviewer) VALUES (?, ?, ?, ?, ?)",
+            r.id(), r.description(), r.manageTerminals(), r.admin(), r.reviewer())))
+        .compose(x -> each(after.users().values(), user -> user(before.users().get(user.certIdentity()), user)))
         .compose(x -> each(scopes, s -> run(
-            "INSERT INTO scopes (id, kind, parent_id, name, recording_optional, own_replay, retired)"
-                + " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO scopes (id, kind, parent_id, name, recording_optional, retired) VALUES (?, ?, ?, ?, ?, ?)"
                 + " ON DUPLICATE KEY UPDATE kind = VALUES(kind), parent_id = VALUES(parent_id), name = VALUES(name),"
-                + " recording_optional = VALUES(recording_optional), own_replay = VALUES(own_replay),"
-                + " retired = VALUES(retired)",
-            s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional(), s.ownReplay(), s.retired())))
+                + " recording_optional = VALUES(recording_optional), retired = VALUES(retired)",
+            s.id(), s.kind(), s.parent(), s.name(), s.recordingOptional(), s.retired())))
         .compose(x -> each(tools, tool -> tool(before.tools().get(tool.id()), tool, after.variants().get(tool.id()))))
-        .compose(x -> permissions(before, after, mode))
         .compose(x -> launch(before, after));
   }
 
@@ -125,35 +107,12 @@ final class SnapshotWrite {
     return version
         .compose(x -> before == null
             ? run(
-                "INSERT INTO tools (scope_id, version, updated_at, variant_of, variant_role, id) VALUES (?, ?, ?, ?, ?, ?)",
-                tool.scope(), tool.version(), now, variant == null ? null : variant.of(),
-                variant == null ? null : variant.role(), tool.id())
+                "INSERT INTO tools (scope_id, version, updated_at, variant_of, id) VALUES (?, ?, ?, ?, ?)",
+                tool.scope(), tool.version(), now, variant == null ? null : variant.of(), tool.id())
             : run(
                 "UPDATE tools SET scope_id = ?, version = ?, updated_at = ? WHERE id = ?",
                 tool.scope(), tool.version(), now, tool.id()))
         .mapEmpty();
-  }
-
-  private Future<Void> permissions(Snapshot before, Snapshot after, Permissions mode) {
-    if (mode == Permissions.REPLACED) {
-      return each(after.permissions(), p -> run(
-          "INSERT INTO role_permissions (role_id, scope_id, own_recordings, others_recordings) VALUES (?, ?, ?, ?)",
-          p.role(), p.scope(), p.own(), p.others()));
-    }
-    Map<List<String>, Snapshot.Permission> was = new java.util.HashMap<>();
-    before.permissions().forEach(p -> was.put(List.of(p.role(), p.scope()), p));
-    return each(
-        after.permissions().stream()
-            .filter(p -> {
-              Snapshot.Permission old = was.get(List.of(p.role(), p.scope()));
-              return old == null || !Objects.equals(old.own(), p.own()) || !Objects.equals(old.others(), p.others());
-            })
-            .toList(),
-        p -> run(
-            "INSERT INTO role_permissions (role_id, scope_id, own_recordings, others_recordings) VALUES (?, ?, ?, ?)"
-                + " ON DUPLICATE KEY UPDATE own_recordings = VALUES(own_recordings),"
-                + " others_recordings = VALUES(others_recordings)",
-            p.role(), p.scope(), p.own(), p.others()));
   }
 
   /** The flags of every scope whose rules changed, and all rules, which were deleted. */

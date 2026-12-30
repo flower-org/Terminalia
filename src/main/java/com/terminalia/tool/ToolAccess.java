@@ -3,21 +3,19 @@ package com.terminalia.tool;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 
-/** A tool a user may run, with the limits of each role that allows it: a launch must fit one of them in full. */
+/** A tool a user may run. If it's a variant, its parameters carry its limits, which every launch must fit. */
 public record ToolAccess(
     Tool tool,
     long version,
     ToolPath path,
     /* Whether its zone allows tools that don't have to be recorded */
-    boolean recordingOptional,
-    List<Map<String, Limit>> permissions) {
+    boolean recordingOptional) {
 
   /**
    * Why nobody can use the tool, whatever their roles allow. The import refuses all of this, but the database may still

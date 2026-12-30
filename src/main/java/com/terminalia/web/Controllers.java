@@ -35,7 +35,7 @@ import com.terminalia.db.UserStore;
 import com.terminalia.recording.RecordingReads;
 import com.terminalia.security.AppUser;
 import com.terminalia.terminal.TerminalManager;
-import com.terminalia.tool.Access;
+import com.terminalia.tool.RecordingAccess;
 import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.Limit;
 import com.terminalia.tool.Masker;
@@ -146,7 +146,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         new Tool(
             tool.id(),
             tool.name(),
-            tool.params().stream().map(p -> parameter(p, CommandResolver.permissions(access))).toList(),
+            tool.params().stream().map(Controllers::parameter).toList(),
             tool.recording() != com.terminalia.tool.Tool.Recording.OFF,
             zone(access.path()));
     result.setSystem(system(access.path()));
@@ -185,8 +185,8 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             });
   }
 
-  /** The parameter, narrowed to what at least one of the permissions allows. */
-  private static ToolParameter parameter(Param param, List<Map<String, Limit>> permissions) {
+  /** The parameter, narrowed to what a variant's limit on it allows. */
+  private static ToolParameter parameter(Param param) {
     ToolParameter result =
         new ToolParameter(
             param.name(), ToolParameterType.fromValue(param.type().name()), param.required(), param.sensitive());
@@ -203,44 +203,27 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
       return result;
     }
 
-    List<Limit> limits = new ArrayList<>();
-    boolean unlimited = false;
-    for (Map<String, Limit> permission : permissions) {
-      Limit limit = permission.get(param.name());
-      if (limit == null) {
-        unlimited = true;
-      } else {
-        limits.add(limit);
-      }
-    }
+    Limit limit = param.limit();
     // A limited one can't be left out: see CommandResolver
-    boolean optional = param.optional() && (unlimited || limits.isEmpty());
+    boolean optional = param.optional() && limit == null;
     result.setOptional(optional);
     result.setIncluded(optional && !param.startsOmitted());
     result.setRequired(param.required() || (param.optional() && !optional));
     BigDecimal min = param.min();
     BigDecimal max = param.max();
     List<String> values = param.values();
-    if (!unlimited && !limits.isEmpty()) {
+    if (limit != null) {
       if (param.isNumeric() && min != null && max != null) {
-        BigDecimal lowest = max;
-        BigDecimal highest = min;
-        for (Limit limit : limits) {
-          BigDecimal from = limit.min();
-          BigDecimal to = limit.max();
-          if (limit.values() != null) {
-            from = limit.values().stream().map(BigDecimal::new).min(Comparator.naturalOrder()).orElse(min);
-            to = limit.values().stream().map(BigDecimal::new).max(Comparator.naturalOrder()).orElse(max);
-          }
-          lowest = lowest.min(from == null ? min : from.max(min));
-          highest = highest.max(to == null ? max : to.min(max));
+        BigDecimal from = limit.min();
+        BigDecimal to = limit.max();
+        if (limit.values() != null) {
+          from = limit.values().stream().map(BigDecimal::new).min(Comparator.naturalOrder()).orElse(min);
+          to = limit.values().stream().map(BigDecimal::new).max(Comparator.naturalOrder()).orElse(max);
         }
-        min = lowest;
-        max = highest;
-      } else if (limits.stream().allMatch(l -> l.values() != null)) {
-        Set<String> allowed = new LinkedHashSet<>();
-        limits.forEach(l -> allowed.addAll(l.values() == null ? List.of() : l.values()));
-        values = new ArrayList<>(allowed);
+        min = from == null ? min : from.max(min);
+        max = to == null ? max : to.min(max);
+      } else if (limit.values() != null) {
+        values = new ArrayList<>(new LinkedHashSet<>(limit.values()));
         if (param.type() == com.terminalia.tool.Tool.Type.STRING) {
           result.setType(ToolParameterType.ENUM);
         }
@@ -250,9 +233,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     result.setMaximum(max == null ? null : max.toPlainString());
     result.setAllowedValues(values.isEmpty() ? null : values);
     // Only what the user may choose
-    boolean any = unlimited || limits.isEmpty();
-    List<String> suggestions =
-        param.suggestions().stream().filter(s -> any || limits.stream().anyMatch(l -> l.allows(param, s))).toList();
+    List<String> suggestions = param.suggestions().stream().filter(s -> limit == null || limit.allows(param, s)).toList();
     result.setSuggestions(suggestions.isEmpty() ? null : suggestions);
     String given = param.defaultValue();
     if (given != null) {
@@ -317,7 +298,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     return visible(user, List.of(terminal)).thenApply(found -> found.get(0));
   }
 
-  /** Their recordings only if the user may replay them. */
+  /** Their recordings only if the user sees them. */
   private CompletableFuture<List<Terminal>> visible(String user, List<TerminalRow> terminals) {
     if (terminals.stream().allMatch(t -> t.recordingId() == null)) {
       return CompletableFuture.completedFuture(terminals.stream().map(t -> terminal(t, false)).toList());
@@ -327,22 +308,15 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         .exceptionally(
             e -> {
               // What was asked for is done, and shouldn't seem to have failed
-              LOGGER.warn("Can't tell whether the recordings of terminals may be replayed, so they're left out", e);
-              return new Access();
+              LOGGER.warn("Can't tell whether the recordings of terminals may be seen, so they're left out", e);
+              return RecordingAccess.of(user, List.of(), List.of());
             })
         .thenApply(
-            access ->
-                terminals.stream()
-                    .map(t -> terminal(t, level(access, user, t.userId(), t.toolId(), t.path()) != Access.Level.NONE))
-                    .toList());
+            access -> terminals.stream().map(t -> terminal(t, access.sees(t.userId(), t.toolId()))).toList());
   }
 
-  private static Access.Level level(Access access, String user, String owner, String toolId, ToolPath path) {
-    return access.recordings(owner.equals(user), toolId, path.parentId());
-  }
-
-  private static Access.Level level(Access access, String user, RecordingRow row) {
-    return level(access, user, row.userId(), row.toolId(), row.path());
+  private static boolean sees(RecordingAccess access, RecordingRow row) {
+    return access.sees(row.userId(), row.toolId());
   }
 
   private static Terminal terminal(TerminalRow row, boolean withRecording) {
@@ -380,24 +354,28 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
         .thenCompose(
             access ->
                 store
-                    .recordings(own, access, admin, userId, toolId, from, before, after, limit)
+                    .recordings(access, admin, userId, toolId, from, before, after, limit)
                     .thenApply(
                         page -> {
                           RecordingPage result =
                               new RecordingPage(
-                                  page.items().stream().map(row -> recording(row, level(access, own, row), admin)).toList());
+                                  page.items().stream().map(row -> recording(row, sees(access, row), admin)).toList());
                           result.setNextCursor(page.next());
                           return ResponseEntity.ok(result);
                         }));
   }
 
-  private static Recording recording(RecordingRow row, Access.Level level, boolean admin) {
+  /**
+   * @param sees whether the user sees it: then they may replay and download it
+   * @param admin whether they may delete it. That alone shows them only this
+   */
+  private static Recording recording(RecordingRow row, boolean sees, boolean admin) {
     Recording result =
         new Recording(
             UUID.fromString(row.id()), UUID.fromString(row.terminalId()), row.toolId(), row.toolName(),
             zone(row.path()), row.userId(), row.userName(), row.state(), Database.utc(row.startedAt()),
             row.inputRecorded(), row.required(), Database.utc(row.expiresAt()),
-            row.deletion() == null ? actions(level, admin) : List.of());
+            row.deletion() == null ? actions(sees, admin) : List.of());
     result.setSystem(system(row.path()));
     result.setProblem(row.problem());
     result.setSizeBytes(row.sizeBytes());
@@ -409,12 +387,10 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
     return result;
   }
 
-  private static List<RecordingAction> actions(Access.Level level, boolean admin) {
+  private static List<RecordingAction> actions(boolean sees, boolean admin) {
     List<RecordingAction> actions = new ArrayList<>();
-    if (level.compareTo(Access.Level.REPLAY) >= 0) {
+    if (sees) {
       actions.add(RecordingAction.REPLAY);
-    }
-    if (level.compareTo(Access.Level.DOWNLOAD) >= 0) {
       actions.add(RecordingAction.DOWNLOAD);
     }
     if (admin) {
@@ -424,10 +400,10 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
   }
 
   /**
-   * The recording, and what the user's roles allow: at least to replay it, unless they're an admin. Otherwise it's as if
-   * it didn't exist. That's all the user is told, but the audit log has what it was about.
+   * The recording, and whether the user sees it: they must, unless they're an admin, who may delete it. Otherwise it's
+   * as if it didn't exist. That's all the user is told, but the audit log has what it was about.
    */
-  private CompletableFuture<Map.Entry<RecordingRow, Access.Level>> visible(
+  private CompletableFuture<Map.Entry<RecordingRow, Boolean>> visible(
       String id, UserStore.User user, Audit.Actor actor, Audit.Type purpose) {
     return tools
         .recordingAccess(user.id())
@@ -435,15 +411,15 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             store.recording(id),
             (access, found) -> {
               RecordingRow row = found.orElse(null);
-              Access.Level level = row == null ? Access.Level.NONE : level(access, user.id(), row);
-              if (row == null || (level == Access.Level.NONE && !user.admin())) {
+              boolean sees = row != null && sees(access, row);
+              if (row == null || (!sees && !user.admin())) {
                 audit.record(
                     new Audit.Event(
                         purpose, Audit.Outcome.DENIED, actor, row == null ? null : row.terminalId(),
                         row == null ? null : row.toolId(), id));
                 throw ApiException.notFound();
               }
-              return Map.entry(row, level);
+              return Map.entry(row, sees);
             });
   }
 
@@ -520,7 +496,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
                   .thenApply(
                       gone -> row.deleted(new TerminalStore.Deletion(now, user.user().displayName(), gone)));
             })
-        .thenApply(row -> ResponseEntity.ok(recording(row, Access.Level.NONE, true)));
+        .thenApply(row -> ResponseEntity.ok(recording(row, false, true)));
   }
 
   private ApiException alreadyDeleted(RecordingRow row, Audit.Actor actor) {
@@ -571,7 +547,7 @@ public class Controllers implements IdentityApi, ToolsApi, TerminalsApi, Recordi
             found -> {
               RecordingRow row = found.getKey();
               boolean download = purpose == Audit.Type.DOWNLOAD_RECORDING;
-              if (found.getValue().compareTo(download ? Access.Level.DOWNLOAD : Access.Level.REPLAY) < 0) {
+              if (!found.getValue()) {
                 audit.record(
                     new Audit.Event(purpose, Audit.Outcome.DENIED, actor, row.terminalId(), row.toolId(), id));
                 throw ApiException.denied(

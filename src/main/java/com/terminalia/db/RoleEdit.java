@@ -12,25 +12,27 @@ import java.util.TreeMap;
 import org.jspecify.annotations.Nullable;
 
 /**
- * A role added, or changed, in the browser: its description, and whether it makes its users admins or lets them manage
- * all terminals. Its id is given once and stays. What's left out stays as it is. What it allows is changed only by
- * import, for now.
+ * A role added, or changed, in the browser: its description, and whether it makes its users admins or reviewers or lets
+ * them manage all terminals. Its id is given once and stays. What's left out stays as it is. Who may launch what is
+ * changed only by import, for now.
  *
  * @param adding whether it's new
  * @param description an empty one takes it away
  */
 public record RoleEdit(
     boolean adding, String roleId, @Nullable String description, @Nullable Boolean manageTerminals,
-    @Nullable Boolean admin) implements AdminWriter.Edit {
+    @Nullable Boolean admin, @Nullable Boolean reviewer) implements AdminWriter.Edit {
 
   public static RoleEdit add(
-      String roleId, @Nullable String description, @Nullable Boolean manageTerminals, @Nullable Boolean admin) {
-    return new RoleEdit(true, roleId, description, manageTerminals, admin);
+      String roleId, @Nullable String description, @Nullable Boolean manageTerminals, @Nullable Boolean admin,
+      @Nullable Boolean reviewer) {
+    return new RoleEdit(true, roleId, description, manageTerminals, admin, reviewer);
   }
 
   public static RoleEdit change(
-      String roleId, @Nullable String description, @Nullable Boolean manageTerminals, @Nullable Boolean admin) {
-    return new RoleEdit(false, roleId, description, manageTerminals, admin);
+      String roleId, @Nullable String description, @Nullable Boolean manageTerminals, @Nullable Boolean admin,
+      @Nullable Boolean reviewer) {
+    return new RoleEdit(false, roleId, description, manageTerminals, admin, reviewer);
   }
 
   @Override
@@ -63,7 +65,8 @@ public record RoleEdit(
       role =
           new Snapshot.Role(
               roleId, description == null || description.isEmpty() ? null : description,
-              Boolean.TRUE.equals(manageTerminals) ? 1 : 0, Boolean.TRUE.equals(admin) ? 1 : 0);
+              Boolean.TRUE.equals(manageTerminals) ? 1 : 0, Boolean.TRUE.equals(admin) ? 1 : 0,
+              Boolean.TRUE.equals(reviewer) ? 1 : 0);
     } else {
       Snapshot.Role stored = Objects.requireNonNull(was);
       // What's stored stays as it is, also a number that's neither 1 nor 0, unless it's changed here
@@ -72,13 +75,14 @@ public record RoleEdit(
               roleId,
               description == null ? stored.description() : description.isEmpty() ? null : description,
               manageTerminals == null ? stored.manageTerminals() : manageTerminals ? 1 : 0,
-              admin == null ? stored.admin() : admin ? 1 : 0);
+              admin == null ? stored.admin() : admin ? 1 : 0,
+              reviewer == null ? stored.reviewer() : reviewer ? 1 : 0);
     }
     Map<String, Snapshot.Role> roles = new TreeMap<>(before.roles());
     roles.put(roleId, role);
     return new Snapshot(
-        before.users(), roles, before.scopes(), before.tools(), before.latestVersions(), before.permissions(),
-        before.launch(), before.variants());
+        before.users(), roles, before.scopes(), before.tools(), before.latestVersions(), before.launch(),
+        before.variants());
   }
 
   @Override
@@ -90,11 +94,13 @@ public record RoleEdit(
   public Future<Void> write(SqlClient db, Snapshot before, Snapshot after) {
     Snapshot.Role role = Objects.requireNonNull(after.roles().get(roleId));
     // As numbers: what isn't changed is written as it's stored
-    Tuple values = Tuple.of(role.description(), role.manageTerminals(), role.admin(), roleId);
+    Tuple values = Tuple.of(role.description(), role.manageTerminals(), role.admin(), role.reviewer(), roleId);
     return (before.roles().containsKey(roleId)
-            ? db.preparedQuery("UPDATE roles SET description = ?, manage_terminals = ?, admin = ? WHERE id = ?")
+            ? db.preparedQuery(
+                    "UPDATE roles SET description = ?, manage_terminals = ?, admin = ?, reviewer = ? WHERE id = ?")
                 .execute(values)
-            : db.preparedQuery("INSERT INTO roles (description, manage_terminals, admin, id) VALUES (?, ?, ?, ?)")
+            : db.preparedQuery(
+                    "INSERT INTO roles (description, manage_terminals, admin, reviewer, id) VALUES (?, ?, ?, ?, ?)")
                 .execute(values))
         .mapEmpty();
   }
@@ -108,6 +114,9 @@ public record RoleEdit(
       if (role.admin() == 1) {
         fields.add("admin");
       }
+      if (role.reviewer() == 1) {
+        fields.add("reviewer");
+      }
       if (role.manageTerminals() == 1) {
         fields.add("manageTerminals");
       }
@@ -118,6 +127,9 @@ public record RoleEdit(
     }
     if (was.admin() != role.admin()) {
       fields.add("admin " + (role.admin() == 1 ? "on" : "off"));
+    }
+    if (was.reviewer() != role.reviewer()) {
+      fields.add("reviewer " + (role.reviewer() == 1 ? "on" : "off"));
     }
     if (was.manageTerminals() != role.manageTerminals()) {
       fields.add("manageTerminals " + (role.manageTerminals() == 1 ? "on" : "off"));

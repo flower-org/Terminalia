@@ -1,7 +1,7 @@
 package com.terminalia.db;
 
-import com.terminalia.tool.Access;
 import com.terminalia.tool.LaunchRules;
+import com.terminalia.tool.RecordingAccess;
 import com.terminalia.tool.ToolPath;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -26,49 +26,44 @@ public final class RoleView {
   public record Member(String id, String certIdentity, String displayName, boolean signsIn) {}
 
   /**
-   * A role's own settings for a zone, system or tool: its launch rule there, and its settings for recordings. Null is
-   * inherited.
+   * A role's own launch rule for a zone, system or tool.
    *
-   * @param retired whether it, or what it's in, is retired. Then its launch rule does nothing, but its settings for
-   *     recordings still count for those launched before
-   * @param launch its launch rule there
-   * @param problem why some of it can't be read: a rule that can't denies, a recording setting gives nothing. Without
-   *     values
+   * @param retired whether it, or what it's in, is retired. Then its launch rule does nothing
+   * @param problem why it can't be read: a rule that can't denies. Without values
    */
   public record Setting(
-      EffectiveAccess.Scope scope, boolean retired, LaunchRules.@Nullable Decision launch, Access.@Nullable Level own,
-      Access.@Nullable Level others, @Nullable String problem) {}
+      EffectiveAccess.Scope scope, boolean retired, LaunchRules.Decision launch, @Nullable String problem) {}
 
-  /** A role, with its users and its settings. */
+  /**
+   * A role, with its users and its launch rules.
+   *
+   * @param reviewer its flag, which says what's left if admin is taken away: an admin role sees what a reviewer sees
+   */
   public record Role(
-      String id, @Nullable String description, boolean admin, boolean manageTerminals, List<Member> members,
-      List<Setting> settings) {}
-
-  /**
-   * Recordings that someone may see less of: of the tools of a zone or system that have no exception, or of a tool
-   * launched in one.
-   *
-   * @param path the zone or system: for a tool, where those recordings were launched, which may not be where it is now
-   */
-  public record LostRecordings(
-      EffectiveAccess.Scope scope, @Nullable ToolPath path, Access.Level ownBefore, Access.Level ownAfter,
-      Access.Level othersBefore, Access.Level othersAfter) {}
-
-  /**
-   * What someone who has the role loses without it, with what their other roles still give.
-   *
-   * @param admin whether they're no longer an admin
-   * @param manageTerminals whether they no longer manage all terminals
-   */
-  public record Loss(
-      Member member, List<String> otherRoles, boolean admin, boolean manageTerminals,
-      List<EffectiveAccess.LaunchChange> launches, List<LostRecordings> recordings) {
-    public boolean isEmpty() {
-      return !admin && !manageTerminals && launches.isEmpty() && recordings.isEmpty();
+      String id, @Nullable String description, boolean admin, boolean reviewer, boolean manageTerminals,
+      List<Member> members, List<Setting> settings) {
+    public RecordingAccess.Kind kind() {
+      return RecordingAccess.Kind.of(admin, reviewer);
     }
   }
 
-  /** What removing a role does: its memberships and all its settings go, also those kept for what's retired. */
+  /**
+   * What someone who has the role loses without it, with what their other roles still give. Recordings follow launch:
+   * of a tool they may no longer launch, they see none, and as a user only their own.
+   *
+   * @param admin whether they're no longer an admin
+   * @param manageTerminals whether they no longer manage all terminals
+   * @param kindBefore what they are for recordings with the role, and {@code kindAfter} without
+   */
+  public record Loss(
+      Member member, List<String> otherRoles, boolean admin, boolean manageTerminals, RecordingAccess.Kind kindBefore,
+      RecordingAccess.Kind kindAfter, List<EffectiveAccess.LaunchChange> launches) {
+    public boolean isEmpty() {
+      return !admin && !manageTerminals && kindBefore == kindAfter && launches.isEmpty();
+    }
+  }
+
+  /** What removing a role does: its memberships and all its launch rules go, also those of what's retired. */
   public record Removal(String role, List<Member> members, List<Setting> settings, List<Loss> losses) {}
 
   /** Every role, by id. */
@@ -77,8 +72,9 @@ public final class RoleView {
         .map(
             role ->
                 new Role(
-                    role.id(), role.description(), role.admin() == 1, role.manageTerminals() == 1,
-                    members(snapshot, role.id(), configuredAdmin), settings(snapshot, role.id())))
+                    role.id(), role.description(), role.admin() == 1, role.reviewer() == 1,
+                    role.manageTerminals() == 1, members(snapshot, role.id(), configuredAdmin),
+                    settings(snapshot, role.id())))
         .toList();
   }
 
@@ -94,12 +90,8 @@ public final class RoleView {
     return new Member(user.id(), user.certIdentity(), user.displayName(), Exposure.signsIn(user, configuredAdmin));
   }
 
-  /** Its launch rules and its settings for recordings, by where they are. */
+  /** Its launch rules, by where they are. */
   static List<Setting> settings(Snapshot snapshot, String role) {
-    Map<String, Snapshot.Permission> recordings = new TreeMap<>();
-    snapshot.permissions().stream()
-        .filter(p -> p.role().equals(role) && (p.own() != null || p.others() != null))
-        .forEach(p -> recordings.put(p.scope(), p));
     Map<String, String> rules = new TreeMap<>();
     snapshot.launch().forEach((scope, launch) -> {
       String decision = launch.roles().get(role);
@@ -107,10 +99,8 @@ public final class RoleView {
         rules.put(scope, decision);
       }
     });
-    Set<String> scopes = new TreeSet<>(recordings.keySet());
-    scopes.addAll(rules.keySet());
-    return scopes.stream()
-        .map(scope -> setting(snapshot, scope, rules.get(scope), recordings.get(scope)))
+    return rules.entrySet().stream()
+        .map(rule -> setting(snapshot, rule.getKey(), rule.getValue()))
         .sorted(
             Comparator.comparing((Setting s) -> String.valueOf(s.scope().zone()))
                 .thenComparing(s -> s.scope().kind())
@@ -119,38 +109,13 @@ public final class RoleView {
         .toList();
   }
 
-  private static Setting setting(
-      Snapshot snapshot, String scope, @Nullable String rule, Snapshot.@Nullable Permission p) {
-    List<String> problems = new ArrayList<>();
-    LaunchRules.Decision launch = null;
-    if (rule != null) {
-      if (rule.equals("ALLOW") || rule.equals("DENY")) {
-        launch = LaunchRules.Decision.valueOf(rule);
-      } else {
-        // As the gateway reads it
-        launch = LaunchRules.Decision.DENY;
-        problems.add("its launch rule isn't valid, so it denies");
-      }
-    }
-    Access.Level own = p == null ? null : level(p.own(), problems);
-    Access.Level others = p == null ? null : level(p.others(), problems);
+  private static Setting setting(Snapshot snapshot, String scope, String rule) {
+    boolean valid = rule.equals("ALLOW") || rule.equals("DENY");
+    // As the gateway reads it
     return new Setting(
-        EffectiveAccess.scope(snapshot, scope), retired(snapshot, scope), launch, own, others,
-        problems.isEmpty() ? null : String.join(", ", problems));
-  }
-
-  private static Access.@Nullable Level level(@Nullable String stored, List<String> problems) {
-    if (stored == null) {
-      return null;
-    }
-    try {
-      return Access.Level.valueOf(stored);
-    } catch (IllegalArgumentException e) {
-      if (!problems.contains("a recording setting isn't valid")) {
-        problems.add("a recording setting isn't valid");
-      }
-      return Access.Level.NONE;
-    }
+        EffectiveAccess.scope(snapshot, scope), retired(snapshot, scope),
+        valid ? LaunchRules.Decision.valueOf(rule) : LaunchRules.Decision.DENY,
+        valid ? null : "its launch rule isn't valid, so it denies");
   }
 
   /** Whether it, or what it's in, is retired, or isn't there. */
@@ -169,12 +134,8 @@ public final class RoleView {
   /**
    * What removing {@code role} from {@code before} changes for each of its users: what they lose, compared with what
    * their other roles still give, and for launches what they gain as well, as a Deny of the role goes.
-   *
-   * @param launchPaths each tool and where it was launched, as in its recordings: those are compared as the gateway
-   *     would check them, also of a tool that has moved since
    */
-  static Removal removal(
-      Snapshot before, Snapshot after, String role, @Nullable String configuredAdmin, Set<List<String>> launchPaths) {
+  static Removal removal(Snapshot before, Snapshot after, String role, @Nullable String configuredAdmin) {
     List<Member> members = members(before, role, configuredAdmin);
     List<Loss> losses = new ArrayList<>();
     for (Member member : members) {
@@ -186,79 +147,10 @@ public final class RoleView {
       losses.add(
           new Loss(
               member, List.copyOf(others), was.person().admin() && !is.person().admin(),
-              was.person().manageTerminals() && !is.person().manageTerminals(),
-              EffectiveAccess.changes(before, after, member.certIdentity(), configuredAdmin),
-              recordings(before, after, user, role, launchPaths)));
+              was.person().manageTerminals() && !is.person().manageTerminals(), was.person().kind(),
+              is.person().kind(), EffectiveAccess.changes(before, after, member.certIdentity(), configuredAdmin)));
     }
     return new Removal(role, members, settings(before, role), losses);
   }
 
-  /**
-   * Where they may see less, of their own recordings or of others', as {@link Access#recordings} decides for each
-   * recording by its tool and where it was launched: for each zone and system, also retired, what it gives its tools that
-   * have no exception; and for each tool one of their roles has an exception for, wherever its recordings were launched,
-   * and where it is now.
-   */
-  private static List<LostRecordings> recordings(
-      Snapshot before, Snapshot after, Snapshot.User user, String role, Set<List<String>> launchPaths) {
-    Set<String> others = new HashSet<>(user.roles());
-    others.remove(role);
-    Access then = before.access(user.roles());
-    Access now = after.access(others);
-    List<LostRecordings> lost = new ArrayList<>();
-    for (Snapshot.Scope scope : before.scopes().values()) {
-      boolean place = scope.kind().equals("ZONE") || scope.kind().equals("SYSTEM");
-      if (place && ToolPath.isParentId(scope.id())) {
-        compare(before, then, now, null, scope.id()).ifPresent(lost::add);
-      }
-    }
-    Set<String> excepted = new java.util.TreeSet<>();
-    for (Snapshot.Permission p : before.permissions()) {
-      if (user.roles().contains(p.role()) && ToolPath.isToolId(p.scope()) && (p.own() != null || p.others() != null)) {
-        excepted.add(ToolPath.toolOf(p.scope()));
-      }
-    }
-    for (String tool : excepted) {
-      Set<String> parents = new java.util.TreeSet<>();
-      launchPaths.stream().filter(path -> path.get(0).equals(tool)).forEach(path -> parents.add(path.get(1)));
-      Snapshot.Scope scope = before.scopes().get(ToolPath.toolId(tool));
-      if (scope != null && scope.parent() != null) {
-        parents.add(scope.parent());
-      }
-      for (String parent : parents) {
-        if (ToolPath.isParentId(parent)) {
-          compare(before, then, now, tool, parent).ifPresent(lost::add);
-        }
-      }
-    }
-    return lost;
-  }
-
-  /** For a tool launched there, or with none for what a zone or system gives its tools that have no exception. */
-  private static java.util.Optional<LostRecordings> compare(
-      Snapshot snapshot, Access then, Access now, @Nullable String tool, String parent) {
-    Access.Level ownBefore = level(then, true, tool, parent);
-    Access.Level ownAfter = level(now, true, tool, parent);
-    Access.Level othersBefore = level(then, false, tool, parent);
-    Access.Level othersAfter = level(now, false, tool, parent);
-    if (ownAfter.compareTo(ownBefore) >= 0 && othersAfter.compareTo(othersBefore) >= 0) {
-      return java.util.Optional.empty();
-    }
-    String zone = ToolPath.zoneIdOf(parent);
-    ToolPath path = ToolPath.of(parent, name(snapshot, zone), parent.equals(zone) ? null : name(snapshot, parent));
-    EffectiveAccess.Scope scope = EffectiveAccess.scope(snapshot, tool == null ? parent : ToolPath.toolId(tool));
-    return java.util.Optional.of(new LostRecordings(scope, path, ownBefore, ownAfter, othersBefore, othersAfter));
-  }
-
-  private static Access.Level level(Access access, boolean own, @Nullable String tool, String parent) {
-    return access.explainRecordings(own, tool, parent).stream()
-        .map(Access.RecordingSource::level)
-        .max(Comparator.naturalOrder())
-        .orElse(Access.Level.NONE);
-  }
-
-  private static String name(Snapshot snapshot, String id) {
-    Snapshot.Scope scope = snapshot.scopes().get(id);
-    return scope == null ? id : scope.name();
-  }
 }

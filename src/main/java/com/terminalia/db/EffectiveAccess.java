@@ -1,9 +1,9 @@
 package com.terminalia.db;
 
-import com.terminalia.tool.Access;
 import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.Limit;
+import com.terminalia.tool.RecordingAccess;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolAccess;
 import com.terminalia.tool.ToolPath;
@@ -27,22 +27,41 @@ import org.jspecify.annotations.Nullable;
 public final class EffectiveAccess {
   private static final Logger LOGGER = LogManager.getLogger(EffectiveAccess.class);
   private static final String UNREADABLE = "its definition can't be read";
+  private static final String NO_RECORDING_POLICY = "its zone has no recording policy";
 
   private EffectiveAccess() {}
 
   /**
-   * Someone, and what makes them an admin or lets them manage all terminals.
+   * Someone, and what makes them an admin, a reviewer or lets them manage all terminals.
    *
    * @param signsIn whether they may sign in: enabled, or the admin the settings name, whose user is there
-   * @param recoveryAdmin whether the settings name them as the admin, who always is one and may always sign in
+   * @param recoveryAdmin whether the settings name them as the admin, who always is one and may always sign in, but
+   *     sees others' recordings only if a role says so
    * @param adminRoles their roles that make them an admin
+   * @param reviewerRoles their roles that make them a reviewer and no more
    * @param manageRoles their roles that let them manage all terminals, which being an admin doesn't
    */
   public record Person(
       String id, String certIdentity, String displayName, boolean enabled, List<String> roles, boolean signsIn,
-      boolean recoveryAdmin, List<String> adminRoles, List<String> manageRoles) {
+      boolean recoveryAdmin, List<String> adminRoles, List<String> reviewerRoles, List<String> manageRoles) {
     public boolean admin() {
       return recoveryAdmin || !adminRoles.isEmpty();
+    }
+
+    /** What their roles make them for recordings: they see their own, or everyone's, of the tools they may launch. */
+    public RecordingAccess.Kind kind() {
+      return !adminRoles.isEmpty()
+          ? RecordingAccess.Kind.ADMIN
+          : !reviewerRoles.isEmpty() ? RecordingAccess.Kind.REVIEWER : RecordingAccess.Kind.USER;
+    }
+
+    /** The roles that give them their {@link #kind}: none for a user. */
+    public List<String> kindRoles() {
+      return switch (kind()) {
+        case ADMIN -> adminRoles;
+        case REVIEWER -> reviewerRoles;
+        case USER -> List.of();
+      };
     }
 
     public boolean manageTerminals() {
@@ -128,25 +147,8 @@ public final class EffectiveAccess {
   /** What changes for someone, by the certificate identity. */
   public record PersonLaunches(String certIdentity, List<LaunchChange> changes) {}
 
-  /** What gives a level for recordings, or takes it away. A role of null is the zone's default for one's own. */
-  public record RecordingSource(@Nullable String role, Scope scope, Access.Level level, @Nullable Scope overrides) {}
-
-  /** A role's own setting for a tool's recordings. Null is inherited. */
-  public record ToolSetting(String role, Access.@Nullable Level own, Access.@Nullable Level others) {}
-
-  /**
-   * Recordings of a zone, system or tool: the person's own, and others'.
-   *
-   * @param path for a tool, where it is now. The levels are of recordings launched there: its settings count wherever
-   *     one was launched, but what it inherits goes by that place. Null if it's damaged
-   * @param settings for a tool, its roles' settings for it, which stay while it's retired
-   */
-  public record Recordings(
-      Scope scope, @Nullable ToolPath path, Access.Level own, Access.Level others, List<RecordingSource> ownSources,
-      List<RecordingSource> othersSources, List<ToolSetting> settings) {}
-
   /** Of someone in the snapshot. */
-  public record Details(Person person, List<Launch> launches, List<Recordings> recordings) {}
+  public record Details(Person person, List<Launch> launches) {}
 
   /** Everyone, by display name. */
   static List<Person> people(Snapshot snapshot, @Nullable String configuredAdmin) {
@@ -161,12 +163,7 @@ public final class EffectiveAccess {
         .filter(user -> user.id().equals(userId))
         .findFirst()
         .map(
-            user -> {
-              Access access = snapshot.access(user.roles());
-              return new Details(
-                  person(snapshot, user, configuredAdmin), launches(snapshot, user),
-                  recordings(snapshot, user.roles(), access));
-            });
+            user -> new Details(person(snapshot, user, configuredAdmin), launches(snapshot, user)));
   }
 
   /** As {@link UserStore#byIdentity} has it. */
@@ -177,6 +174,9 @@ public final class EffectiveAccess {
         user.id(), user.certIdentity(), user.displayName(), user.enabled() == 1, roles, user.enabled() == 1 || recovery,
         recovery,
         roles.stream().filter(id -> role(snapshot, id).map(r -> r.admin() == 1).orElse(false)).toList(),
+        roles.stream()
+            .filter(id -> role(snapshot, id).map(r -> r.kind() == RecordingAccess.Kind.REVIEWER).orElse(false))
+            .toList(),
         roles.stream().filter(id -> role(snapshot, id).map(r -> r.manageTerminals() == 1).orElse(false)).toList());
   }
 
@@ -253,8 +253,12 @@ public final class EffectiveAccess {
   }
 
   private static List<String> problems(Snapshot snapshot, Tool tool, ToolPath path) {
-    Snapshot.Scope zone = snapshot.scopes().get(ToolPath.zoneIdOf(path.parentId()));
-    return ToolAccess.problems(tool, zone != null && Integer.valueOf(1).equals(zone.recordingOptional()));
+    Boolean recordingOptional = Launchability.recordingOptional(snapshot, path);
+    if (recordingOptional == null) {
+      return List.of(NO_RECORDING_POLICY);
+    }
+    List<String> problems = ToolAccess.problems(tool, recordingOptional);
+    return problems.isEmpty() ? Launchability.variantProblems(snapshot, tool.id(), tool) : problems;
   }
 
   /**
@@ -366,91 +370,6 @@ public final class EffectiveAccess {
             })
         .sorted(Comparator.comparing(ShownLimit::parameter))
         .toList();
-  }
-
-  /**
-   * Each zone and system, also retired, where something gives a level, or takes it away; and each tool, also retired, that
-   * one of their roles has a setting for, as it's the tool's setting that counts wherever it was launched.
-   */
-  private static List<Recordings> recordings(Snapshot snapshot, Set<String> roles, Access access) {
-    List<Recordings> recordings = new ArrayList<>();
-    for (Snapshot.Scope scope : snapshot.scopes().values()) {
-      boolean place = scope.kind().equals("ZONE") || scope.kind().equals("SYSTEM");
-      if (place && ToolPath.isParentId(scope.id())) {
-        add(recordings, snapshot, access, scope(snapshot, scope.id()), null, null, scope.id());
-      } else if (scope.kind().equals("TOOL") && ToolPath.isToolId(scope.id())) {
-        List<ToolSetting> settings = settings(snapshot, roles, scope.id());
-        if (settings.isEmpty()) {
-          continue;
-        }
-        String parent = scope.parent();
-        if (parent != null && ToolPath.isParentId(parent)) {
-          String zone = ToolPath.zoneIdOf(parent);
-          ToolPath path =
-              ToolPath.of(parent, name(snapshot, zone), parent.equals(zone) ? null : name(snapshot, parent));
-          add(recordings, snapshot, access, scope(snapshot, scope.id()), path, ToolPath.toolOf(scope.id()), parent, settings);
-        } else {
-          // Damaged: its settings still count, wherever it was launched
-          recordings.add(
-              new Recordings(
-                  scope(snapshot, scope.id()), null, Access.Level.NONE, Access.Level.NONE, List.of(), List.of(),
-                  settings));
-        }
-      }
-    }
-    recordings.sort(
-        Comparator.comparing((Recordings r) -> String.valueOf(r.scope().zone()))
-            .thenComparing(r -> r.scope().kind())
-            .thenComparing(r -> String.valueOf(r.scope().system()))
-            .thenComparing(r -> r.scope().id()));
-    return recordings;
-  }
-
-  private static void add(
-      List<Recordings> recordings, Snapshot snapshot, Access access, Scope scope, @Nullable ToolPath path,
-      @Nullable String toolId, String parentId) {
-    add(recordings, snapshot, access, scope, path, toolId, parentId, List.of());
-  }
-
-  private static void add(
-      List<Recordings> recordings, Snapshot snapshot, Access access, Scope scope, @Nullable ToolPath path,
-      @Nullable String toolId, String parentId, List<ToolSetting> settings) {
-    List<RecordingSource> own = sources(snapshot, access.explainRecordings(true, toolId, parentId));
-    List<RecordingSource> others = sources(snapshot, access.explainRecordings(false, toolId, parentId));
-    if (own.isEmpty() && others.isEmpty() && settings.isEmpty()) {
-      return;
-    }
-    recordings.add(new Recordings(scope, path, highest(own), highest(others), own, others, settings));
-  }
-
-  private static List<RecordingSource> sources(Snapshot snapshot, List<Access.RecordingSource> sources) {
-    return sources.stream()
-        .map(
-            s ->
-                new RecordingSource(
-                    s.role(), scope(snapshot, s.scope()), s.level(),
-                    s.overrides() == null ? null : scope(snapshot, s.overrides())))
-        .toList();
-  }
-
-  private static Access.Level highest(List<RecordingSource> sources) {
-    return sources.stream().map(RecordingSource::level).max(Comparator.naturalOrder()).orElse(Access.Level.NONE);
-  }
-
-  private static List<ToolSetting> settings(Snapshot snapshot, Set<String> roles, String scope) {
-    return snapshot.permissions().stream()
-        .filter(p -> p.scope().equals(scope) && roles.contains(p.role()) && (p.own() != null || p.others() != null))
-        .map(
-            p ->
-                new ToolSetting(
-                    p.role(), ToolStore.level(p.role(), scope, p.own()), ToolStore.level(p.role(), scope, p.others())))
-        .sorted(Comparator.comparing(ToolSetting::role))
-        .toList();
-  }
-
-  private static String name(Snapshot snapshot, String id) {
-    Snapshot.Scope scope = snapshot.scopes().get(id);
-    return scope == null ? id : scope.name();
   }
 
   /** From the id in the database. */

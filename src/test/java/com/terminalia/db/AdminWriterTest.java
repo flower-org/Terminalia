@@ -17,15 +17,16 @@ import org.junit.jupiter.api.Test;
 class AdminWriterTest {
   private static final String FILE =
       """
+      format: 3
       roles:
         admins: { admin: true }
-        support: { access: [{ zone: b, launch: allow }] }
+        support: {}
       users:
         - { certIdentity: alice@example.com, displayName: Alice, roles: [admins] }
         - { certIdentity: bob@example.com, displayName: Bob, roles: [support] }
         - { certIdentity: root@example.com, displayName: Root, enabled: false }
       zones:
-        b: { name: Production }
+        b: { name: Production, launch: { roles: { rules: { support: allow } } } }
       """;
 
   private static final Snapshot BEFORE = EffectiveAccessTest.stored(FILE);

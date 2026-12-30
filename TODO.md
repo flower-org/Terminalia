@@ -47,13 +47,23 @@ Users, roles, tools and permissions will be managed in the browser and live only
 - [ ] Limit how much input can wait in the browser
 - [ ] Say that the connection to an SSH tool's host was lost, instead of "exit code -1". Try it with a real host
 - [ ] Warn before the idle and maximum time run out, and say how long they are, also once a terminal was ended
-- [ ] Test the import's message for tables that can't be created or upgraded
+- [ ] Test the import's message for tables that can't be created
+- [ ] The form shows a numeric list of choices, such as a variant's limit [10, 20], as a range from its lowest to its
+      highest (`Controllers.parameter`): the browser lets you enter 15, which the server refuses. Keep the discrete
+      choices, for example as a list to pick from
 - [ ] Tell a tab that's already open if its terminal is ended from elsewhere: it only ignores input until it has ended
 - [ ] Automated tests of a real browser with a real gateway, such as a large paste to a slow tool, and reconnecting.
       `PagesTest` has only the pages, with a simulated gateway
 - [ ] Refresh the list with one timer for all starting tools, and not while a refresh is still running
 
 ## Database
+
+- [ ] Two GatewayIT tests fail now and then, when the five-minute cleanup of terminals that were saved but never started
+      runs at the same time: `savesFailedEndsBeforeStopping` (MariaDB 11.4.5) and
+      `supervisesTerminalsWhileTheDiskStalls` (MySQL 8.4.13). Each passes alone. The cleanup marks the test's terminals
+      `FAILED`, which it shouldn't. Fix it before the final release verification
+- [ ] The comment on `idx_parent_tool_started` in the schema still speaks of what a role allows of a zone or system.
+      Recordings now go by tool; check which recording indexes the list still needs
 
 - [ ] Test on a Galera cluster: conflicts, a member failing, reads right after writes
 - [ ] Test on MySQL and Percona: only MariaDB is tested so far

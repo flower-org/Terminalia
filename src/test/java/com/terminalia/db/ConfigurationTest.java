@@ -14,18 +14,17 @@ import org.junit.jupiter.api.Test;
 class ConfigurationTest {
   private static final String FILE =
       """
+      format: 3
       roles:
         support:
           description: Helps
-          access:
-            - { zone: a, launch: allow, othersRecordings: replay }
-            - { tool: verify, launch: allow, limits: { database: [reporting-db], count: { min: 1, max: 4 } } }
+          reviewer: true
         admin: { admin: true }
       users:
         - { certIdentity: bob@example.com, displayName: Bob, roles: [support] }
         - { certIdentity: sam@example.com, displayName: Sam, roles: [admin, support] }
       zones:
-        a: { name: Zone A, systems: { a3: { name: Recovery } } }
+        a: { name: Zone A, launch: { roles: { rules: { support: allow } } }, systems: { a3: { name: Recovery } } }
       tools:
         - id: verify
           zone: a
@@ -37,6 +36,15 @@ class ConfigurationTest {
           params:
             database: { type: enum, values: [reporting-db, production-db] }
             count: { type: integer, min: 1, max: 9, default: 3 }
+        - id: check
+          zone: a
+          runAs: ops
+          executable: /bin/printf
+          args: ["{database}", "{count}"]
+          params:
+            database: { type: enum, values: [reporting-db, production-db] }
+            count: { type: integer, min: 1, max: 9, default: 2 }
+        - { id: check-reporting, zone: a, variantOf: check, limits: { database: [reporting-db], count: { min: 1, max: 4 } } }
         - { id: plain, runAs: ops, executable: /bin/true }
       """;
 
@@ -74,7 +82,8 @@ class ConfigurationTest {
     Map<String, String> found = changes(Snapshot.EMPTY, STORED);
     assertEquals(
         List.of(
-            "ROLE admin", "ROLE support", "SYSTEM system:a/a3", "TOOL tool:plain", "TOOL tool:verify",
+            "ROLE admin", "ROLE support", "SYSTEM system:a/a3", "TOOL tool:check", "TOOL tool:check-reporting",
+            "TOOL tool:plain", "TOOL tool:verify",
             "USER bob@example.com", "USER sam@example.com", "ZONE zone:a", "ZONE zone:general"),
         List.copyOf(found.keySet()));
     assertTrue(found.get("TOOL tool:verify").contains("\"version\":{\"after\":1}"), found.toString());
@@ -99,7 +108,7 @@ class ConfigurationTest {
 
   @Test
   void aFileMayHaveOnlyUsers() {
-    ImportFile file = ImportFile.parse("users: [{ certIdentity: sam@example.com, displayName: Sam }]");
+    ImportFile file = ImportFile.parse("format: 3\nusers: [{ certIdentity: sam@example.com, displayName: Sam }]");
     assertEquals(
         List.of("USER sam@example.com", "ZONE zone:general"),
         List.copyOf(changes(Snapshot.EMPTY, Snapshot.EMPTY.replacedBy(file)).keySet()));
@@ -114,10 +123,12 @@ class ConfigurationTest {
         Map.of("USER bob@example.com", "{\"roles\":{\"before\":[\"support\"],\"after\":[\"admin\",\"support\"]}}"),
         imported(with("displayName: Bob, roles: [support]", "displayName: Bob, roles: [support, admin]")));
     assertEquals(
-        Map.of(
-            "ROLE support",
-            "{\"access\":{\"zone:a\":{\"othersRecordings\":{\"before\":\"REPLAY\",\"after\":\"DOWNLOAD\"}}}}"),
-        imported(with("othersRecordings: replay", "othersRecordings: download")));
+        Map.of("ROLE support", "{\"reviewer\":{\"before\":true,\"after\":false}}"),
+        imported(with("reviewer: true", "reviewer: false")));
+    Map<String, String> denied = imported(with("support: allow", "support: deny"));
+    assertEquals(List.of("ZONE zone:a"), List.copyOf(denied.keySet()));
+    assertTrue(
+        denied.get("ZONE zone:a").contains("\"support\":{\"before\":\"ALLOW\",\"after\":\"DENY\"}"), denied.toString());
     assertEquals(
         Map.of("SYSTEM system:a/a3", "{\"name\":{\"before\":\"Recovery\",\"after\":\"Restore\"}}"),
         imported(with("name: Recovery", "name: Restore")));
@@ -150,13 +161,15 @@ class ConfigurationTest {
         imported(with("default: 3", "default: 4")));
     String database = "      database: { type: enum, values: [reporting-db, production-db] }\n";
     String count = "      count: { type: integer, min: 1, max: 9, default: 3 }\n";
+    String verify = FILE.substring(FILE.indexOf("  - id: verify"), FILE.indexOf("  - id: check\n"));
     assertEquals(
         Map.of(
             "TOOL tool:verify",
             "{\"paramOrder\":{\"before\":[\"database\",\"count\"],\"after\":[\"count\",\"database\"]}," + version),
-        imported(with(database + count, count + database)));
+        imported(FILE.replace(verify, verify.replace(database + count, count + database))));
+    // A variant's limits are its parameters'
     assertEquals(
-        Map.of("ROLE support", "{\"access\":{\"tool:verify\":{\"limits\":{\"count\":{\"hidden\":\"changed\"}}}}}"),
+        Map.of("TOOL tool:check-reporting", "{\"params\":{\"count\":{\"hidden\":\"changed\"}}," + version),
         imported(with("max: 4 }", "max: 5 }")));
   }
 
@@ -168,9 +181,9 @@ class ConfigurationTest {
             "{\"enabled\":{\"before\":true,\"after\":false},\"roles\":{\"before\":[\"support\"],\"after\":[]}}"),
         imported(without("bob@example.com")));
 
-    // The role keeps what it had for the tool, so that hasn't changed
-    String tool = FILE.substring(FILE.indexOf("  - id: verify"), FILE.indexOf("  - { id: plain"));
-    String retiredFile = without("tool: verify").replace(tool, "");
+    // Its own place keeps its rules, so they haven't changed
+    String tool = FILE.substring(FILE.indexOf("  - id: verify"), FILE.indexOf("  - id: check\n"));
+    String retiredFile = FILE.replace(tool, "");
     Snapshot retired = STORED.replacedBy(ImportFile.parse(retiredFile));
     Map<String, String> gone = Map.of("TOOL tool:verify", "{\"retired\":{\"before\":false,\"after\":true}}");
     assertEquals(gone, changes(STORED, retired));
@@ -181,7 +194,7 @@ class ConfigurationTest {
 
     Map<String, String> found = imported(without("admin: \\{ admin").replace("[admin, support]", "[support]"));
     assertEquals(List.of("ROLE admin", "USER sam@example.com"), List.copyOf(found.keySet()));
-    assertEquals("{\"admin\":{\"before\":true},\"manageTerminals\":{\"before\":false}}", found.get("ROLE admin"));
+    assertEquals("{\"admin\":{\"before\":true},\"manageTerminals\":{\"before\":false},\"reviewer\":{\"before\":false}}", found.get("ROLE admin"));
   }
 
   /** Someone may have changed the database without an import. */
@@ -189,20 +202,20 @@ class ConfigurationTest {
   void repairsWhatIsDamaged() {
     Map<String, Snapshot.StoredTool> tools = new TreeMap<>(STORED.tools());
     tools.put("plain", new Snapshot.StoredTool("plain", "tool:plain", 1, "nonsense hunter2"));
-    List<Snapshot.Permission> permissions =
-        STORED.permissions().stream()
-            .map(p -> new Snapshot.Permission(
-                p.role(), p.scope(), p.launch(), p.limits() == null ? null : "nonsense", p.own(), p.others()))
-            .toList();
+    Map<String, Long> latest = new TreeMap<>(STORED.latestVersions());
+    latest.put("plain", 4L);
+    Map<String, Snapshot.Launch> launch = new TreeMap<>(STORED.launch());
+    Snapshot.Launch zone = launch.get("zone:a");
+    launch.put("zone:a", new Snapshot.Launch(zone.all(), zone.rolesReplace(), Map.of("support", "nonsense"),
+        zone.usersReplace(), zone.users()));
     Snapshot damaged =
-        new Snapshot(
-            STORED.users(), STORED.roles(), STORED.scopes(), tools, Map.of("plain", 4L, "verify", 1L), permissions);
+        new Snapshot(STORED.users(), STORED.roles(), STORED.scopes(), tools, latest, launch, STORED.variants());
     Snapshot repaired = damaged.replacedBy(ImportFile.parse(FILE));
     Map<String, String> found = changes(damaged, repaired);
-    assertEquals(List.of("ROLE support", "TOOL tool:plain"), List.copyOf(found.keySet()));
-    assertFalse(found.toString().contains("nonsense"), found.toString());
+    assertEquals(List.of("TOOL tool:plain", "ZONE zone:a"), List.copyOf(found.keySet()));
+    assertFalse(found.get("TOOL tool:plain").contains("nonsense"), found.toString());
     assertEquals(5, repaired.tools().get("plain").version());
-    assertEquals(STORED.permissions(), repaired.permissions());
+    assertEquals(STORED.launch(), repaired.launch());
   }
 
   /** Some queries take any number but 0 for true, and others only 1. */
@@ -212,11 +225,11 @@ class ConfigurationTest {
     STORED.users().forEach(
         (id, u) -> users.put(id, new Snapshot.User(u.id(), u.certIdentity(), u.displayName(), 2, u.roles())));
     Map<String, Snapshot.Role> roles = new TreeMap<>();
-    STORED.roles().forEach((id, r) -> roles.put(id, new Snapshot.Role(id, r.description(), 3, 4)));
+    STORED.roles().forEach((id, r) -> roles.put(id, new Snapshot.Role(id, r.description(), 3, 4, r.reviewer())));
     Map<String, Snapshot.Scope> scopes = new TreeMap<>(STORED.scopes());
-    scopes.put("zone:a", new Snapshot.Scope("zone:a", "ZONE", null, "Zone A", 5, 6, 7));
+    scopes.put("zone:a", new Snapshot.Scope("zone:a", "ZONE", null, "Zone A", 5, 6));
     Snapshot damaged =
-        new Snapshot(users, roles, scopes, STORED.tools(), STORED.latestVersions(), STORED.permissions());
+        new Snapshot(users, roles, scopes, STORED.tools(), STORED.latestVersions(), STORED.launch(), STORED.variants());
     Snapshot repaired = damaged.replacedBy(ImportFile.parse(FILE));
     assertEquals(STORED, repaired);
     Map<String, String> found = changes(damaged, repaired);
@@ -225,28 +238,7 @@ class ConfigurationTest {
         "{\"admin\":{\"before\":4,\"after\":true},\"manageTerminals\":{\"before\":3,\"after\":false}}",
         found.get("ROLE admin"));
     assertEquals(
-        "{\"ownReplay\":{\"before\":7,\"after\":true},\"recordingOptional\":{\"before\":6,\"after\":false},"
-            + "\"retired\":{\"before\":5,\"after\":false}}",
+        "{\"recordingOptional\":{\"before\":6,\"after\":false},\"retired\":{\"before\":5,\"after\":false}}",
         found.get("ZONE zone:a"));
-  }
-
-  /** Whether its scope is there or retired. */
-  @Test
-  void removesPermissionsThatSayNothing() {
-    Map<String, Snapshot.Scope> scopes = new TreeMap<>(STORED.scopes());
-    scopes.put("zone:old", new Snapshot.Scope("zone:old", "ZONE", null, "Old", 1, 0, 1));
-    List<Snapshot.Permission> permissions = new java.util.ArrayList<>(STORED.permissions());
-    for (String scope : List.of("zone:general", "zone:old")) {
-      permissions.add(new Snapshot.Permission("admin", scope, null, null, null, null));
-    }
-    Snapshot stored =
-        new Snapshot(
-            STORED.users(), STORED.roles(), scopes, STORED.tools(), STORED.latestVersions(), permissions);
-    Snapshot after = stored.replacedBy(ImportFile.parse(FILE));
-    assertEquals(STORED.permissions(), after.permissions());
-    String removed = "{\"empty\":{\"before\":true}}";
-    assertEquals(
-        Map.of("ROLE admin", "{\"access\":{\"zone:general\":" + removed + ",\"zone:old\":" + removed + "}}"),
-        changes(stored, after));
   }
 }

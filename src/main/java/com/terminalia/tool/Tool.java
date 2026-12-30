@@ -32,14 +32,7 @@ public record Tool(
     List<Param> params,
     Recording recording,
     /* Whether users see the command: its fixed arguments in the form, and a preview */
-    boolean showCommand,
-    /* Whether only a role that names the tool can allow it, not one that allows its zone or system */
-    boolean explicitLaunch) {
-
-  /** Always so for Podman. */
-  public boolean needsExplicitLaunch() {
-    return explicitLaunch || backend == Backend.PODMAN;
-  }
+    boolean showCommand) {
 
   public enum Backend { LOCAL, SSH, PODMAN }
 

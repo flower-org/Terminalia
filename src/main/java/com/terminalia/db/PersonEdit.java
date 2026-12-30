@@ -88,8 +88,8 @@ public record PersonEdit(
     Map<String, Snapshot.User> users = new TreeMap<>(before.users());
     users.put(user.certIdentity(), user);
     return new Snapshot(
-        users, before.roles(), before.scopes(), before.tools(), before.latestVersions(), before.permissions(),
-        before.launch(), before.variants());
+        users, before.roles(), before.scopes(), before.tools(), before.latestVersions(), before.launch(),
+        before.variants());
   }
 
   /** The user this is of, after it. */

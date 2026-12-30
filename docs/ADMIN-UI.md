@@ -2,6 +2,8 @@
 
 **Agreed design · Reviewed against `a6302c8`**
 
+**Partly superseded in 4.8.** The [permission model](PERMISSION-RULES.md) replaced roles' access entries, exceptions, limits and recording levels with launch rules on zones, systems and tools, variants, and a role's `reviewer` flag; [DESIGN.md](DESIGN.md) describes what is built. Files have one format, `format: 3`, for import and export, and the database one schema, version 11, with no upgrade. The Roles grid below is not built: launch rules change by import until the rules editor of 4.9.
+
 **The database is the master copy.** A browser save and a YAML import change the same configuration. Export gives you an editable snapshot. Terminalia never watches a file, writes to Git or reapplies YAML on startup.
 
 For example, someone exports revision 12. Sam adds Bob to Support in the browser, producing revision 13. Importing the old file would remove Bob again. Terminalia shows that difference and refuses the change. Export revision 13, carry the intended edits onto it, review and apply.
@@ -30,33 +32,38 @@ Keep a readable sequence number in History. In YAML and API requests, use one `r
 
 Print the resulting revision after apply. A team keeping comments can update that one line in the file it just applied. Never copy a newer revision onto an older file to clear a conflict. Terminalia cannot detect a manually relabelled file.
 
-Preview is optional and holds no lock across commands. Use the same comparison for preview and apply. Show additions, edits, moves, retirements, returns, disabled people, deleted roles, lost admin access and newly visible casts. Name dropped exceptions and the effect of inheritance, including in the apply report when preview was skipped.
+Preview is optional and holds no lock across commands. Use the same comparison for preview and apply. Show additions, edits, moves, retirements, returns, disabled people, deleted roles, lost admin access and newly visible casts. Name dropped launch rules and the effect of inheritance, including in the apply report when preview was skipped.
 
 ### What an export contains
 
-Export users including disabled accounts, memberships, roles and their access entries, zones, systems and current tool definitions. Include retired objects in their usual places. For example, this excerpt preserves an exception protecting old casts.
+Export users including disabled accounts, memberships, roles, zones, systems, current tool definitions and their launch rules. Include retired objects in their usual places. For example, this excerpt keeps a rule of a retired tool that denies Support what it inherits from Production.
 
 ```yaml
+format: 3
 revision: "13-87ec6580-4a48-4430-a8dc-7b697df2f592"
 zones:
   b:
     name: Production
+    launch: { roles: { rules: { support: allow } } }
     systems:
       b5: { name: Recovery }
 tools:
-  - { id: restore, zone: b, system: b5, retired: true, runAs: ops, executable: /opt/restore }
+  - id: restore
+    zone: b
+    system: b5
+    retired: true
+    runAs: ops
+    executable: /opt/restore
+    launch: { roles: { rules: { support: deny } } }
 roles:
-  support:
-    access:
-      - { zone: b, system: b5, othersRecordings: replay }
-      - { tool: restore, othersRecordings: none }
+  support: { reviewer: true }
 ```
 
 - Allow `retired: true` on zones, systems and tools. An active child needs an active parent. Retired entries are absent from launch lists. Preserve stable IDs, last placement, zone policy and inactive definitions. Don't check a retired tool against its zone's recording policy, which may have become stricter since. Check it on return.
-- **Named and omitted scopes differ.** For a named scope, even one marked retired, the file supplies the complete set of exceptions. Removing the last line above restores Support's inherited replay of old Restore casts immediately. Omitting the entire tool and its access line instead preserves the exception for Support. Removing Support itself deletes all its entries. Reject references to scopes absent from the file, apart from built-in General.
-- An omitted scope retires with its exceptions for surviving roles. Returning it by ID makes the file authoritative again. Built-in General counts as present even when implicit. Show any reset to its defaults, especially restoring own replay.
+- **Named and omitted scopes differ.** For a named scope, even one marked retired, the file supplies its complete launch rules. Removing the tool's `launch` above drops its Deny, so Support inherits the zone's Allow, and with it, once the tool is back, its old casts. Omitting the entire tool instead preserves its rules. Removing Support itself deletes its rules. Reject references to scopes absent from the file, apart from built-in General.
+- An omitted scope retires with its launch rules. Returning it by ID makes the file authoritative again. Built-in General counts as present even when implicit. Show each rule dropped on return, and what's inherited instead.
 - Omitted users are disabled and lose memberships. Apply the configured recovery admin rule before comparing. Export stored facts, never the installation setting. Accept an explicitly disabled recovery row only if that exact identity is already stored disabled. The gateway override still applies. An omitted configured admin is supplied as today, enabled without roles.
-- **Export everything or fail.** A tool or permission that is damaged in the database can't be written, and leaving it out would retire it on the next import. Name it and write no file. Before writing, read the result with the import's own parser and compare it with the database. Create the file with owner-only permissions.
+- **Export everything or fail.** A tool or launch rule that is damaged in the database can't be written, and leaving it out would retire it on the next import. Name it and write no file. Before writing, read the result with the import's own parser and compare it with the database. Create the file with owner-only permissions.
 - Sort by stable IDs for readable differences, preserving meaningful order such as arguments. Preserve types, exact text and secret references. A fresh export imported unchanged into the same installation produces no changes. Comments and formatting need not survive.
 
 **Decision 2 — Where can someone export YAML?** Restrict bulk export to the local command with database credentials. Include hidden arguments for a faithful round trip. Never resolve secrets. Literal credentials in definitions would also be exported, so protect the file and inspect it before putting it in Git. Exclude certificates, keys, server settings, terminal data, recordings, audit events and prior versions. Use a database backup for disaster recovery.
@@ -103,7 +110,7 @@ Zone        Launch       Own casts     Others' casts
 A           Allow        Download      None          [+ Exception]
 ```
 
-**Built in 4.7:** the list of roles with their members and their own settings, sensitive limits hidden. A setting for a retired scope is marked: its launch setting does nothing, while its settings for recordings still count for those launched before; adding a role with a fixed ID, changing its description, Admin and Manage all terminals; and removal. Removing a role works as an import that leaves it out: its memberships and all its settings go, also retained exceptions for retired scopes. The confirmation names each membership and setting that goes, and for each member what they lose compared with their other roles, including a command kept only within narrower limits and lower recording levels. Recording levels are compared by each recording's tool and launch path, as the gateway checks them, so recordings of a tool launched before it moved count where they were launched. Who gains or loses Manage all terminals is shown, not confirmed. Editing what a role allows waits for the [permission model](PERMISSION-RULES.md) and its rules editor, which replace the grid below.
+**Since 4.8:** the role's Admin, Reviewer and Manage all terminals flags and the kind they make, user, reviewer or admin, with the exposure confirmation when someone may newly see others' recordings; removal deletes its memberships and launch rules, and lists for each member their kind before and after and the tools they lose or gain. The rest of this paragraph describes 4.7. **Built in 4.7:** the list of roles with their members and their own settings, sensitive limits hidden. A setting for a retired scope is marked: its launch setting does nothing, while its settings for recordings still count for those launched before; adding a role with a fixed ID, changing its description, Admin and Manage all terminals; and removal. Removing a role works as an import that leaves it out: its memberships and all its settings go, also retained exceptions for retired scopes. The confirmation names each membership and setting that goes, and for each member what they lose compared with their other roles, including a command kept only within narrower limits and lower recording levels. Recording levels are compared by each recording's tool and launch path, as the gateway checks them, so recordings of a tool launched before it moved count where they were launched. Who gains or loses Manage all terminals is shown, not confirmed. Editing what a role allows waits for the [permission model](PERMISSION-RULES.md) and its rules editor, which replace the grid below.
 
 Expand only the systems and tools with exceptions. Show inheritance and parameter limits. Before reset, removal or save, show affected people, newly granted admin rights and ineffective limits. Show one count of distinct past casts of others newly covered by replay or download grants, using launch paths and excluding deleted and expired casts. Count through 1,001 to distinguish exactly 1,000 from “more than 1,000”. Label this potential exposure since some members may already have access. Explain that removing a role also drops retired exceptions.
 

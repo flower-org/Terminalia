@@ -1,7 +1,6 @@
 package com.terminalia.db;
 
 import com.terminalia.db.Configuration.Revision;
-import com.terminalia.db.Snapshot.Permission;
 import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.Limit;
@@ -14,7 +13,6 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -219,12 +217,6 @@ public final class Export {
         problems);
     compare("user ", snapshot.users().keySet(), file.users().stream().map(ImportFile.User::certIdentity).toList(),
         id -> id, problems);
-    compare(
-        "role ",
-        snapshot.permissions().stream().map(p -> List.of(p.role(), p.scope())).toList(),
-        file.permissions().stream().map(p -> List.of(p.role(), p.scope())).toList(),
-        pair -> pair.get(0) + ": access to " + pair.get(1),
-        problems);
     if (!problems.isEmpty()) {
       throw new DamagedException(problems);
     }
@@ -275,7 +267,6 @@ public final class Export {
       Map<String, Object> values = new LinkedHashMap<>();
       values.put("name", zone.name());
       values.put("recordingOptional", flag(zone.recordingOptional(), where + ": recordingOptional", problems));
-      values.put("ownReplay", flag(zone.ownReplay(), where + ": ownReplay", problems));
       retired(values, zone, where, problems);
       launch(snapshot, values, zone.id(), where, problems);
       Map<String, Object> systems = new LinkedHashMap<>();
@@ -394,7 +385,6 @@ public final class Export {
     if (tool.showCommand()) {
       values.put("showCommand", true);
     }
-    // Launch rules took the place of explicitLaunch: a definition stored before may still have it
     return values;
   }
 
@@ -411,7 +401,6 @@ public final class Export {
     put(values, "system", path.system());
     retired(values, scope, where, problems);
     values.put("variantOf", variant.of());
-    put(values, "generatedFor", variant.role());
     Map<String, Limit> own = CommandResolver.limits(tool);
     if (!snapshot.tools().containsKey(variant.of()) || snapshot.variants().containsKey(variant.of())) {
       problems.add(where + ": its base " + variant.of() + " isn't a tool that's stored, or is a variant itself");
@@ -579,9 +568,8 @@ public final class Export {
     return type == Tool.Type.INTEGER ? number.toBigIntegerExact() : number;
   }
 
+  /** With both flags as stored: an admin role's reviewer flag says what's left if admin is taken away. */
   private static Map<String, Object> roles(Snapshot snapshot, List<String> problems) {
-    Map<String, List<Permission>> access = new TreeMap<>();
-    snapshot.permissions().forEach(p -> access.computeIfAbsent(p.role(), role -> new ArrayList<>()).add(p));
     Map<String, Object> roles = new LinkedHashMap<>();
     for (Snapshot.Role role : snapshot.roles().values()) {
       String where = "role " + role.id();
@@ -593,54 +581,12 @@ public final class Export {
       if (flag(role.admin(), where + ": admin", problems)) {
         values.put("admin", true);
       }
-      List<Object> entries = new ArrayList<>();
-      access.getOrDefault(role.id(), List.of()).stream()
-          .sorted(
-              Comparator.comparingInt((Permission p) -> KINDS.indexOf(kind(snapshot, p.scope())))
-                  .thenComparing(Permission::scope))
-          .forEach(p -> entries.add(entry(snapshot, p, problems)));
-      if (!entries.isEmpty()) {
-        values.put("access", entries);
+      if (flag(role.reviewer(), where + ": reviewer", problems)) {
+        values.put("reviewer", true);
       }
       roles.put(role.id(), values);
     }
     return roles;
-  }
-
-  private static String kind(Snapshot snapshot, String scope) {
-    Snapshot.Scope stored = snapshot.scopes().get(scope);
-    return stored == null ? "" : stored.kind();
-  }
-
-  private static Map<String, Object> entry(Snapshot snapshot, Permission permission, List<String> problems) {
-    String where = "role " + permission.role() + ": access to " + permission.scope();
-    Map<String, Object> values = new LinkedHashMap<>();
-    String scope = permission.scope();
-    switch (kind(snapshot, scope)) {
-      case "ZONE" -> values.put("zone", ToolPath.of(scope, "", "").zone());
-      case "SYSTEM" -> {
-        ToolPath path = ToolPath.of(scope, "", "");
-        values.put("zone", path.zone());
-        values.put("system", Objects.requireNonNull(path.system()));
-      }
-      case "TOOL" -> values.put("tool", ToolPath.toolOf(scope));
-      default -> problems.add(where + ": there's no such zone, system or tool");
-    }
-    if (permission.launch() != null || permission.limits() != null) {
-      // Of version 8: the upgrade writes them as launch rules and variants
-      problems.add(where + ": it has a launch setting or limits, which launch rules have taken the place of");
-    }
-    List<String> levels = List.of("NONE", "REPLAY", "DOWNLOAD");
-    if (permission.own() != null) {
-      values.put("ownRecordings", setting(permission.own(), levels, where + ": ownRecordings", problems));
-    }
-    if (permission.others() != null) {
-      values.put("othersRecordings", setting(permission.others(), levels, where + ": othersRecordings", problems));
-    }
-    if (permission.isEmpty()) {
-      problems.add(where + ": it has no settings");
-    }
-    return values;
   }
 
   private static String setting(String stored, List<String> valid, String what, List<String> problems) {

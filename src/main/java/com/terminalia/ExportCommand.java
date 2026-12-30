@@ -90,7 +90,7 @@ final class ExportCommand {
       err.println("Nothing was exported: " + e + ". " + removed(file, created));
       return 1;
     }
-    // The top-level key, wherever it is: format 2 has its format first
+    // The top-level key, wherever it is: the export writes format first
     String revision = yaml.lines().filter(line -> line.startsWith("revision: ")).findFirst().orElse("a file");
     out.println("Exported " + revision + " to " + file);
     return 0;

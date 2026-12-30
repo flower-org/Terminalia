@@ -22,7 +22,7 @@ class AdminControllersTest {
   @Test
   void neverSendsWhatsHidden() {
     var person =
-        new EffectiveAccess.Person("id", "bob@example.com", "Bob", true, List.of("support"), true, false, List.of(), List.of());
+        new EffectiveAccess.Person("id", "bob@example.com", "Bob", true, List.of("support"), true, false, List.of(), List.of(), List.of());
     var limits =
         List.of(
             new EffectiveAccess.ShownLimit("token", true, List.of("dummy-hidden"), BigDecimal.ONE, BigDecimal.TEN),
@@ -40,7 +40,7 @@ class AdminControllersTest {
             AdminControllers.access(
                 new People.Details(
                     new Revision(13, "87ec6580-4a48-4430-a8dc-7b697df2f592"),
-                    new EffectiveAccess.Details(person, List.of(launch), List.of()),
+                    new EffectiveAccess.Details(person, List.of(launch)),
                     null)));
     assertFalse(sent.contains("dummy-hidden"), sent);
     // Neither has values: an empty list would say that none is allowed

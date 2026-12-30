@@ -16,7 +16,7 @@ import org.junit.jupiter.api.io.TempDir;
 /** The file is made by the export, only for its owner, and written in one go: never over another, or through a link. */
 class ExportCommandTest {
   private static final String YAML =
-      "format: 2\nrevision: 1-87ec6580-4a48-4430-a8dc-7b697df2f592\nusers: []\n😀 é\n";
+      "format: 3\nrevision: 1-87ec6580-4a48-4430-a8dc-7b697df2f592\nusers: []\n😀 é\n";
 
   @TempDir Path dir;
 

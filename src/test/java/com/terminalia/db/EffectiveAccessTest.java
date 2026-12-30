@@ -8,10 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.terminalia.db.EffectiveAccess.Kind;
 import com.terminalia.db.EffectiveAccess.Launch;
 import com.terminalia.db.EffectiveAccess.LaunchSource;
-import com.terminalia.db.EffectiveAccess.Recordings;
 import com.terminalia.db.EffectiveAccess.Scope;
 import com.terminalia.db.EffectiveAccess.ShownLimit;
-import com.terminalia.tool.Access.Level;
+import com.terminalia.tool.RecordingAccess;
 import com.terminalia.tool.ImportFile;
 import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.ToolAccess;
@@ -24,16 +23,16 @@ import tools.jackson.databind.node.ObjectNode;
 
 /** What the People page says of Bob, and why. Without a database. */
 class EffectiveAccessTest {
+  /**
+   * Support sees others' recordings, and launches what's in system b5, but not Restore backup, and Verify backup only for
+   * reporting, as a variant; ops launches all of Verify backup. Purge and the Podman sandbox let nobody in.
+   */
   static final String FILE =
       """
+      format: 3
       roles:
-        support:
-          access:
-            - { zone: b, system: b5, launch: allow, othersRecordings: replay }
-            - { tool: verify-backup, launch: allow, limits: { database: [reporting] } }
-            - { tool: restore-backup, launch: none, othersRecordings: none }
-            - { tool: old-restore, othersRecordings: none }
-        ops: { access: [{ tool: verify-backup, launch: allow }] }
+        support: { reviewer: true }
+        ops: {}
         admins: { admin: true }
         managers: { manageTerminals: true }
       users:
@@ -43,9 +42,8 @@ class EffectiveAccessTest {
       zones:
         b:
           name: Production
-          ownReplay: true
-          systems: { b5: { name: Recovery } }
-        c: { name: Other, ownReplay: false }
+          systems: { b5: { name: Recovery, launch: { roles: { rules: { support: allow } } } } }
+        c: { name: Other }
       tools:
         - id: verify-backup
           name: Verify backup
@@ -57,8 +55,28 @@ class EffectiveAccessTest {
           params:
             database: { type: enum, values: [orders, reporting] }
             token: { type: string, sensitive: true }
-        - { id: restore-backup, name: Restore backup, zone: b, system: b5, runAs: ops, executable: /opt/restore }
-        - { id: purge, name: Purge, zone: b, system: b5, runAs: ops, executable: /opt/purge, explicitLaunch: true }
+          launch: { roles: { rules: { ops: allow, support: deny } } }
+        - id: verify-backup-support
+          name: Verify backup (support)
+          zone: b
+          system: b5
+          variantOf: verify-backup
+          limits: { database: [reporting] }
+          launch: { all: deny, roles: { mode: replace, rules: { support: allow } }, users: { mode: replace } }
+        - id: restore-backup
+          name: Restore backup
+          zone: b
+          system: b5
+          runAs: ops
+          executable: /opt/restore
+          launch: { roles: { rules: { support: deny } } }
+        - id: purge
+          name: Purge
+          zone: b
+          system: b5
+          runAs: ops
+          executable: /opt/purge
+          launch: { all: deny, roles: { mode: replace }, users: { mode: replace } }
         - id: sandbox
           name: Sandbox
           zone: b
@@ -67,18 +85,14 @@ class EffectiveAccessTest {
           runAs: sandbox
           executable: /usr/bin/python3
           container: { image: "localhost/python:3" }
+          launch: { all: deny, roles: { mode: replace }, users: { mode: replace } }
         - { id: old-restore, name: Old restore, zone: b, system: b5, runAs: ops, executable: /opt/old, retired: true }
         - { id: elsewhere, name: Elsewhere, zone: c, runAs: ops, executable: /bin/true }
       """;
 
-  /** As version 8 stored it: launch settings in the roles' permissions, without rules. For the migration's tests. */
+  /** As an import stores the file. */
   static Snapshot stored(String yaml) {
     return Snapshot.EMPTY.replacedBy(ImportFile.parse(yaml));
-  }
-
-  /** As the gateway has it: a file of format 1 through the migration, as the upgrade and the import translate it. */
-  static Snapshot migrated(String yaml) {
-    return Snapshot.EMPTY.imported(ImportFile.parse(yaml));
   }
 
   private static EffectiveAccess.Details bob(Snapshot snapshot, String admin) {
@@ -100,13 +114,6 @@ class EffectiveAccessTest {
   private static boolean listed(Snapshot snapshot, String identity, String tool) {
     return EffectiveAccess.of(snapshot, snapshot.users().get(identity).id(), null).orElseThrow().launches().stream()
         .anyMatch(l -> l.tool().id().equals(tool));
-  }
-
-  private static Recordings recordings(EffectiveAccess.Details details, Kind kind, String id) {
-    return details.recordings().stream()
-        .filter(r -> r.scope().kind() == kind && r.scope().id().equals(id))
-        .findFirst()
-        .orElseThrow();
   }
 
   @Test
@@ -172,7 +179,7 @@ class EffectiveAccessTest {
    */
   @Test
   void agreesWithWhatTheGatewayAllows() {
-    for (Snapshot snapshot : List.of(LaunchFixture.snapshot(), migrated(FILE))) {
+    for (Snapshot snapshot : List.of(LaunchFixture.snapshot(), stored(FILE))) {
       for (Snapshot.User user : snapshot.users().values()) {
         List<ToolStore.RuleRow> rows = LaunchFixture.ruleRows(snapshot, user);
         LaunchRules rules = ToolStore.rules(rows);
@@ -196,39 +203,32 @@ class EffectiveAccessTest {
     }
   }
 
+  /**
+   * The kind, and what gives it: support's settings for others' recordings made it a reviewer as the file was read,
+   * and the admin role is an admin. Being the admin the settings name gives no kind.
+   */
   @Test
-  void explainsRecordingsByWhereTheyWereLaunched() {
-    EffectiveAccess.Details bob = bob(migrated(FILE), null);
-    // Everyone's own, by the zone's default
-    Recordings zone = recordings(bob, Kind.ZONE, "b");
-    assertEquals(Level.REPLAY, zone.own());
-    assertNull(zone.ownSources().get(0).role());
-    assertEquals(Level.NONE, zone.others());
-
-    Recordings system = recordings(bob, Kind.SYSTEM, "b5");
-    assertEquals(Level.REPLAY, system.others());
-    assertEquals("support", system.othersSources().get(0).role());
-
-    // The tool's own setting takes the zone's place, wherever it was launched
-    Recordings restore = recordings(bob, Kind.TOOL, "restore-backup");
-    assertEquals(Level.NONE, restore.others());
-    assertEquals(Level.NONE, restore.othersSources().get(0).level());
-    assertEquals(Kind.SYSTEM, restore.othersSources().get(0).overrides().kind());
-    assertEquals("b5", restore.path().system());
-    assertEquals(List.of(new EffectiveAccess.ToolSetting("support", null, Level.NONE)), restore.settings());
-
-    // Also while it's retired: the exception stays, for what it recorded
-    Recordings old = recordings(bob, Kind.TOOL, "old-restore");
-    assertTrue(old.scope().retired());
-    assertEquals(Level.NONE, old.others());
-    assertEquals(List.of(new EffectiveAccess.ToolSetting("support", null, Level.NONE)), old.settings());
-    // And nothing of a zone where nothing gives anything
-    assertTrue(bob.recordings().stream().noneMatch(r -> r.scope().id().equals("c")), bob.recordings().toString());
+  void saysWhatKindSomeoneIsAndWhy() {
+    Snapshot snapshot = stored(FILE);
+    EffectiveAccess.Person bob = bob(snapshot, null).person();
+    assertEquals(RecordingAccess.Kind.REVIEWER, bob.kind());
+    assertEquals(List.of("support"), bob.kindRoles());
+    EffectiveAccess.Person carol =
+        EffectiveAccess.of(snapshot, snapshot.users().get("carol@example.com").id(), null).orElseThrow().person();
+    assertEquals(RecordingAccess.Kind.ADMIN, carol.kind());
+    assertEquals(List.of("admins"), carol.kindRoles());
+    EffectiveAccess.Person alice =
+        EffectiveAccess.of(snapshot, snapshot.users().get("alice@example.com").id(), "alice@example.com")
+            .orElseThrow()
+            .person();
+    assertTrue(alice.admin());
+    assertEquals(RecordingAccess.Kind.USER, alice.kind());
+    assertEquals(List.of(), alice.kindRoles());
   }
 
   @Test
   void tellsAdminFromManagingTerminals() {
-    Snapshot snapshot = migrated(FILE);
+    Snapshot snapshot = stored(FILE);
     List<EffectiveAccess.Person> people = EffectiveAccess.people(snapshot, "carol@example.com");
     assertEquals(List.of("Alice", "Bob", "Carol"), people.stream().map(EffectiveAccess.Person::displayName).toList());
     EffectiveAccess.Person alice = people.get(0);
@@ -254,7 +254,7 @@ class EffectiveAccessTest {
   /** Stored, though the import refuses it: a variant that limits a sensitive parameter. */
   @Test
   void neverShowsLimitsOfSensitiveParameters() {
-    Snapshot snapshot = migrated(FILE);
+    Snapshot snapshot = stored(FILE);
     assertTrue(snapshot.variants().containsKey("verify-backup-support"), snapshot.variants().toString());
     Snapshot damaged =
         defined(snapshot, "verify-backup-support", d -> {
@@ -277,8 +277,8 @@ class EffectiveAccessTest {
       java.util.function.UnaryOperator<Map<String, Snapshot.Scope>> scopes) {
     return new Snapshot(
         snapshot.users(), snapshot.roles(), scopes.apply(new java.util.TreeMap<>(snapshot.scopes())),
-        tools.apply(new java.util.TreeMap<>(snapshot.tools())), snapshot.latestVersions(), snapshot.permissions(),
-        snapshot.launch(), snapshot.variants());
+        tools.apply(new java.util.TreeMap<>(snapshot.tools())), snapshot.latestVersions(), snapshot.launch(),
+        snapshot.variants());
   }
 
   /** Its stored definition, changed. */
@@ -298,7 +298,7 @@ class EffectiveAccessTest {
   /** Each tool on its own: one that can't be read, or lacks something, says so, and the others are still explained. */
   @Test
   void aDamagedDefinitionSpoilsOnlyItsOwnExplanation() {
-    Snapshot snapshot = migrated(FILE);
+    Snapshot snapshot = stored(FILE);
     for (Snapshot damaged :
         List.of(
             defined(snapshot, "verify-backup", d -> d.remove("id")),
@@ -325,7 +325,7 @@ class EffectiveAccessTest {
   /** As the gateway reads it: a tool whose row points elsewhere, or that's in what's retired, can't be launched. */
   @Test
   void agreesWithTheGatewayOnWhereAToolIs() {
-    Snapshot snapshot = migrated(FILE);
+    Snapshot snapshot = stored(FILE);
     Snapshot elsewhere =
         with(snapshot, tools -> {
           Snapshot.StoredTool stored = tools.get("verify-backup");
@@ -343,11 +343,13 @@ class EffectiveAccessTest {
           });
       EffectiveAccess.Details bob = bob(without, null);
       assertTrue(bob.launches().stream().noneMatch(l -> l.path().zone().equals("b")), retired + ": " + bob.launches());
-      // What was recorded there stays as it was
-      Recordings system = recordings(bob, Kind.SYSTEM, "b5");
-      assertEquals(Level.REPLAY, system.others(), retired);
-      assertEquals(retired.equals("system:b/b5"), system.scope().retired());
-      assertEquals(Level.NONE, recordings(bob, Kind.TOOL, "restore-backup").others());
+      // Still a reviewer, but of nothing there: recordings follow launch
+      assertEquals(RecordingAccess.Kind.REVIEWER, bob.person().kind());
+      Snapshot.User user = without.users().get("bob@example.com");
+      assertTrue(
+          Launchability.recordings(without, Launchability.usable(without), user).tools().stream()
+              .noneMatch(t -> t.equals("verify-backup") || t.equals("restore-backup")),
+          retired);
     }
   }
 

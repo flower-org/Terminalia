@@ -35,7 +35,8 @@ public final class People {
       List<RoleChoice> roles) {}
 
   /** A role someone can be given. */
-  public record RoleChoice(String id, @Nullable String description, boolean admin, boolean manageTerminals) {}
+  public record RoleChoice(
+      String id, @Nullable String description, boolean admin, boolean reviewer, boolean manageTerminals) {}
 
   /**
    * The last change to someone's user.
@@ -58,7 +59,8 @@ public final class People {
                 revision, configuredAdmin, configuredAdmin != null && snapshot.users().containsKey(configuredAdmin),
                 EffectiveAccess.people(snapshot, configuredAdmin),
                 snapshot.roles().values().stream()
-                    .map(r -> new RoleChoice(r.id(), r.description(), r.admin() == 1, r.manageTerminals() == 1))
+                    .map(r -> new RoleChoice(
+                        r.id(), r.description(), r.admin() == 1, r.reviewer() == 1, r.manageTerminals() == 1))
                     .toList()));
   }
 

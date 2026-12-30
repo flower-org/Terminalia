@@ -111,49 +111,20 @@ function launchChangeText(change) {
   return `May launch ${change.tool.name} (${where(change)}) now${again}: ${why}.`;
 }
 
-const LEVEL = { NONE: 'none', REPLAY: 'replay', DOWNLOAD: 'replay and download' };
 const capital = (text) => text[0].toUpperCase() + text.slice(1);
 
-/** What this one gives, as each role may give another level. */
-function recordingSourceText(source) {
-  if (source.role == null) return `Replay, by the default of ${place(source.scope)}: everyone may replay their own.`;
-  if (source.level === 'NONE') return `None through ${source.role}, on ${place(source.scope)}, overriding what it gives for ${place(source.overrides)}.`;
-  return `${capital(LEVEL[source.level])} through ${source.role}, on ${place(source.scope)}.`;
-}
+/** Which recordings each kind sees, of the tools they may launch now. Of other tools, nobody sees any. */
+const KIND = { USER: 'user', REVIEWER: 'reviewer', ADMIN: 'admin' };
+const SEES = {
+  USER: 'their own recordings of the tools they may launch',
+  REVIEWER: "everyone's recordings of the tools they may launch",
+  ADMIN: "everyone's recordings of the tools they may launch",
+};
 
-function levelLine(whose, level, sources) {
-  return element(
-    'p',
-    { className: level === 'NONE' ? 'soft' : '' },
-    `${whose}: ${LEVEL[level]}.`,
-    ...sources.map((source) => ` ${recordingSourceText(source)}`),
-  );
-}
-
-function settingText({ role, own, others }) {
-  const parts = [];
-  if (own) parts.push(`own ${LEVEL[own]}`);
-  if (others) parts.push(`others' ${LEVEL[others]}`);
-  return `${role}: ${parts.join(', ')}`;
-}
-
-function recordingItem(rights) {
-  const tool = rights.scope.kind === 'TOOL';
-  const where = rights.zone ? [rights.zone.name, rights.system?.name].filter(Boolean).join(' / ') : null;
-  return element(
-    'li',
-    {},
-    element('strong', { textContent: place(rights.scope) }),
-    tool
-      ? element('p', {
-          className: 'soft',
-          textContent: `Their roles' settings for this tool count wherever a recording of it was launched: ${rights.settings.map(settingText).join('; ')}.`
-            + (where ? ` What it inherits goes by where each was launched; below, for those launched where it is now, ${where}. Moving it doesn't move access to its earlier recordings` : ''),
-        })
-      : null,
-    where || !tool ? levelLine('Their own', rights.own, rights.ownSources) : null,
-    where || !tool ? levelLine("Others'", rights.others, rights.othersSources) : null,
-  );
+function kindLine(person) {
+  const through = person.kindRoles.length ? `, through ${person.kindRoles.join(', ')}` : '';
+  const recovery = person.recoveryAdmin && person.kind !== 'ADMIN' ? ' Being the admin the settings name gives no more.' : '';
+  return `${capital(KIND[person.kind])}${through}: sees ${SEES[person.kind]}.${recovery}`;
 }
 
 function adminLine(person) {
@@ -177,7 +148,7 @@ function details(access) {
     { className: 'person' },
     element('p', { textContent: `${signInLine(person)}. Roles: ${person.roles.join(', ') || 'none'}` }),
     element('p', { textContent: adminLine(person) }),
-    element('p', { className: 'soft', textContent: 'Being an admin gives no rights to tools or recordings.' }),
+    element('p', { className: 'soft', textContent: 'Being an admin gives no rights to tools.' }),
     element('p', {
       textContent: person.manageTerminals ? `Manages all terminals, through ${person.manageRoles.join(', ')}` : "Doesn't manage others' terminals",
     }),
@@ -186,13 +157,11 @@ function details(access) {
       ? element('ul', { className: 'list' }, ...access.launches.map(launchItem))
       : element('p', { className: 'soft', textContent: 'No role of theirs allows a tool' }),
     element('h3', { textContent: 'Recordings' }),
+    element('p', { textContent: kindLine(person) }),
     element('p', {
       className: 'soft',
-      textContent: 'A recording goes by where its tool was when it was launched, and by any setting for the tool itself.',
+      textContent: 'A recording goes by its tool, wherever that was then. Of a tool they may not launch now, they see none, not even their own.',
     }),
-    access.recordings.length
-      ? element('ul', { className: 'list' }, ...access.recordings.map(recordingItem))
-      : element('p', { className: 'soft', textContent: "They may replay no one's recordings, not even their own" }),
     element('p', { className: 'soft', textContent: `Revision ${access.revision}` }),
   );
 }
@@ -201,6 +170,7 @@ function marks(person) {
   return [
     person.enabled ? null : 'disabled',
     person.recoveryAdmin ? 'recovery admin' : person.admin ? 'admin' : null,
+    person.kind === 'REVIEWER' ? 'reviewer' : null,
     person.manageTerminals ? 'manages terminals' : null,
   ].filter(Boolean).join(' · ');
 }
@@ -276,7 +246,8 @@ function impactLines(answer, confirm) {
   }
   if (i.exposure) {
     const count = i.exposureCapped ? `More than ${i.exposure - 1}` : String(i.exposure);
-    shown.push(confirm('recordings', `${count} of others' recordings become visible to them, also those made earlier.`));
+    const who = i.exposedPeople?.length ? `, to ${list(i.exposedPeople)}` : '';
+    shown.push(confirm('recordings', `${count} of others' recordings become visible${who}, also those made earlier.`));
   }
   if (i.ownAdminLost) {
     shown.push(element('p', { className: 'error', textContent: 'You are taking away your own admin rights: once saved, you can no longer see or change this page.' }));
@@ -503,7 +474,7 @@ function editor(person, revision, done) {
     });
     const labels = roleBoxes.map((box, i) => {
       const role = roleList[i];
-      const marks = [role.admin ? 'admin' : null, role.manageTerminals ? 'manages terminals' : null].filter(Boolean).join(', ');
+      const marks = [role.admin ? 'admin' : role.reviewer ? 'reviewer' : null, role.manageTerminals ? 'manages terminals' : null].filter(Boolean).join(', ');
       return element(
         'label',
         { className: 'check' },
@@ -746,44 +717,28 @@ let rolesRevision = '';
 /** Items of the role list with an editor open, by role: kept when the list is shown again, with what was typed. */
 const roleEditing = new Map();
 
-/** A role's own setting for a zone, system or tool, as stored. */
+/** A role's own launch rule for a zone, system or tool, as stored. */
 function roleSettingText(setting) {
-  const parts = [];
-  if (setting.launch === 'ALLOW') {
-    parts.push('launch: allow');
-  } else if (setting.launch === 'DENY') {
-    parts.push('launch: deny');
-  }
-  if (setting.own) parts.push(`own recordings: ${LEVEL[setting.own]}`);
-  if (setting.others) parts.push(`others' recordings: ${LEVEL[setting.others]}`);
-  // While retired, nothing can be launched there; recordings made before still go by its settings for them
-  const recordings = setting.own || setting.others;
-  const retired = !setting.retired
-    ? ''
-    : setting.launch && recordings
-      ? ". Retired: its launch rule does nothing now, but its settings for recordings still count for those made earlier"
-      : setting.launch
-        ? '. Retired: kept, but its launch rule does nothing now'
-        : '. Retired: its settings for recordings still count for those made earlier';
+  const retired = setting.retired ? '. Retired: kept, but its launch rule does nothing now' : '';
   const problem = setting.problem ? `. As stored, ${setting.problem}` : '';
-  return `${capital(place(setting.scope))}: ${parts.join('; ') || 'nothing of its own'}${problem}${retired}`;
+  return `${capital(place(setting.scope))}: launch: ${setting.launch.toLowerCase()}${problem}${retired}`;
 }
 
 function settingsList(settings) {
   return settings.length
     ? element('ul', { className: 'settings' }, ...settings.map((s) => element('li', { className: s.retired ? 'soft' : '', textContent: roleSettingText(s) })))
-    : element('p', { className: 'soft', textContent: 'No settings of its own' });
+    : element('p', { className: 'soft', textContent: 'No launch rules of its own' });
 }
 
-const roleMarks = (role) => [role.admin ? 'admin' : null, role.manageTerminals ? 'manages all terminals' : null].filter(Boolean).join(' · ');
+const roleMarks = (role) => [KIND[role.kind], role.admin && role.reviewer ? 'reviewer if not admin' : null, role.manageTerminals ? 'manages all terminals' : null].filter(Boolean).join(' · ');
 const memberText = (member) => `${member.displayName} (${member.certIdentity})${member.signsIn ? '' : ', disabled'}`;
 
 /** What a role is now, said briefly: beside what was typed, when another change came first. */
-const roleNow = (role) => `Now: ${role.description ? `"${role.description}", ` : 'no description, '}${role.admin ? 'admin' : 'not admin'}, ${role.manageTerminals ? 'manages all terminals' : "doesn't manage all terminals"}.`;
+const roleNow = (role) => `Now: ${role.description ? `"${role.description}", ` : 'no description, '}${role.admin ? 'admin' : 'not admin'}, ${role.reviewer ? 'reviewer' : 'not reviewer'}, ${role.manageTerminals ? 'manages all terminals' : "doesn't manage all terminals"}.`;
 
 /**
- * A form to add a role, or change one: its description, and whether it makes admins or manages all terminals. As for
- * people, only what was changed here is sent.
+ * A form to add a role, or change one: its description, and whether it makes admins or reviewers or manages all
+ * terminals. As for people, only what was changed here is sent.
  *
  * @param role null to add one
  * @param revision what the form starts from: the one the role was shown at
@@ -797,6 +752,16 @@ function roleEditor(role, revision, done) {
   const admin = element('input', { type: 'checkbox', checked: Boolean(role?.admin) });
   admin.dataset.flag = 'admin';
   let adminStart = admin.checked;
+  const reviewer = element('input', { type: 'checkbox', checked: Boolean(role?.reviewer) });
+  reviewer.dataset.flag = 'reviewer';
+  let reviewerStart = reviewer.checked;
+  const kind = element('p', { className: 'soft' });
+  const showKind = () => {
+    const now = admin.checked ? 'ADMIN' : reviewer.checked ? 'REVIEWER' : 'USER';
+    kind.textContent = `So its members are of kind ${KIND[now]}, at least: they see ${SEES[now]}.`
+      + (admin.checked ? ` Without admin, they would be ${reviewer.checked ? 'reviewers' : 'users'}.` : '');
+  };
+  showKind();
   const manage = element('input', { type: 'checkbox', checked: Boolean(role?.manageTerminals) });
   manage.dataset.flag = 'manageTerminals';
   let manageStart = manage.checked;
@@ -807,11 +772,13 @@ function roleEditor(role, revision, done) {
       change.id = id.value.trim();
       if (description.value.trim()) change.description = description.value;
       change.admin = admin.checked;
+      change.reviewer = reviewer.checked;
       change.manageTerminals = manage.checked;
       return change;
     }
     if (description.value !== descriptionStart && description.value !== (base.description ?? '')) change.description = description.value;
     if (admin.checked !== adminStart && admin.checked !== base.admin) change.admin = admin.checked;
+    if (reviewer.checked !== reviewerStart && reviewer.checked !== Boolean(base.reviewer)) change.reviewer = reviewer.checked;
     if (manage.checked !== manageStart && manage.checked !== base.manageTerminals) change.manageTerminals = manage.checked;
     return change;
   }
@@ -834,10 +801,14 @@ function roleEditor(role, revision, done) {
     const adminTouched = admin.checked !== adminStart;
     adminStart = now.admin;
     if (!adminTouched) admin.checked = now.admin;
+    const reviewerTouched = reviewer.checked !== reviewerStart;
+    reviewerStart = Boolean(now.reviewer);
+    if (!reviewerTouched) reviewer.checked = reviewerStart;
+    showKind();
     const manageTouched = manage.checked !== manageStart;
     manageStart = now.manageTerminals;
     if (!manageTouched) manage.checked = now.manageTerminals;
-    if (was.description !== now.description || was.admin !== now.admin || was.manageTerminals !== now.manageTerminals) {
+    if (was.description !== now.description || was.admin !== now.admin || Boolean(was.reviewer) !== Boolean(now.reviewer) || was.manageTerminals !== now.manageTerminals) {
       notice.textContent = `Someone else changed ${now.id} meanwhile. ${roleNow(now)} Your changes are kept below: review them, and save again.`;
     }
     return true;
@@ -850,9 +821,11 @@ function roleEditor(role, revision, done) {
         ? element('p', { className: 'soft', textContent: `Role ${role.id}. Its id can't be changed.` })
         : element('label', {}, "Id: lowercase letters, digits and dashes. It can't be changed later", id),
       element('label', {}, 'Description', description),
-      element('label', { className: 'check' }, admin, 'Admin: its members may change everything here, also their own rights'),
+      element('label', { className: 'check' }, admin, "Admin: its members may change everything here, also their own rights, delete recordings, and see everyone's recordings of the tools they may launch"),
+      element('label', { className: 'check' }, reviewer, "Reviewer: its members see everyone's recordings of the tools they may launch, not only their own. An admin role does anyway: this says what's left without admin"),
+      kind,
       element('label', { className: 'check' }, manage, 'Manages all terminals: its members may see and end everyone\'s'),
-      element('p', { className: 'soft', textContent: 'What it allows changes only by import, for now.' }),
+      element('p', { className: 'soft', textContent: 'What it may launch changes only by import, for now.' }),
     ],
     previewPath: () => {
       if (!base && !id.value.trim()) return null;
@@ -871,14 +844,14 @@ function roleEditor(role, revision, done) {
     refresh,
     done,
   });
-  for (const input of [id, description, admin, manage]) {
+  for (const input of [id, description, admin, reviewer, manage]) {
     input.addEventListener('input', control.changed);
   }
+  admin.addEventListener('input', showKind);
+  reviewer.addEventListener('input', showKind);
   if (role) control.changed();
   return control.form;
 }
-
-const levelChange = (before, after) => `${LEVEL[before]} → ${LEVEL[after]}`;
 
 /** What one of a role's members loses without it, compared with what their other roles still give. */
 function lossItem(loss, you) {
@@ -891,13 +864,8 @@ function lossItem(loss, you) {
   for (const change of loss.launches) {
     lines.push(element('p', { className: change.allowed ? '' : 'soft', textContent: launchChangeText(change) }));
   }
-  for (const lost of loss.recordings) {
-    const parts = [];
-    if (lost.ownAfter !== lost.ownBefore) parts.push(`their own ${levelChange(lost.ownBefore, lost.ownAfter)}`);
-    if (lost.othersAfter !== lost.othersBefore) parts.push(`others' ${levelChange(lost.othersBefore, lost.othersAfter)}`);
-    const where = [lost.zone?.name, lost.system?.name].filter(Boolean).join(' / ');
-    const which = lost.scope.kind === 'TOOL' ? `Recordings of ${place(lost.scope)} launched in ${where}` : `Recordings of ${place(lost.scope)}, of its tools without an exception`;
-    lines.push(element('p', { textContent: `${which}: ${parts.join('; ')}.` }));
+  if (loss.kindAfter !== loss.kindBefore) {
+    lines.push(element('p', { textContent: `No longer a ${KIND[loss.kindBefore]}, but a ${KIND[loss.kindAfter]}: sees ${SEES[loss.kindAfter]}.` }));
   }
   if (!lines.length) lines.push(element('p', { className: 'soft', textContent: 'Loses nothing: their other roles give all of it.' }));
   return element('li', {}, element('strong', { textContent: who }), element('p', { className: 'soft', textContent: others }), ...lines);

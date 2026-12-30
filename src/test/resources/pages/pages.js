@@ -135,21 +135,21 @@ async function mayDownload(page) {
 /** Someone, as GET /admin/people has them. */
 const person = (name, identity, more) => ({
   id: name.toLowerCase(), certIdentity: identity, displayName: name, enabled: true, signsIn: true, roles: [], admin: false,
-  recoveryAdmin: false, adminRoles: [], manageTerminals: false, manageRoles: [], ...more,
+  recoveryAdmin: false, adminRoles: [], kind: 'USER', kindRoles: [], manageTerminals: false, manageRoles: [], ...more,
 });
 const ALICE = person('Alice', 'alice@example.com', { roles: ['staff'], admin: true, recoveryAdmin: true, manageTerminals: true, manageRoles: ['staff'] });
 const BOB = person('Bob', 'Bob@Example.com', { roles: ['support'] });
 const ROLES = [
-  { id: 'staff', admin: false, manageTerminals: true },
-  { id: 'support', admin: false, manageTerminals: false },
-  { id: 'admins', admin: true, manageTerminals: false },
+  { id: 'staff', admin: false, reviewer: false, manageTerminals: true },
+  { id: 'support', admin: false, reviewer: true, manageTerminals: false },
+  { id: 'admins', admin: true, reviewer: false, manageTerminals: false },
 ];
 const PEOPLE = {
   revision: '13-87ec6580', readOnly: false, roles: ROLES, recoveryAdmin: { certIdentity: 'alice@example.com', stored: true },
   items: [ALICE, BOB],
 };
 const GENERAL = { kind: 'ZONE', id: 'general', zone: 'general', name: 'General', retired: false };
-const accessOf = (who, more) => ({ revision: '13-87ec6580', person: who, launches: [], recordings: [], ...more });
+const accessOf = (who, more) => ({ revision: '13-87ec6580', person: who, launches: [], ...more });
 
 async function openAdmin(page, people = PEOPLE) {
   (await page.request('GET', '/me')).answer(200, { id: 'alice', displayName: 'Alice', roles: [], admin: true });
@@ -166,7 +166,7 @@ const details = (name) => personItem(name).querySelectorAll('.person');
 /** What a change does, as a preview has it. */
 const impactOf = (more) => ({
   needs: [], newAdmins: [], lostAdmins: [], ownAdminLost: false, disabled: [], runningTerminals: 0, exposure: 0,
-  exposureCapped: false, ...more,
+  exposureCapped: false, exposedPeople: [], ...more,
 });
 const previewOf = (impact, more) => ({ revision: '13-87ec6580', changed: true, impact: impactOf(impact), ...more });
 const conflict = (code, more) => ({ title: 'Conflict', status: 409, code, detail: 'Refused', ...more });
@@ -201,7 +201,10 @@ async function editBob(page) {
 }
 
 /** A role, as GET /admin/roles has it. */
-const roleOf = (id, more) => ({ id, admin: false, manageTerminals: false, members: [], settings: [], ...more });
+const roleOf = (id, more) => ({
+  id, admin: false, reviewer: false, kind: more?.admin ? 'ADMIN' : more?.reviewer ? 'REVIEWER' : 'USER', manageTerminals: false,
+  members: [], settings: [], ...more,
+});
 const memberOf = ({ id, certIdentity, displayName }) => ({ id, certIdentity, displayName, signsIn: true });
 const VERIFY = { kind: 'TOOL', id: 'verify', zone: 'general', name: 'Verify', retired: false };
 const OLD = { kind: 'TOOL', id: 'old', zone: 'general', name: 'Old', retired: true };
@@ -212,12 +215,12 @@ const ROLE_LIST = {
     roleOf('staff', {
       description: 'Everyone here', manageTerminals: true, members: [memberOf(ALICE)],
       settings: [
-        { scope: GENERAL, retired: false, launch: 'ALLOW', own: 'DOWNLOAD' },
+        { scope: GENERAL, retired: false, launch: 'ALLOW' },
         { scope: VERIFY, retired: false, launch: 'DENY', problem: "its launch rule isn't valid, so it denies" },
-        { scope: OLD, retired: true, launch: 'DENY', others: 'NONE' },
+        { scope: OLD, retired: true, launch: 'DENY' },
       ],
     }),
-    roleOf('support', { members: [memberOf(BOB)] }),
+    roleOf('support', { reviewer: true, members: [memberOf(BOB)] }),
     roleOf('admins', { admin: true }),
   ],
 };
@@ -236,14 +239,10 @@ const REMOVAL = {
     settings: [{ scope: GENERAL, retired: false, launch: 'ALLOW' }, { scope: OLD, retired: true, launch: 'DENY' }],
     losses: [
       {
-        member: memberOf(BOB), otherRoles: ['staff'], admin: false, manageTerminals: false,
+        member: memberOf(BOB), otherRoles: ['staff'], admin: false, manageTerminals: false, kindBefore: 'REVIEWER', kindAfter: 'USER',
         launches: BOB_LAUNCHES,
-        recordings: [
-          { scope: GENERAL, zone: { id: 'general', name: 'General' }, ownBefore: 'DOWNLOAD', ownAfter: 'REPLAY', othersBefore: 'REPLAY', othersAfter: 'NONE' },
-          { scope: VERIFY, zone: { id: 'general', name: 'General' }, system: { id: 'b5', name: 'Recovery' }, ownBefore: 'DOWNLOAD', ownAfter: 'REPLAY', othersBefore: 'NONE', othersAfter: 'NONE' },
-        ],
       },
-      { member: memberOf(ALICE), otherRoles: ['staff'], admin: false, manageTerminals: false, launches: [], recordings: [] },
+      { member: memberOf(ALICE), otherRoles: ['staff'], admin: false, manageTerminals: false, kindBefore: 'USER', kindAfter: 'USER', launches: [] },
     ],
   },
 };
@@ -1643,15 +1642,10 @@ export const checks = {
           sources: [{ tier: 'USER', decision: 'DENY', scope: GENERAL, inherited: true }],
         },
       ],
-      recordings: [{
-        scope: GENERAL, own: 'NONE', others: 'DOWNLOAD', ownSources: [], settings: [],
-        othersSources: [{ role: 'auditor', scope: GENERAL, level: 'DOWNLOAD' }, { role: 'everyone', scope: GENERAL, level: 'REPLAY' }],
-      }],
     }));
     await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
     const text = personItem('Bob').textContent;
-    page.equal(text.includes('Replay and download through auditor, on zone General.'), true);
-    page.equal(text.includes('Replay through everyone, on zone General.'), true);
+    page.equal(text.includes("User: sees their own recordings of the tools they may launch."), true);
     page.equal(text.includes("Their roles' rules decide: an Allow of one role wins over a Deny of another."), true);
     page.equal(text.includes('support allows launching it on zone General, inherited.'), true);
     page.equal(text.includes('viewers denies launching it on the tool itself.'), true);
@@ -1796,15 +1790,18 @@ export const checks = {
   async 'admin: asked to confirm more, it shows what it does now and saves nothing by itself'(page) {
     const form = await editBob(page);
     tick(roleBox(form, 'staff'));
-    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({ needs: ['RECORDINGS'], exposure: 3 }));
+    (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({ needs: ['RECORDINGS'], exposure: 3, exposedPeople: ['bob@example.com'] }));
     await page.until('the question', () => boxFor(form, 'recordings'));
-    page.equal(form.textContent.includes("3 of others' recordings become visible"), true);
+    page.equal(form.textContent.includes("3 of others' recordings become visible, to bob@example.com, also"), true);
     tick(boxFor(form, 'recordings'));
     saveButton(form).click();
     const saved = await page.request('PUT', '/admin/people/bob');
     page.equal(JSON.stringify(saved.body), '{"revision":"13-87ec6580","roles":["staff","support"],"confirmed":{"admin":false,"disable":false,"recordings":3}}');
-    saved.answer(409, conflict('confirmation_needed', { currentRevision: '13-87ec6580', preview: previewOf({ needs: ['RECORDINGS'], exposure: 5 }) }));
+    // One recording counts once, however many see it: everyone who does is named
+    const ten = [...Array(10).keys()].map((n) => `reviewer-${n}@example.com`);
+    saved.answer(409, conflict('confirmation_needed', { currentRevision: '13-87ec6580', preview: previewOf({ needs: ['RECORDINGS'], exposure: 5, exposedPeople: ten }) }));
     await page.until('the new count', () => form.textContent.includes("5 of others' recordings"));
+    page.equal(form.textContent.includes(`become visible, to ${ten.join(', ')}, also`), true);
     page.equal(form.textContent.includes('What this does has changed since you confirmed it'), true);
     page.equal(boxFor(form, 'recordings').checked, false);
     page.equal(saveButton(form).disabled, true);
@@ -2126,11 +2123,12 @@ export const checks = {
     const staff = roleItem('staff').textContent;
     page.equal(staff.includes('Everyone here'), true);
     page.equal(staff.includes('manages all terminals · Members: Alice (alice@example.com)'), true);
-    page.equal(staff.includes('Zone General: launch: allow; own recordings: replay and download'), true);
+    page.equal(staff.includes('Zone General: launch: allow'), true);
     page.equal(staff.includes("Tool Verify: launch: deny. As stored, its launch rule isn't valid, so it denies"), true);
-    page.equal(staff.includes("Tool Old (retired): launch: deny; others' recordings: none. Retired: its launch rule does nothing now, but its settings for recordings still count for those made earlier"), true);
+    page.equal(staff.includes('Tool Old (retired): launch: deny. Retired: kept, but its launch rule does nothing now'), true);
     page.equal(staff.includes('does nothing.'), false);
-    page.equal(roleItem('support').textContent.includes('No settings of its own'), true);
+    page.equal(roleItem('support').textContent.includes('No launch rules of its own'), true);
+    page.equal(roleItem('support').textContent.includes('reviewer · Members: Bob'), true);
     page.equal(roleItem('admins').textContent.includes('admin · No members'), true);
   },
 
@@ -2160,7 +2158,7 @@ export const checks = {
     type(id, 'auditors');
     type(description, 'Reads casts');
     const plain = await page.request('POST', '/admin/roles/preview');
-    page.equal(plain.text, '{"revision":"13-87ec6580","id":"auditors","description":"Reads casts","admin":false,"manageTerminals":false}');
+    page.equal(plain.text, '{"revision":"13-87ec6580","id":"auditors","description":"Reads casts","admin":false,"reviewer":false,"manageTerminals":false}');
     plain.answer(200, previewOf({}));
     await page.until('it can be added', () => !saveButton(form).disabled);
     tick(form.querySelector('input[data-flag=admin]'));
@@ -2172,7 +2170,7 @@ export const checks = {
     tick(boxFor(form, 'admin'));
     saveButton(form).click();
     const added = await page.request('POST', '/admin/roles', true);
-    page.equal(added.text, '{"revision":"13-87ec6580","id":"auditors","description":"Reads casts","admin":true,"manageTerminals":false,"confirmed":{"admin":true,"disable":false,"recordings":0}}');
+    page.equal(added.text, '{"revision":"13-87ec6580","id":"auditors","description":"Reads casts","admin":true,"reviewer":false,"manageTerminals":false,"confirmed":{"admin":true,"disable":false,"recordings":0}}');
     added.answer(200, { revision: '14-0f0f', changed: true, id: 'auditors' });
     (await page.request('GET', '/admin/roles', true)).answer(200, { ...ROLE_LIST, revision: '14-0f0f', items: [...ROLE_LIST.items, roleOf('auditors', { admin: true })] });
     await page.until('the new role', () => roleItem('auditors'));
@@ -2253,7 +2251,7 @@ export const checks = {
     page.equal(again.text, '{"revision":"14-0f0f","description":"Others"}');
     again.answer(200, previewOf({}, { revision: '14-0f0f' }));
     await page.until('it can be saved again', () => !saveButton(form).disabled);
-    page.equal(form.querySelector('p.error').textContent.includes('Someone else changed staff meanwhile. Now: "Everyone here", admin, manages all terminals.'), true);
+    page.equal(form.querySelector('p.error').textContent.includes('Someone else changed staff meanwhile. Now: "Everyone here", admin, not reviewer, manages all terminals.'), true);
     page.equal(form.querySelector('input[data-flag=admin]').checked, true);
     page.equal(form.querySelector('input[type=text]').value, 'Others');
     page.equal(page.waiting('PUT', '/admin/roles/staff'), false);
@@ -2289,8 +2287,7 @@ export const checks = {
     page.equal(text.includes('May launch Purge (General) now: staff allows launching it on the tool itself.'), true);
     // Said member by member, not again for everyone
     page.equal(text.includes('Bob@Example.com: Can no longer launch'), false);
-    page.equal(text.includes("Recordings of zone General, of its tools without an exception: their own replay and download → replay; others' replay → none."), true);
-    page.equal(text.includes('Recordings of tool Verify launched in General / Recovery: their own replay and download → replay.'), true);
+    page.equal(text.includes('No longer a reviewer, but a user: sees their own recordings of the tools they may launch.'), true);
     page.equal(text.includes('Alice (alice@example.com), you'), true);
     page.equal(text.includes('Loses nothing: their other roles give all of it.'), true);
     page.equal(text.includes('dummy'), false);

@@ -49,7 +49,7 @@ public final class Variants {
     return new Tool(
         id, name, description, base.backend(), base.host(), base.runAs(), base.executable(), base.args(), base.env(),
         base.container(), base.params().stream().map(p -> p.limited(limits.get(p.name()))).toList(), base.recording(),
-        base.showCommand(), base.explicitLaunch());
+        base.showCommand());
   }
 
   /**
@@ -60,7 +60,7 @@ public final class Variants {
     return new Tool(
         "", "", null, tool.backend(), tool.host(), tool.runAs(), tool.executable(), tool.args(), tool.env(),
         tool.container(), tool.params().stream().map(p -> p.limited(null)).toList(), tool.recording(),
-        tool.showCommand(), tool.explicitLaunch());
+        tool.showCommand());
   }
 
   /**

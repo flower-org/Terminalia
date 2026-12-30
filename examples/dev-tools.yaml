@@ -1,58 +1,47 @@
 # For development: tools that run as your own account, @ACCOUNT@.
+format: 3
+# Who may launch what is in the launch rules of zones, systems and tools. Only admins see MySQL, the compactor and the
+# restore
 roles:
   everyone:
     description: Harmless tools
-    access:
-      - { zone: general, launch: allow }
-      - { zone: this-machine, launch: allow }
-      - { tool: top, launch: none }
-      - { tool: read-file, launch: allow, limits: { file: [os-release, hosts] } }
-      - { zone: examples, launch: allow }
-      - { tool: arguments, launch: allow, limits: { dryRun: [true] } }
-      # Only admins see MySQL, the compactor and the restore
-      - { tool: ch-version, launch: allow }
-      - { tool: ch-verify, launch: allow, limits: { database: [reporting] } }
   auditor:
-    description: Sees and downloads everyone's recordings
-    access:
-      - { zone: general, ownRecordings: download, othersRecordings: download }
-      - { zone: this-machine, ownRecordings: download, othersRecordings: download }
-      - { zone: examples, ownRecordings: download, othersRecordings: download }
-      - { zone: clickhouse, ownRecordings: download, othersRecordings: download }
-      - { zone: mysql, ownRecordings: download, othersRecordings: download }
+    description: Sees and downloads everyone's recordings of what they may launch
+    reviewer: true
   admin:
     description: Administers Terminalia, and ends everyone's terminals
     manageTerminals: true
     admin: true
-    access:
-      - { zone: this-machine, launch: allow }
-      - { zone: examples, launch: allow }
-      - { zone: clickhouse, launch: allow }
-      - { zone: mysql, launch: allow }
-      - { tool: ch-restore, launch: allow }
 
 users:
   - { certIdentity: alice@example.com, displayName: Alice, roles: [everyone, auditor, admin] }
   - { certIdentity: bob@example.com, displayName: Bob, roles: [everyone] }
 
 zones:
+  general:
+    name: General
+    launch: { roles: { rules: { everyone: allow } } }
   this-machine:
     name: This machine
+    launch: { roles: { rules: { everyone: allow, admin: allow } } }
     systems:
       monitoring: { name: Monitoring }
       files: { name: Files }
   examples:
     name: Examples
+    launch: { roles: { rules: { everyone: allow, admin: allow } } }
     systems:
       arguments: { name: Arguments }
       secrets: { name: Secrets }
   clickhouse:
     name: ClickHouse
+    launch: { roles: { rules: { admin: allow } } }
     systems:
       recovery: { name: Recovery }
       compactor: { name: Compactor }
   mysql:
     name: MySQL
+    launch: { roles: { rules: { admin: allow } } }
     systems:
       monitoring: { name: Monitoring }
 
@@ -61,6 +50,7 @@ tools:
     zone: this-machine
     system: monitoring
     name: Processes
+    launch: { roles: { rules: { everyone: deny } } }
     description: Shows what's running on this machine.
     runAs: "@ACCOUNT@"
     executable: /usr/bin/top
@@ -68,6 +58,7 @@ tools:
     zone: this-machine
     system: files
     name: Read a system file
+    launch: { roles: { rules: { everyone: deny } } } # but the variant read-file-everyone, below
     runAs: "@ACCOUNT@"
     executable: /usr/bin/head
     args: ["-n", "{lines}", "/etc/{file}"]
@@ -92,6 +83,7 @@ tools:
     zone: examples
     system: arguments
     name: Arguments
+    launch: { roles: { rules: { everyone: deny } } }
     description: Prints the arguments it gets, one per line in brackets. It has one of every kind.
     runAs: "@ACCOUNT@"
     executable: /usr/bin/printf
@@ -144,7 +136,8 @@ tools:
     system: recovery
     name: Restore from backup
     description: Only pretends to.
-    explicitLaunch: true # so that allowing its zone isn't enough
+    # Only admins, whatever's inherited: all denies, and the rules of roles and users replace those of the zone
+    launch: { all: deny, roles: { mode: replace, rules: { admin: allow } }, users: { mode: replace } }
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo
     args: ["Would restore {database} from {backup}"]
@@ -155,6 +148,7 @@ tools:
     zone: clickhouse
     system: recovery
     name: Verify backup
+    launch: { roles: { rules: { everyone: deny } } }
     description: Only pretends to.
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo
@@ -172,6 +166,7 @@ tools:
   - id: ch-version
     zone: clickhouse
     name: Show version
+    launch: { roles: { rules: { everyone: allow } } }
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo
     args: [ClickHouse would say its version]
@@ -182,3 +177,25 @@ tools:
     runAs: "@ACCOUNT@"
     executable: /usr/bin/echo
     args: [MySQL would be fine]
+  # Variants: the tool, with limits, for everyone
+  - id: read-file-everyone
+    zone: this-machine
+    system: files
+    name: Read a system file (everyone)
+    variantOf: read-file
+    limits: { file: [os-release, hosts] }
+    launch: { all: deny, roles: { mode: replace, rules: { everyone: allow } }, users: { mode: replace } }
+  - id: arguments-everyone
+    zone: examples
+    system: arguments
+    name: Arguments (everyone)
+    variantOf: arguments
+    limits: { dryRun: [true] }
+    launch: { all: deny, roles: { mode: replace, rules: { everyone: allow } }, users: { mode: replace } }
+  - id: ch-verify-everyone
+    zone: clickhouse
+    system: recovery
+    name: Verify backup (everyone)
+    variantOf: ch-verify
+    limits: { database: [reporting] }
+    launch: { all: deny, roles: { mode: replace, rules: { everyone: allow } }, users: { mode: replace } }

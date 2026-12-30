@@ -23,11 +23,11 @@ final class LaunchFixture {
    */
   static final String RULES =
       """
-      format: 2
+      format: 3
       roles:
-        support: { access: [{ zone: a, ownRecordings: download }] }
+        support: {}
         ops: {}
-        viewers: { access: [{ zone: b, othersRecordings: replay }] }
+        viewers: { reviewer: true }
       users:
         - { certIdentity: CN=bob, roles: [support] }
         - { certIdentity: CN=sam, roles: [ops] }
@@ -66,7 +66,7 @@ final class LaunchFixture {
       """;
 
   static Snapshot snapshot() {
-    return Snapshot.EMPTY.imported(ImportFile.parse(RULES));
+    return Snapshot.EMPTY.replacedBy(ImportFile.parse(RULES));
   }
 
   /** What {@code ToolStore}'s statement reads for the user: every scope's rule for all, their roles', and theirs. */

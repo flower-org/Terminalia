@@ -2,9 +2,11 @@
 
 **Status:** plan revision 3, approved for implementation on 2026-12-27, with the four requirements under [Implementation requirements](#implementation-requirements). Accepted on 2026-12-29 after code review and independent testing. It merges the earlier revisions and the reviews into one current plan. Where they differ, this file supersedes them.
 
+**Superseded in part by the [4.8 simplification](PLAN-4.8-simplification.md)** (approved 2026-12-29, done). Kept as the record of what 4.8a decided and built. What it says about migration no longer holds: format 2 and its backward compatibility with format 1, schema versions 9 and 10, the launch migration and its equivalence check, the upgrade with its procedure, stages and fences, and the variants' `variant_role`/`generatedFor`. There's now one file format, `format: 3`, one schema, version 11, and no upgrade. The decisions, the resolver, variants as tools of their own, and the writer protections still hold.
+
 **Progress:** complete. Steps 1–6 reviewed, approved and committed (0c0c358). Step 7, the integration cases and operational docs, approved on 2026-12-29 after GatewayIT, UpgradeIT and UpgradeTest passed on MariaDB 11.4.5 and MySQL 8.4.13, with the Galera cases verified earlier.
 
-Part of [4.8, Permission model and migration](ACCESS-ROADMAP.md#48--permission-model-and-migration). 4.8b covers recording visibility, role-kind migration, exposure counting and the migration report. 4.8c covers People explanations, Bob's acceptance cases and the remaining docs. [Permission rules](PERMISSION-RULES.md) stays untouched, and so does its proposal status.
+Part of [4.8, Permission model](ACCESS-ROADMAP.md#48--permission-model). 4.8b covers recording visibility, role-kind migration, exposure counting and the migration report. 4.8c covers People explanations, Bob's acceptance cases and the remaining docs. [Permission rules](PERMISSION-RULES.md) stays untouched, and so does its proposal status.
 
 ## Decisions
 
