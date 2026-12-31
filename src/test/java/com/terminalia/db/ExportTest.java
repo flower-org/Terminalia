@@ -35,7 +35,8 @@ class ExportTest {
         - { certIdentity: sam@example.com, displayName: Sam }
       zones:
         a:
-          { name: A, recordingOptional: true, launch: { roles: { rules: { support: allow } } },
+          { name: A, recordingOptional: true,
+            launch: { roles: { rules: { support: allow } }, users: { rules: { sam@example.com: allow } } },
             systems: { s: { name: S, launch: { roles: { rules: { support: deny } } } }, b5: { name: Recovery } } }
         general: { name: Everyday }
       tools:
@@ -85,14 +86,14 @@ class ExportTest {
           recording: best_effort
           args: [{ flag: --all, param: all }]
           params: { all: { type: boolean, default: false } }
-          launch: { roles: { rules: { support: deny } } }
+          launch: { roles: { rules: { support: deny } }, users: { rules: { CN=bob: allow } } }
         - id: flags-support
           name: flags (support)
           zone: a
           variantOf: flags
           limits: { all: [true] }
           launch: { all: deny, roles: { mode: replace, rules: { support: allow } }, users: { mode: replace } }
-        - { id: restore, zone: a, system: b5, runAs: me, executable: /opt/restore }
+        - { id: restore, zone: a, system: b5, runAs: me, executable: /opt/restore, launch: { users: { rules: { sam@example.com: deny, CN=bob: deny } } } }
         - id: p
           backend: podman
           launch: { all: deny, roles: { mode: replace }, users: { mode: replace } }
@@ -120,6 +121,19 @@ class ExportTest {
     return yaml;
   }
 
+  /** Users' launch rules by scope, each by the user's identity: user IDs are made anew by each import. */
+  private static Map<String, Map<String, String>> usersRules(Snapshot snapshot) {
+    Map<String, String> identities = new TreeMap<>();
+    snapshot.users().values().forEach(user -> identities.put(user.id(), user.certIdentity()));
+    Map<String, Map<String, String>> rules = new TreeMap<>();
+    snapshot.launch().forEach((scope, launch) -> {
+      Map<String, String> byIdentity = new TreeMap<>();
+      launch.users().forEach((user, decision) -> byIdentity.put(identities.get(user), decision));
+      if (!byIdentity.isEmpty()) rules.put(scope, byIdentity);
+    });
+    return rules;
+  }
+
   private static String without(String yaml, String regex) {
     String changed = yaml.replaceAll(regex, "");
     assertFalse(changed.equals(yaml), regex);
@@ -138,6 +152,15 @@ class ExportTest {
             "all: deny", "mode: replace", "reviewer: true")) {
       assertTrue(yaml.contains(expected), expected + " in\n" + yaml);
     }
+    // Users' rules, Allow and Deny, on a zone and on tools, of a disabled user too: as the file has them
+    Map<String, Map<String, String>> users = usersRules(stored(yaml));
+    assertEquals(usersRules(stored(FILE)), users);
+    assertEquals(
+        Map.of(
+            "zone:a", Map.of("sam@example.com", "ALLOW"),
+            "tool:flags", Map.of("CN=bob", "ALLOW"),
+            "tool:restore", Map.of("sam@example.com", "DENY", "CN=bob", "DENY")),
+        users);
   }
 
   /** Only the references, which aren't resolved. Credentials written into a definition are, though: it says so. */
@@ -182,7 +205,7 @@ class ExportTest {
     for (int shift = 0; shift < 4; shift++) {
       // Moved by what's before it, across where the parser stops reading
       String yaml =
-          FILE.replace("certIdentity: sam@example.com", "certIdentity: \"" + identity + "\"")
+          FILE.replace("sam@example.com", "\"" + identity + "\"")
               .replace("displayName: Bob", "displayName: " + "B".repeat(shift + 1));
       exported(stored(yaml));
     }

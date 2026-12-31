@@ -1613,8 +1613,9 @@ components:
         launches:
           type: array
           description: >
-            Tools that can be launched, and that one of their roles has a setting for, by name. A setting that
-            only repeats what's inherited, and allows nothing, isn't explained
+            Every tool that can be launched now, whether the rules allow it to them or not, by name. A retired
+            tool, or one in a retired zone or system, isn't listed. A tool their rules allow that can't be used
+            is listed with its problems and no denial
           items: { $ref: "#/components/schemas/LaunchAccess" }
 
     ScopeKind:
@@ -1668,7 +1669,7 @@ components:
 
     LaunchSource:
       type: object
-      description: A launch rule that decided for the person
+      description: A launch rule for the person, one that decided or one that was overridden
       required: [tier, decision, scope, inherited]
       properties:
         tier: { $ref: "#/components/schemas/LaunchTier" }
@@ -1694,12 +1695,19 @@ components:
           description: Values of sensitive parameters aren't shown
           items: { $ref: "#/components/schemas/ParameterLimit" }
 
+    LaunchDenial:
+      type: string
+      description: >
+        What kind of denial decided. EXPLICIT: a Deny of their own or of a role, and one that decided is on the tool
+        itself. INHERITED: a Deny of their own or of a role, and all that decided are on its system or zone. ALL: the
+        rule for all, wherever it is. DEFAULT: no rule is for them
+      enum: [EXPLICIT, INHERITED, ALL, DEFAULT]
     LaunchAccess:
       type: object
       description: >
-        A tool the person may launch, or that their own rule or their roles' deny them. Not those that only the rule
-        for all, or no rule, keeps from them
-      required: [tool, zone, allowed, problems, sources]
+        A tool that can be launched now, and whether the person may: every one, also those that only the rule for
+        all, or no rule, keeps from them. Not retired ones, or those in a retired place
+      required: [tool, zone, allowed, problems, sources, overridden]
       properties:
         tool: { $ref: "#/components/schemas/Scope" }
         zone: { $ref: "#/components/schemas/Place" }
@@ -1708,13 +1716,23 @@ components:
         decidedBy:
           allOf: [{ $ref: "#/components/schemas/LaunchTier" }]
           description: Absent if no rule is for them, so that it's denied
+        denial:
+          allOf: [{ $ref: "#/components/schemas/LaunchDenial" }]
+          description: >
+            Absent unless the rules deny it. Not for problems: a tool the rules allow but that can't be used has none
         problems:
           type: array
           description: Why nobody may launch it, whatever the rules say
           items: { type: string }
         sources:
           type: array
-          description: The rules that decided
+          description: The rules that decided, and only those. When roles allow, every role's Allow, and no Deny
+          items: { $ref: "#/components/schemas/LaunchSource" }
+        overridden:
+          type: array
+          description: >
+            The rules for them that reach the tool but didn't decide: those of the tiers below the one that did, and
+            the roles' Denies that a role's Allow wins over
           items: { $ref: "#/components/schemas/LaunchSource" }
         variant:
           allOf: [{ $ref: "#/components/schemas/VariantOf" }]

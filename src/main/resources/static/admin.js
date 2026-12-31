@@ -58,41 +58,99 @@ function limitText({ parameter, hidden, values, min, max }) {
 
 const DECIDES = { ALLOW: 'allows', DENY: 'denies' };
 
-/** One rule that decides, said from the tool. */
+/** Where a rule is, said from the tool. */
+const ruleWhere = (scope, tool) => (scope.kind === 'TOOL' && scope.id === tool.id ? 'on the tool itself' : `on ${place(scope)}, inherited`);
+
+/** One rule, said from the tool: one that decides, or one that's overridden. */
 function sourceText(source, tool) {
-  const who = source.tier === 'USER' ? 'Their own rule' : source.tier === 'ALL' ? 'The rule for everyone' : source.role;
-  const where = source.scope.kind === 'TOOL' && source.scope.id === tool.id ? 'on the tool itself' : `on ${place(source.scope)}, inherited`;
-  return `${who} ${DECIDES[source.decision] ?? 'denies'} launching it ${where}`;
+  const who = source.tier === 'USER' ? 'Their own rule' : source.tier === 'ALL' ? 'The rule for all' : source.role;
+  return `${who} ${DECIDES[source.decision] ?? 'denies'} launching it ${ruleWhere(source.scope, tool)}`;
 }
 
-/** Why the rules that decide are those, of the nearest tier that has any. */
+/** Why the rules that decide are those, of the nearest tier that has any, with what they override. */
 function tierText(launch) {
-  if (launch.decidedBy === 'USER') return "Their own rule decides, whatever their roles' rules say.";
-  if (launch.decidedBy === 'ROLE') {
-    const both = launch.sources.some((s) => s.decision === 'ALLOW') && launch.sources.some((s) => s.decision === 'DENY');
-    return both ? "Their roles' rules decide: an Allow of one role wins over a Deny of another." : "Their roles' rules decide.";
+  const overridden = launch.overridden ?? [];
+  if (launch.decidedBy === 'USER') {
+    const decision = launch.sources[0]?.decision === 'ALLOW' ? 'ALLOW' : 'DENY';
+    const roles = overridden.filter((o) => o.tier === 'ROLE');
+    const differ = roles.filter((o) => o.decision !== decision);
+    const agree = [...new Set(roles.filter((o) => o.decision === decision).map((o) => o.role))];
+    const agreeing = agree.length ? `; ${agree.join(' and ')} ${agree.length === 1 ? 'agrees' : 'agree'}, though only their own rule counts` : '';
+    if (!differ.length) return `Their own rule decides, whatever their roles' rules say${agreeing}.`;
+    const contrast = differ.map((o) => `${o.role} ${DECIDES[o.decision]} it`).join(' and ');
+    return `Their own rule ${DECIDES[decision]} it, though ${contrast}${agreeing}.`;
   }
-  if (launch.decidedBy === 'ALL') return 'Neither they nor their roles have a rule for it: the rule for everyone decides.';
+  if (launch.decidedBy === 'ROLE') {
+    const losing = launch.sources.every((s) => s.decision === 'ALLOW') && overridden.some((o) => o.tier === 'ROLE' && o.decision === 'DENY');
+    return losing ? "Their roles' rules decide: an Allow of one role wins over a Deny of another." : "Their roles' rules decide.";
+  }
+  if (launch.decidedBy === 'ALL') return 'Neither they nor their roles have a rule for it: the rule for all decides.';
   return 'No rule allows it.';
+}
+
+/** What kind of denial decided, when the rules deny it: never for a tool they allow that can't be used. */
+function denialText(launch) {
+  const denies = launch.sources.filter((s) => s.decision === 'DENY');
+  switch (launch.denial) {
+    case 'EXPLICIT':
+      return 'Denied by a rule on the tool itself.';
+    case 'INHERITED':
+      return `Denied by a rule inherited from ${[...new Set(denies.map((s) => place(s.scope)))].join(' and ')}.`;
+    case 'ALL':
+      return `Denied by the rule for all, ${ruleWhere(denies[0]?.scope ?? launch.tool, launch.tool)}.`;
+    case 'DEFAULT':
+      return 'No rule allows it: denied by default.';
+    default:
+      return null;
+  }
 }
 
 const where = (change) => [change.zone.name, change.system?.name].filter(Boolean).join(' / ');
 
 function launchItem(launch) {
+  const base = launch.variant?.base.name;
   const variant = launch.variant
-    ? `A variant of ${launch.variant.base.name}${launch.variant.limits.length ? `, limited to ${launch.variant.limits.map(limitText).join('; ')}` : ''}.`
+    ? `A variant of ${base}${launch.variant.limits.length ? `, limited to ${launch.variant.limits.map(limitText).join('; ')}` : ''}. Its own rules decide; whether they may launch ${base} doesn't count.`
     : null;
+  const denial = denialText(launch);
   return element(
     'li',
     {},
     element('strong', { textContent: launch.tool.name }),
     element('span', { className: 'soft', textContent: `  ${where(launch)}` }),
     element('p', { className: launch.allowed ? '' : 'soft', textContent: launch.allowed ? 'May launch it' : 'May not launch it' }),
+    denial ? element('p', { textContent: denial }) : null,
     variant ? element('p', { className: 'soft', textContent: variant }) : null,
     ...launch.problems.map((problem) => element('p', { className: 'error', textContent: `Nobody can: ${problem}` })),
-    element('p', { className: 'soft', textContent: tierText(launch) }),
+    launch.denial === 'DEFAULT' ? null : element('p', { className: 'soft', textContent: tierText(launch) }),
     ...launch.sources.map((source) => element('p', { className: 'soft', textContent: `${sourceText(source, launch.tool)}.` })),
+    ...(launch.overridden ?? []).map((o) => element('p', { className: 'soft', textContent: `Overridden: ${sourceText(o, launch.tool)}.` })),
   );
+}
+
+/**
+ * Tools they may launch, or that their rules allow but that can't be used; then those their own rules or their roles'
+ * deny them; then, folded, those only the rule for all or no rule keeps from them.
+ */
+function toolsOf(access) {
+  const open = access.launches.filter((l) => !l.denial);
+  const denied = access.launches.filter((l) => l.denial === 'EXPLICIT' || l.denial === 'INHERITED');
+  const notForThem = access.launches.filter((l) => l.denial === 'ALL' || l.denial === 'DEFAULT');
+  return [
+    open.length
+      ? element('ul', { className: 'list' }, ...open.map(launchItem))
+      : element('p', { className: 'soft', textContent: 'No rule of theirs allows a tool' }),
+    denied.length ? element('h4', { textContent: "Denied by their own rules or their roles'" }) : null,
+    denied.length ? element('ul', { className: 'list denied' }, ...denied.map(launchItem)) : null,
+    notForThem.length
+      ? element(
+          'details',
+          { className: 'not-for-them' },
+          element('summary', { textContent: `Not for them (${notForThem.length})` }),
+          element('ul', { className: 'list' }, ...notForThem.map(launchItem)),
+        )
+      : null,
+  ];
 }
 
 /** A tool someone may launch now and couldn't before, or the other way round, with the rules that decide now. */
@@ -153,9 +211,7 @@ function details(access) {
       textContent: person.manageTerminals ? `Manages all terminals, through ${person.manageRoles.join(', ')}` : "Doesn't manage others' terminals",
     }),
     element('h3', { textContent: 'Tools' }),
-    access.launches.length
-      ? element('ul', { className: 'list' }, ...access.launches.map(launchItem))
-      : element('p', { className: 'soft', textContent: 'No role of theirs allows a tool' }),
+    ...toolsOf(access),
     element('h3', { textContent: 'Recordings' }),
     element('p', { textContent: kindLine(person) }),
     element('p', {

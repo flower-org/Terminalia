@@ -1,6 +1,7 @@
 package com.terminalia.tool;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,10 +79,17 @@ public final class LaunchRules {
    * @param tier the tier that decided, null if none had a rule for them, so that it's denied by default
    * @param matches the rules of that tier that decided: every role's Allow if roles allowed, otherwise every role's
    *     Deny; a single one for a person or for all; none by default
+   * @param overridden the rules for the person that reach the tool but didn't decide: those of the tiers below the one
+   *     that did, and when roles allow, the roles' Denies that lose. Never one of {@code matches}
    */
-  public record Verdict(boolean allowed, @Nullable Tier tier, List<Match> matches) {
+  public record Verdict(boolean allowed, @Nullable Tier tier, List<Match> matches, List<Match> overridden) {
     public Verdict {
       matches = List.copyOf(matches);
+      overridden = List.copyOf(overridden);
+    }
+
+    public Verdict(boolean allowed, @Nullable Tier tier, List<Match> matches) {
+      this(allowed, tier, matches, List.of());
     }
   }
 
@@ -146,10 +154,6 @@ public final class LaunchRules {
 
   /** Whether the user may launch what {@code effective} is of, with these roles. */
   public static Verdict decide(Effective effective, String userId, Set<String> roles) {
-    Rule own = effective.users().get(userId);
-    if (own != null) {
-      return new Verdict(own.decision() == Decision.ALLOW, Tier.USER, List.of(new Match(Tier.USER, userId, own)));
-    }
     List<Match> allows = new ArrayList<>();
     List<Match> denies = new ArrayList<>();
     effective.roles().forEach(
@@ -158,16 +162,28 @@ public final class LaunchRules {
             (rule.decision() == Decision.ALLOW ? allows : denies).add(new Match(Tier.ROLE, role, rule));
           }
         });
+    Rule all = effective.all();
+    List<Match> forAll = all == null ? List.of() : List.of(new Match(Tier.ALL, null, all));
+    Rule own = effective.users().get(userId);
+    if (own != null) {
+      List<Match> below = new ArrayList<>(allows);
+      below.addAll(denies);
+      below.sort(Comparator.comparing(Match::target));
+      below.addAll(forAll);
+      return new Verdict(
+          own.decision() == Decision.ALLOW, Tier.USER, List.of(new Match(Tier.USER, userId, own)), below);
+    }
     // Roles add up: joining one never cancels what another allows
     if (!allows.isEmpty()) {
-      return new Verdict(true, Tier.ROLE, allows);
+      List<Match> below = new ArrayList<>(denies);
+      below.addAll(forAll);
+      return new Verdict(true, Tier.ROLE, allows, below);
     }
     if (!denies.isEmpty()) {
-      return new Verdict(false, Tier.ROLE, denies);
+      return new Verdict(false, Tier.ROLE, denies, forAll);
     }
-    Rule all = effective.all();
     if (all != null) {
-      return new Verdict(all.decision() == Decision.ALLOW, Tier.ALL, List.of(new Match(Tier.ALL, null, all)));
+      return new Verdict(all.decision() == Decision.ALLOW, Tier.ALL, forAll);
     }
     return new Verdict(false, null, List.of());
   }

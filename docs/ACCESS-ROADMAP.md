@@ -1,8 +1,8 @@
 # Terminalia access and administration roadmap
 
-**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.7 and 4.8a complete**
+**Milestones 1–3 complete through `a6302c8` · Milestone 4 agreed · Steps 4.1–4.8 complete**
 
-[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. The current task is 4.8, the [permission model](PERMISSION-RULES.md): 4.8a and 4.8b built it, and the [4.8 simplification](PLAN-4.8-simplification.md) left one configuration format and one schema, without migration. **4.8c**, its explanations, acceptance cases and documents, is next. Steps 4.7–4.12 were renumbered once that model was proposed: its rules editor replaces the original permission grid and exception editor.
+[Access control and administration](ACCESS-AND-ADMIN.md) defines the behavior. [Admin UI and configuration](ADMIN-UI.md) describes milestone 4. 4.8, the [permission model](PERMISSION-RULES.md), is done: 4.8a and 4.8b built it, the [4.8 simplification](PLAN-4.8-simplification.md) left one configuration format and one schema, without migration, and [4.8c](PLAN-4.8c.md) added its explanations, acceptance cases and documents. The current task is **4.9**, the rules editor. Steps 4.7–4.12 were renumbered once that model was proposed: its rules editor replaces the original permission grid and exception editor.
 
 ## Working agreements
 
@@ -76,10 +76,10 @@ Agreed order, including the four decisions in [Admin UI and configuration](ADMIN
 | 4.5 ✓ | Add Admin navigation, read-only People and effective access. | Deny non-admin requests directly. Show Bob's grants, limits and their sources. Mark the recovery admin. Revoke admin and verify the next request fails. |
 | 4.6 ✓ | Edit people and memberships. Add shared save, conflict, audit and read-only checks. | Race the first Admin save against an unversioned import. Test recovery, disabling a live user and preserving input on conflict. Roll back on audit failure. Verify the [writer rules](#configuration-writers) for each later page. |
 | 4.7 ✓ | Role lifecycle, installation-wide flags and the shared editor. Today's permission semantics throughout. | Add a role with a fixed ID, change its description, Admin and Manage all terminals, and remove it with its memberships and all its settings, also those retained for retired scopes. Work out affected people from their whole set of roles: who stays an admin, or keeps a command, through another role is not listed as losing it, and a command kept only within narrower limits is a partial loss. Show self-grants and the saving admin's own loss of admin. Confirm new admins and removal on the server; show Manage all terminals without confirmation. Keep sensitive limits hidden in summaries and removal previews. An unchanged save writes nothing. Roll back the role, memberships, settings and history together when the audit entry fails. Save with exactly the privileges README names. Verify the [writer rules](#configuration-writers) with a role save. All People page checks keep passing. |
-| 4.8 | Permission model, as in [Permission rules](PERMISSION-RULES.md), with one configuration format and one schema. | See [acceptance criteria for 4.8](#48--permission-model). |
+| 4.8 ✓ | Permission model, as in [Permission rules](PERMISSION-RULES.md), with one configuration format and one schema. | See [acceptance criteria for 4.8](#48--permission-model). |
 | 4.9 | Rules editor, replacing the original permission grid and exception editor. | Show each command's resolved rules with the deciding rule, tier and scope for each person, every matching Allow, and when default denial decides. Preview every [change that can widen access](PERMISSION-RULES.md#changes-that-can-widen-access) and switching a tier from `merge` to `replace`, on every command below the change. Mark rules with no effect today. Keep empty replacements through save, export and import. Count newly visible earlier recordings through 1,001. |
-| 4.10 | Manage zones, systems and recording policy. | Verify new-zone reviewer coverage, safe defaults, stable IDs on rename, retirement with children and refusal of incompatible recording policies. |
-| 4.11 | Create and edit tools, arguments, placement and command variants. | Compare browser and YAML validation. Show inherited launch access, test copy, retirement and return. Create a restricted variant of a command with its own grants, its recordings kept apart from the original's. Saving never launches a process. |
+| 4.10 | Manage zones, systems and recording policy. | Verify new-zone reviewer coverage, safe defaults, stable IDs on rename, retirement with children and refusal of incompatible recording policies. Acceptance, Dana: she maintains ClickHouse Recovery, its systems, tools and launch rules, within the SSH pairs allowed to her. Changes to MySQL, launch rules for Podman, role memberships and secrets not allowed to her are refused. |
+| 4.11 | Create and edit tools, arguments, placement and command variants. | Compare browser and YAML validation. Show inherited launch access, test copy, retirement and return. Create a restricted variant of a command with its own grants, its recordings kept apart from the original's. Saving never launches a process. Acceptance, Sam: he creates a tool with its own launch rules, alone. As an admin he deletes a finished mandatory recording with a reason, though he may not replay it. History records each action. |
 | 4.12 | Add read-only History, version inspection and safe differences. | Trace a terminal to its version. Distinguish browser actors from CLI imports. Verify redaction, authorization and auditing of explicit definition views. |
 
 #### 4.8 — Permission model
@@ -125,8 +125,11 @@ There are no production deployments, so there is no migration: earlier developme
 
 **Explanations and documents (4.8c).**
 
-- The People page names the deciding rule, its tier and its scope.
-- [Bob's cases](ACCESS-AND-ADMIN.md#acceptance-cases) are rewritten for the model and pass through the API and the page.
+- The People page lists every tool that can be launched now, and names the deciding rules, their tier and their scope, apart from the rules they override.
+- It tells four kinds of denial apart: a Deny on the tool itself, an inherited one, the rule for all, and default deny; the last two folded under **Not for them**. A damaged tool its rules allow shows its problems, with no denial.
+- A user's own rule over their roles', either way, and roles in conflict are explained; a variant by its own rules, apart from its base. Sensitive limits stay hidden.
+- [Bob's cases](ACCESS-AND-ADMIN.md#acceptance-cases) are rewritten for the model and pass through the API and the page; Alice's, Carol's and Erin's are covered by the recording tests.
+- Both example files go through export and re-import unchanged, on MariaDB and MySQL.
 - Access and administration, Admin UI and Design describe the model. Permission rules changes status only with the owner's approval.
 
 #### Configuration writers

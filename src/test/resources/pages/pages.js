@@ -1631,15 +1631,13 @@ export const checks = {
       launches: [
         {
           tool: billing, zone: { id: 'general', name: 'General' }, allowed: true, decidedBy: 'ROLE', problems: [],
-          sources: [
-            { tier: 'ROLE', role: 'support', decision: 'ALLOW', scope: GENERAL, inherited: true },
-            { tier: 'ROLE', role: 'viewers', decision: 'DENY', scope: billing, inherited: false },
-          ],
+          sources: [{ tier: 'ROLE', role: 'support', decision: 'ALLOW', scope: GENERAL, inherited: true }],
+          overridden: [{ tier: 'ROLE', role: 'viewers', decision: 'DENY', scope: billing, inherited: false }],
           variant: { base: VERIFY, limits: [REPORTING, { parameter: 'token', hidden: true }] },
         },
         {
-          tool: PURGE, zone: { id: 'general', name: 'General' }, allowed: false, decidedBy: 'USER', problems: [],
-          sources: [{ tier: 'USER', decision: 'DENY', scope: GENERAL, inherited: true }],
+          tool: PURGE, zone: { id: 'general', name: 'General' }, allowed: false, decidedBy: 'USER', denial: 'INHERITED', problems: [],
+          sources: [{ tier: 'USER', decision: 'DENY', scope: GENERAL, inherited: true }], overridden: [],
         },
       ],
     }));
@@ -1648,10 +1646,201 @@ export const checks = {
     page.equal(text.includes("User: sees their own recordings of the tools they may launch."), true);
     page.equal(text.includes("Their roles' rules decide: an Allow of one role wins over a Deny of another."), true);
     page.equal(text.includes('support allows launching it on zone General, inherited.'), true);
-    page.equal(text.includes('viewers denies launching it on the tool itself.'), true);
-    page.equal(text.includes('A variant of Verify, limited to database = reporting; token: limited, not shown.'), true);
+    page.equal(text.includes('Overridden: viewers denies launching it on the tool itself.'), true);
+    page.equal(text.includes("A variant of Verify, limited to database = reporting; token: limited, not shown. Its own rules decide; whether they may launch Verify doesn't count."), true);
     page.equal(text.includes("Their own rule decides, whatever their roles' rules say."), true);
     page.equal(text.includes('Their own rule denies launching it on zone General, inherited.'), true);
+  },
+
+  async 'admin: tells each kind of denial apart'(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    const tool = (id, name, system) => ({ kind: 'TOOL', id, zone: 'general', system, name, retired: false });
+    const B5 = { kind: 'SYSTEM', id: 'b5', zone: 'general', system: 'b5', name: 'Recovery', retired: false };
+    const at = { zone: { id: 'general', name: 'General' } };
+    const restore = tool('restore', 'Restore', 'b5');
+    const report = tool('report', 'Report', 'b5');
+    const sweep = tool('sweep', 'Sweep');
+    const other = tool('other', 'Other');
+    const broken = tool('broken', 'Broken');
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
+      launches: [
+        // Allowed by its rules, but damaged: a problem, and no denial made up for it
+        { tool: broken, ...at, allowed: false, decidedBy: 'ROLE', problems: ["its definition can't be read"],
+          sources: [{ tier: 'ROLE', role: 'support', decision: 'ALLOW', scope: GENERAL, inherited: true }], overridden: [] },
+        // Two Denies, one on the tool: explicit, and each with its scope
+        { tool: restore, ...at, allowed: false, decidedBy: 'ROLE', denial: 'EXPLICIT', problems: [],
+          sources: [
+            { tier: 'ROLE', role: 'support', decision: 'DENY', scope: restore, inherited: false },
+            { tier: 'ROLE', role: 'viewers', decision: 'DENY', scope: B5, inherited: true },
+          ],
+          overridden: [{ tier: 'ALL', decision: 'ALLOW', scope: GENERAL, inherited: true }] },
+        { tool: report, ...at, allowed: false, decidedBy: 'ROLE', denial: 'INHERITED', problems: [],
+          sources: [{ tier: 'ROLE', role: 'viewers', decision: 'DENY', scope: B5, inherited: true }], overridden: [] },
+        { tool: sweep, ...at, allowed: false, decidedBy: 'ALL', denial: 'ALL', problems: [],
+          sources: [{ tier: 'ALL', decision: 'DENY', scope: sweep, inherited: false }], overridden: [] },
+        { tool: other, ...at, allowed: false, denial: 'DEFAULT', problems: [], sources: [], overridden: [] },
+      ],
+    }));
+    await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
+    const item = (name) => [...personItem('Bob').querySelectorAll('li')].find((li) => li.querySelector('strong')?.textContent === name);
+    const text = (name) => item(name).textContent;
+    page.equal(text('Broken').includes("Nobody can: its definition can't be read"), true);
+    page.equal(text('Broken').includes('Denied'), false);
+    page.equal(text('Broken').includes('support allows launching it on zone General, inherited.'), true);
+    page.equal(text('Restore').includes('Denied by a rule on the tool itself.'), true);
+    page.equal(text('Restore').includes('support denies launching it on the tool itself.'), true);
+    page.equal(text('Restore').includes('viewers denies launching it on system Recovery, inherited.'), true);
+    page.equal(text('Restore').includes('Overridden: The rule for all allows launching it on zone General, inherited.'), true);
+    page.equal(text('Report').includes('Denied by a rule inherited from system Recovery.'), true);
+    page.equal(text('Sweep').includes('Denied by the rule for all, on the tool itself.'), true);
+    page.equal(text('Other').includes('No rule allows it: denied by default.'), true);
+    // Their own and their roles' denials are listed; the rule for all and default deny are folded away
+    const folded = personItem('Bob').querySelector('details.not-for-them');
+    page.equal(folded.open, false);
+    page.equal(folded.querySelector('summary').textContent, 'Not for them (2)');
+    page.equal(folded.contains(item('Sweep')) && folded.contains(item('Other')), true);
+    page.equal(folded.contains(item('Restore')) || folded.contains(item('Report')) || folded.contains(item('Broken')), false);
+    page.equal(personItem('Bob').querySelector('ul.denied').contains(item('Restore')), true);
+    page.equal(personItem('Bob').querySelector('ul.denied').contains(item('Broken')), false);
+  },
+
+  async "admin: explains Bob's access as the acceptance cases have it"(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    const zone = (id) => ({ kind: 'ZONE', id, zone: id, name: id.toUpperCase(), retired: false });
+    const system = (id) => ({ kind: 'SYSTEM', id, zone: id[0], system: id, name: id.toUpperCase(), retired: false });
+    const tool = (id, name, sys) => ({ kind: 'TOOL', id, zone: id[0], system: sys, name, retired: false });
+    const at = (sys) => ({ zone: { id: sys[0], name: sys[0].toUpperCase() }, ...(sys.length > 1 ? { system: { id: sys, name: sys.toUpperCase() } } : {}) });
+    const support = (decision, scope, inherited = true) => ({ tier: 'ROLE', role: 'support', decision, scope, inherited });
+    const verify = tool('a-verify', 'Verify backup', 'a3');
+    const variant = tool('a-verify-support', 'Verify backup (support)', 'a3');
+    const restore = tool('b-restore', 'Restore backup', 'b5');
+    const explicit = tool('a-explicit', 'Explicit only');
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
+      person: { ...BOB, kind: 'REVIEWER', kindRoles: ['support'] },
+      launches: [
+        { tool: tool('a-status', 'Status'), ...at('a'), allowed: true, decidedBy: 'ROLE', problems: [], sources: [support('ALLOW', zone('a'))], overridden: [] },
+        { tool: tool('a-other', 'Other', 'a3'), ...at('a3'), allowed: false, decidedBy: 'ROLE', denial: 'INHERITED', problems: [], sources: [support('DENY', system('a3'))], overridden: [] },
+        { tool: verify, ...at('a3'), allowed: false, decidedBy: 'ROLE', denial: 'EXPLICIT', problems: [], sources: [support('DENY', verify, false)], overridden: [] },
+        { tool: variant, ...at('a3'), allowed: true, decidedBy: 'ROLE', problems: [], sources: [support('ALLOW', variant, false)], overridden: [],
+          variant: { base: verify, limits: [REPORTING] } },
+        { tool: explicit, ...at('a'), allowed: false, decidedBy: 'ALL', denial: 'ALL', problems: [],
+          sources: [{ tier: 'ALL', decision: 'DENY', scope: explicit, inherited: false }], overridden: [] },
+        { tool: tool('b-direct', 'Direct'), ...at('b'), allowed: false, decidedBy: 'ROLE', denial: 'INHERITED', problems: [], sources: [support('DENY', zone('b'))], overridden: [] },
+        { tool: tool('b-report', 'Report', 'b5'), ...at('b5'), allowed: true, decidedBy: 'ROLE', problems: [], sources: [support('ALLOW', system('b5'))], overridden: [] },
+        { tool: restore, ...at('b5'), allowed: false, decidedBy: 'ROLE', denial: 'EXPLICIT', problems: [], sources: [support('DENY', restore, false)], overridden: [] },
+        { tool: tool('c-tool', 'C tool', 'c1'), ...at('c1'), allowed: false, denial: 'DEFAULT', problems: [], sources: [], overridden: [] },
+      ],
+    }));
+    await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
+    const bob = personItem('Bob');
+    const item = (name) => [...bob.querySelectorAll('li')].find((li) => li.querySelector('strong')?.textContent === name);
+    const text = (name) => item(name).textContent;
+    const names = (list) => [...list.children].map((li) => li.querySelector('strong').textContent);
+    const folded = bob.querySelector('details.not-for-them');
+    const denied = bob.querySelector('ul.denied');
+    // What he may launch first; then what support denies him; the rest folded away
+    page.equal(names(item('Status').parentElement).join(', '), 'Status, Verify backup (support), Report');
+    page.equal(names(denied).join(', '), 'Other, Verify backup, Direct, Restore backup');
+    page.equal(names(folded.querySelector('ul')).join(', '), 'Explicit only, C tool');
+    page.equal(folded.open, false);
+    page.equal(folded.querySelector('summary').textContent, 'Not for them (2)');
+
+    page.equal(text('Status').includes('support allows launching it on zone A, inherited.'), true);
+    page.equal(text('Verify backup (support)').includes('A variant of Verify backup, limited to database = reporting.'), true);
+    page.equal(text('Verify backup (support)').includes("whether they may launch Verify backup doesn't count."), true);
+    page.equal(text('Verify backup').includes('Denied by a rule on the tool itself.'), true);
+    page.equal(text('Other').includes('Denied by a rule inherited from system A3.'), true);
+    page.equal(text('Direct').includes('Denied by a rule inherited from zone B.'), true);
+    page.equal(text('Report').includes('support allows launching it on system B5, inherited.'), true);
+    page.equal(text('Restore backup').includes('Denied by a rule on the tool itself.'), true);
+    page.equal(text('Restore backup').includes('support denies launching it on the tool itself.'), true);
+    page.equal(text('Explicit only').includes('Denied by the rule for all, on the tool itself.'), true);
+    page.equal(text('C tool').includes('No rule allows it: denied by default.'), true);
+    for (const name of ['Status', 'Verify backup (support)', 'Report']) page.equal(text(name).includes('Denied'), false);
+  },
+
+  async 'admin: says what their own rule overrides, either way'(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    const mine = { kind: 'TOOL', id: 'mine', zone: 'general', name: 'Mine', retired: false };
+    const at = { zone: { id: 'general', name: 'General' } };
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
+      launches: [
+        { tool: VERIFY, ...at, allowed: true, decidedBy: 'USER', problems: [],
+          sources: [{ tier: 'USER', decision: 'ALLOW', scope: VERIFY, inherited: false }],
+          overridden: [{ tier: 'ROLE', role: 'support', decision: 'DENY', scope: VERIFY, inherited: false }] },
+        { tool: mine, ...at, allowed: false, decidedBy: 'USER', denial: 'EXPLICIT', problems: [],
+          sources: [{ tier: 'USER', decision: 'DENY', scope: mine, inherited: false }],
+          overridden: [
+            { tier: 'ROLE', role: 'ops', decision: 'ALLOW', scope: GENERAL, inherited: true },
+            { tier: 'ROLE', role: 'staff', decision: 'ALLOW', scope: mine, inherited: false },
+            { tier: 'ALL', decision: 'ALLOW', scope: GENERAL, inherited: true },
+          ] },
+        // Roles that agree with their own rule aren't contrasted with it
+        { tool: { ...mine, id: 'same', name: 'Same' }, ...at, allowed: true, decidedBy: 'USER', problems: [],
+          sources: [{ tier: 'USER', decision: 'ALLOW', scope: GENERAL, inherited: true }],
+          overridden: [{ tier: 'ROLE', role: 'support', decision: 'ALLOW', scope: GENERAL, inherited: true }] },
+        { tool: { ...mine, id: 'split', name: 'Split' }, ...at, allowed: false, decidedBy: 'USER', denial: 'INHERITED', problems: [],
+          sources: [{ tier: 'USER', decision: 'DENY', scope: GENERAL, inherited: true }],
+          overridden: [
+            { tier: 'ROLE', role: 'ops', decision: 'ALLOW', scope: GENERAL, inherited: true },
+            { tier: 'ROLE', role: 'staff', decision: 'DENY', scope: GENERAL, inherited: true },
+          ] },
+        // A role's Allow overrides the Deny for all
+        { tool: PURGE, ...at, allowed: true, decidedBy: 'ROLE', problems: [],
+          sources: [{ tier: 'ROLE', role: 'staff', decision: 'ALLOW', scope: PURGE, inherited: false }],
+          overridden: [{ tier: 'ALL', decision: 'DENY', scope: GENERAL, inherited: true }] },
+      ],
+    }));
+    await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
+    const text = personItem('Bob').textContent;
+    page.equal(text.includes('Their own rule allows it, though support denies it.'), true);
+    page.equal(text.includes('Their own rule denies it, though ops allows it and staff allows it.'), true);
+    page.equal(text.includes('Overridden: The rule for all allows launching it on zone General, inherited.'), true);
+    page.equal(text.includes("Their own rule decides, whatever their roles' rules say; support agrees, though only their own rule counts."), true);
+    page.equal(text.includes('Their own rule denies it, though ops allows it; staff agrees, though only their own rule counts.'), true);
+    page.equal(text.includes('though support allows it'), false);
+    page.equal(text.includes('though staff denies it'), false);
+    page.equal(text.includes("Their roles' rules decide."), true);
+    page.equal(text.includes('Overridden: The rule for all denies launching it on zone General, inherited.'), true);
+    page.equal(text.includes('an Allow of one role wins over a Deny of another'), false);
+  },
+
+  async "admin: explains a variant by its own rules, whether its base is allowed or not"(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    const at = { zone: { id: 'general', name: 'General' } };
+    const variantOf = (id, name, limits) => ({ tool: { kind: 'TOOL', id, zone: 'general', name, retired: false }, variant: { base: VERIFY, limits } });
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
+      launches: [
+        { tool: VERIFY, ...at, allowed: false, decidedBy: 'ROLE', denial: 'EXPLICIT', problems: [],
+          sources: [{ tier: 'ROLE', role: 'support', decision: 'DENY', scope: VERIFY, inherited: false }], overridden: [] },
+        { ...variantOf('verify-support', 'Verify (support)', [REPORTING]), ...at, allowed: true, decidedBy: 'ROLE', problems: [],
+          sources: [{ tier: 'ROLE', role: 'support', decision: 'ALLOW', scope: { kind: 'TOOL', id: 'verify-support', zone: 'general', name: 'Verify (support)', retired: false }, inherited: false }],
+          overridden: [] },
+        // Denied by the rule for all: folded, and its sensitive limit stays hidden
+        { ...variantOf('verify-ops', 'Verify (ops)', [{ parameter: 'token', hidden: true }]), ...at, allowed: false, decidedBy: 'ALL', denial: 'ALL',
+          problems: [], sources: [{ tier: 'ALL', decision: 'DENY', scope: GENERAL, inherited: true }], overridden: [] },
+      ],
+    }));
+    await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
+    const text = personItem('Bob').textContent;
+    page.equal(text.includes("A variant of Verify, limited to database = reporting. Its own rules decide; whether they may launch Verify doesn't count."), true);
+    page.equal(text.includes("A variant of Verify, limited to token: limited, not shown. Its own rules decide; whether they may launch Verify doesn't count."), true);
+    page.equal(text.includes('Denied by the rule for all, on zone General, inherited.'), true);
+  },
+
+  async 'admin: with no tool for them, says so'(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
+      launches: [{ tool: PURGE, zone: { id: 'general', name: 'General' }, allowed: false, denial: 'DEFAULT', problems: [], sources: [], overridden: [] }],
+    }));
+    await page.until('the details', () => personItem('Bob').querySelector('.person h3'));
+    page.equal(personItem('Bob').textContent.includes('No rule of theirs allows a tool'), true);
+    page.equal(personItem('Bob').querySelector('details.not-for-them summary').textContent, 'Not for them (1)');
   },
 
   async 'admin: Access clicked again while it loads closes it, and its answer is ignored'(page) {
@@ -1920,7 +2109,7 @@ export const checks = {
     tick(roleBox(form, 'staff'));
     (await page.request('POST', '/admin/people/bob/preview')).answer(200, previewOf({ launches: [{ certIdentity: 'Bob@Example.com', changes: BOB_LAUNCHES }], you: 'alice@example.com' }));
     await page.until('what it does', () => form.textContent.includes('Can no longer launch'));
-    page.equal(form.textContent.includes('Bob@Example.com: Can no longer launch Verify (General): The rule for everyone denies launching it on zone General, inherited.'), true);
+    page.equal(form.textContent.includes('Bob@Example.com: Can no longer launch Verify (General): The rule for all denies launching it on zone General, inherited.'), true);
     page.equal(form.textContent.includes('Bob@Example.com: May launch Purge (General) now: staff allows launching it on the tool itself.'), true);
     // Shown, not asked
     page.equal(form.querySelectorAll('input[data-confirm]').length, 0);
@@ -2283,7 +2472,7 @@ export const checks = {
     page.equal(text.includes("Remove support, with its 2 memberships and 2 settings, 1 of them for what's retired. Adding support again gives none of them back."), true);
     page.equal(text.includes('Bob (Bob@Example.com)'), true);
     page.equal(text.includes('Tool Old (retired): launch: deny'), true);
-    page.equal(text.includes('Can no longer launch Verify (General): The rule for everyone denies launching it on zone General, inherited.'), true);
+    page.equal(text.includes('Can no longer launch Verify (General): The rule for all denies launching it on zone General, inherited.'), true);
     page.equal(text.includes('May launch Purge (General) now: staff allows launching it on the tool itself.'), true);
     // Said member by member, not again for everyone
     page.equal(text.includes('Bob@Example.com: Can no longer launch'), false);

@@ -93,7 +93,7 @@ public final class EffectiveAccess {
       String parameter, boolean hidden, @Nullable List<String> values, @Nullable BigDecimal min, @Nullable BigDecimal max) {}
 
   /**
-   * A launch rule that decided for the person.
+   * A launch rule for the person: one that decided, or one that was overridden.
    *
    * @param role for a role's rule, its id; null for the person's own, or for all
    * @param scope the zone, system or tool that has it
@@ -105,18 +105,35 @@ public final class EffectiveAccess {
   /** A variant's base, and what it narrows the base's parameters to. */
   public record Variant(Scope base, List<ShownLimit> limits) {}
 
+  /** What kind of denial decided, when the rules deny a tool. */
+  public enum Denial {
+    /** A Deny of their own or of a role, and one of those that decided is on the tool itself */
+    EXPLICIT,
+    /** A Deny of their own or of a role, and all of those that decided are on its system or zone */
+    INHERITED,
+    /** The rule for all, wherever it is */
+    ALL,
+    /** No rule is for them */
+    DEFAULT
+  }
+
   /**
-   * A tool the person may launch, or that their own rule or one of their roles' denies them.
+   * A tool that can be launched now, and whether the person may: every one of them, also those that only the rule for
+   * all, or no rule, keeps from them.
    *
    * @param allowed whether they may launch it: the rules allow it, and nothing keeps everyone from it
    * @param decidedBy the tier whose rules decided; null if none had one for them, so that it's denied
+   * @param denial null unless the rules deny it. Not for {@code problems}: a tool the rules allow but that can't be used
+   *     has none
    * @param problems why nobody may launch it, whatever the rules say. Without values
    * @param sources the rules that decided: their own, or each of their roles' that did, or the one for all
+   * @param overridden the rules for them that didn't decide, apart from {@code sources}: those of the tiers below, and
+   *     the roles' Denies that a role's Allow wins over
    * @param variant null unless it's a variant
    */
   public record Launch(
-      Scope tool, ToolPath path, boolean allowed, LaunchRules.@Nullable Tier decidedBy, List<String> problems,
-      List<LaunchSource> sources, @Nullable Variant variant) {}
+      Scope tool, ToolPath path, boolean allowed, LaunchRules.@Nullable Tier decidedBy, @Nullable Denial denial,
+      List<String> problems, List<LaunchSource> sources, List<LaunchSource> overridden, @Nullable Variant variant) {}
 
   /** Why what someone may launch changes. */
   public enum Because {
@@ -184,10 +201,7 @@ public final class EffectiveAccess {
     return Optional.ofNullable(snapshot.roles().get(id));
   }
 
-  /**
-   * Of tools that can be launched now, those they may launch, and those their own rule or their roles' deny them. Not
-   * those that only the rule for all, or no rule, keeps from them: that's the same for everyone.
-   */
+  /** Every tool that can be launched now, with whether they may and why: not those retired, or in a retired place. */
   private static List<Launch> launches(Snapshot snapshot, Snapshot.User user) {
     LaunchRules rules = snapshot.rules();
     Set<String> roles = roles(snapshot, user);
@@ -198,9 +212,6 @@ public final class EffectiveAccess {
         continue;
       }
       LaunchRules.Verdict verdict = rules.decide(stored.id(), path, user.id(), roles);
-      if (!verdict.allowed() && (verdict.tier() == null || verdict.tier() == LaunchRules.Tier.ALL)) {
-        continue;
-      }
       Scope scope = scope(snapshot, ToolPath.toolId(stored.id()));
       try {
         launches.add(launch(snapshot, stored, scope, path, verdict));
@@ -222,11 +233,30 @@ public final class EffectiveAccess {
   }
 
   private static Launch unreadable(Scope scope, ToolPath path, LaunchRules.Verdict verdict, Snapshot snapshot) {
-    return new Launch(scope, path, false, verdict.tier(), List.of(UNREADABLE), sources(snapshot, scope, verdict), null);
+    return new Launch(
+        scope, path, false, verdict.tier(), denial(scope, verdict), List.of(UNREADABLE),
+        sources(snapshot, scope, verdict.matches()), sources(snapshot, scope, verdict.overridden()), null);
   }
 
-  private static List<LaunchSource> sources(Snapshot snapshot, Scope tool, LaunchRules.Verdict verdict) {
-    return verdict.matches().stream()
+  /** From the rules alone, which is why a tool that can't be used but that they allow has none. */
+  static @Nullable Denial denial(Scope tool, LaunchRules.Verdict verdict) {
+    if (verdict.allowed()) {
+      return null;
+    }
+    if (verdict.tier() == null) {
+      return Denial.DEFAULT;
+    }
+    if (verdict.tier() == LaunchRules.Tier.ALL) {
+      return Denial.ALL;
+    }
+    String own = ToolPath.toolId(tool.id());
+    return verdict.matches().stream().anyMatch(match -> match.rule().scope().equals(own))
+        ? Denial.EXPLICIT
+        : Denial.INHERITED;
+  }
+
+  private static List<LaunchSource> sources(Snapshot snapshot, Scope tool, List<LaunchRules.Match> matches) {
+    return matches.stream()
         .map(match -> new LaunchSource(
             match.tier(), match.tier() == LaunchRules.Tier.ROLE ? match.target() : null, match.rule().decision(),
             scope(snapshot, match.rule().scope()), !match.rule().scope().equals(ToolPath.toolId(tool.id()))))
@@ -248,8 +278,8 @@ public final class EffectiveAccess {
             : new Variant(scope(snapshot, ToolPath.toolId(variant.of())),
                 Objects.requireNonNull(shown(tool, CommandResolver.limits(tool))));
     return new Launch(
-        scope, path, problems.isEmpty() && verdict.allowed(), verdict.tier(), problems,
-        sources(snapshot, scope, verdict), shown);
+        scope, path, problems.isEmpty() && verdict.allowed(), verdict.tier(), denial(scope, verdict), problems,
+        sources(snapshot, scope, verdict.matches()), sources(snapshot, scope, verdict.overridden()), shown);
   }
 
   private static List<String> problems(Snapshot snapshot, Tool tool, ToolPath path) {
@@ -344,7 +374,7 @@ public final class EffectiveAccess {
       List<LaunchSource> sources =
           decided == null || (because != Because.RULES && because != Because.ENABLED)
               ? List.of()
-              : sources(after, scope, decided);
+              : sources(after, scope, decided.matches());
       changes.add(new LaunchChange(scope, path, now.contains(tool), because, sources));
     }
     changes.sort(Comparator.comparing((LaunchChange c) -> c.tool().name()).thenComparing(c -> c.tool().id()));

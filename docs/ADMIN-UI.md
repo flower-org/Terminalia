@@ -2,7 +2,7 @@
 
 **Agreed design · Reviewed against `a6302c8`**
 
-**Partly superseded in 4.8.** The [permission model](PERMISSION-RULES.md) replaced roles' access entries, exceptions, limits and recording levels with launch rules on zones, systems and tools, variants, and a role's `reviewer` flag; [DESIGN.md](DESIGN.md) describes what is built. Files have one format, `format: 3`, for import and export, and the database one schema, version 11, with no upgrade. The Roles grid below is not built: launch rules change by import until the rules editor of 4.9.
+**Since 4.8**, launch and recording rights follow the [permission model](PERMISSION-RULES.md): launch rules on zones, systems and tools, variants for narrower rights, and a role's `reviewer` flag. [DESIGN.md](DESIGN.md) describes what is built. Files have one format, `format: 3`, for import and export, and the database one schema, version 11, with no upgrade. Launch rules change by import until the rules editor of 4.9.
 
 **The database is the master copy.** A browser save and a YAML import change the same configuration. Export gives you an editable snapshot. Terminalia never watches a file, writes to Git or reapplies YAML on startup.
 
@@ -24,7 +24,7 @@ Use the same JAR and database settings as today. These are suggested commands, w
 
 Apply these checks in order, against the current configuration under the writer lock.
 
-1. Validate the complete result, including defaults, omissions, retained permissions and recovery admin handling. If it matches the stored configuration, report **Already current** and write nothing, even for an old or unversioned file. This makes a retry after a lost connection safe.
+1. Validate the complete result, including defaults, omissions, launch rules kept for retired scopes and recovery admin handling. If it matches the stored configuration, report **Already current** and write nothing, even for an old or unversioned file. This makes a retry after a lost connection safe.
 2. A pristine installation at revision 0 may take a snapshot from elsewhere, even one carrying a revision. Start its own numbering at 1. An installation with all tools retired or all users disabled is still an existing installation.
 3. Otherwise, a supplied revision must match exactly. A missing revision is allowed only under the YAML-only rule above. Reject everything else and explain how to export and reconcile. No force switch.
 
@@ -70,7 +70,7 @@ roles:
 
 ## Saving safely
 
-Use one installation-wide configuration row starting at revision 0. Store the revision and the permanent flag for Admin edits together. Increment once per committed change to people, memberships, roles, permissions, scopes, policy or tool definitions, whether one field or an entire import. Launches, recording deletion, expiry, previews, audit writes and unchanged saves leave it alone. Schema version and tool version are independent.
+Use one installation-wide configuration row starting at revision 0. Store the revision and the permanent flag for Admin edits together. Increment once per committed change to people, memberships, roles, launch rules, scopes, policy or tool definitions, whether one field or an entire import. Launches, recording deletion, expiry, previews, audit writes and unchanged saves leave it alone. Schema version and tool version are independent.
 
 The editor loads its data and revision together. Every Admin API configuration save must supply that full revision, even before the first edit. Only the CLI can use the unversioned import rule. Before saving, the server checks admin status, validates the result and shows the impact against that revision. Repeat authorization and validation on save. Browser edits change only the selected object and its specified relationships. File omission rules apply only to imports.
 
@@ -84,7 +84,7 @@ If Sam and Jo edit revision 13, Sam's save creates 14. Jo's save gets HTTP 409 w
 
 **Decision 3 — History and retention.** Keep immutable tool definitions indefinitely, including retired tools. Only installation admins may inspect old definitions, through an explicit **View definition** action. Audit that access. Keep the default History view and audit summaries free of argument values, environment values and secret contents. Hidden arguments are visible to an admin inspecting the definition. Never fetch resolved secrets or launch inputs. The price: a password written into a definition by mistake stays in the old version after it is corrected. It has to be changed, as it would after any leak. The Tools page says so and points to secret references.
 
-Version 1 is the first definition. Append a version when the stored definition changes, including a tool rename. A move, group rename, retirement, permission edit or unchanged return alone creates no version. A terminal's tool ID and version identify the definition used at launch, and a foreign key makes sure it exists. Its launch path remains historical. History records moves separately.
+Version 1 is the first definition. Append a version when the stored definition changes, including a tool rename. A move, group rename, retirement, launch rule edit or unchanged return alone creates no version. A terminal's tool ID and version identify the definition used at launch, and a foreign key makes sure it exists. Its launch path remains historical. History records moves separately.
 
 ## Four pages for installation admins
 
@@ -95,24 +95,36 @@ Six everyday jobs are adding a colleague, disabling access, explaining a permiss
 ### People
 
 ```text
-People    [Find name or identity]    [+ Person]
-Bob       Enabled     Support
-          Certificate identity    Roles    Effective access
+People    Find [Name or identity]                       [+ Person]
+Bob       Bob@Example.com    support · Reviewer        [Access] [Edit]
 ```
 
-Edit the display name, enabled state and memberships. Show each grant and its source, including zone replay defaults and alternative unlimited grants. Show new admin rights and access to past recordings before adding a role. Mark the configured admin and explain why they cannot be disabled here. Warn that disabling ends running terminals, while removing launch access leaves them running. Enter the certificate identity on creation and keep it fixed. Treat a new identity as a new person for now. Transferring a person's history needs a separate decision.
+**Built.** Find someone by name or identity. Add a person with a certificate identity that then stays, and edit the display name, enabled state and memberships. Before saving, show new admin rights, who can no longer sign in with how many running terminals, and how many of others' past recordings become visible; confirm those. Mark the configured admin and explain why they can't be disabled here. Warn that disabling ends running terminals, while removing launch access leaves them running. Treat a new identity as a new person for now. Transferring a person's history needs a separate decision.
+
+**Access** explains, for every tool that can be launched now, whether they may launch it and why, from the same rules as the gateway:
+
+- the tier that decided, their own rule, their roles' or the rule for all, with each deciding rule and where it is;
+- the rules that reach them but were overridden, such as a role's Deny that another role's Allow wins over, or their roles' rules when their own decides;
+- the kind of denial: by a rule on the tool itself, by a rule inherited from its system or zone, by the rule for all, or by default, as no rule is for them;
+- for a variant, its base and limits, and that its own rules decide, whether they may launch the base or not;
+- why nobody may launch a tool that can't be used, without a denial made up for it.
+
+Tools they may launch come first, then those their own rules or their roles' deny. Those only the rule for all or no rule keeps from them are folded under **Not for them**. Their kind, user, reviewer or admin, with the role that makes it, says which recordings of those tools they see. Limits of sensitive parameters are never shown.
 
 ### Roles
 
 ```text
-Support     [ ] Admin    [ ] Manage all terminals
-Zone        Launch       Own casts     Others' casts
-A           Allow        Download      None          [+ Exception]
+Roles                                                   [+ Role]
+support   Reviewer          Bob, Alice                [Edit] [Remove]
+          Zone A: launch: allow
+          System A3: launch: deny
 ```
 
-**Since 4.8:** the role's Admin, Reviewer and Manage all terminals flags and the kind they make, user, reviewer or admin, with the exposure confirmation when someone may newly see others' recordings; removal deletes its memberships and launch rules, and lists for each member their kind before and after and the tools they lose or gain. The rest of this paragraph describes 4.7. **Built in 4.7:** the list of roles with their members and their own settings, sensitive limits hidden. A setting for a retired scope is marked: its launch setting does nothing, while its settings for recordings still count for those launched before; adding a role with a fixed ID, changing its description, Admin and Manage all terminals; and removal. Removing a role works as an import that leaves it out: its memberships and all its settings go, also retained exceptions for retired scopes. The confirmation names each membership and setting that goes, and for each member what they lose compared with their other roles, including a command kept only within narrower limits and lower recording levels. Recording levels are compared by each recording's tool and launch path, as the gateway checks them, so recordings of a tool launched before it moved count where they were launched. Who gains or loses Manage all terminals is shown, not confirmed. Editing what a role allows waits for the [permission model](PERMISSION-RULES.md) and its rules editor, which replace the grid below.
+**Built.** The list of roles with their members and their own launch rules, read-only: a rule for a retired scope is marked as kept but doing nothing now, and a damaged one says what's wrong. Add a role with a fixed ID, and change its description and its Admin, Reviewer and Manage all terminals flags. The page shows the kind they make, user, reviewer or admin. Newly visible recordings of others have to be confirmed. For each person, the count takes the tools whose others' recordings they may see after the change and couldn't before, leaving out what they see already, and counts distinct recordings of those tools, without deleted, failed or expired ones, through 1,001 to tell exactly 1,000 from more. The confirmation names the people: “12 of others' recordings become visible, to Bob, also those made earlier.” Who gains or loses Manage all terminals is shown, not confirmed.
 
-Expand only the systems and tools with exceptions. Show inheritance and parameter limits. Before reset, removal or save, show affected people, newly granted admin rights and ineffective limits. Show one count of distinct past casts of others newly covered by replay or download grants, using launch paths and excluding deleted and expired casts. Count through 1,001 to distinguish exactly 1,000 from “more than 1,000”. Label this potential exposure since some members may already have access. Explain that removing a role also drops retired exceptions.
+Removing a role works as an import that leaves it out: its memberships and launch rules go, also those kept for retired scopes. The confirmation names each membership and rule that goes, and for each member what changes, measured against their other roles and their own rules: admin, Manage all terminals, their kind before and after, and each tool they lose or may launch now as a Deny of the role goes.
+
+**Replaced by 4.9.** The grid of launch and recording levels per zone, with **+ Exception** for systems and tools, isn't built: the [permission model](PERMISSION-RULES.md) has no recording levels, and its rules editor in 4.9 edits launch rules instead.
 
 ### Tools
 
@@ -122,7 +134,7 @@ ClickHouse  /  Recovery  /  Verify backup       [Show retired]
 Command    Arguments    Recording               Can be run by
 ```
 
-Allow tools directly in zones. Keep the current argument model. Show the backend, account and host, executable, arguments and environment in order. Warn that editing a command can run code as its account. Show effective launch roles before creation, moving or removing explicit launch protection. Show reviewers or **No reviewers** for a new zone. Warn about changes to own replay and recording policy. Show affected children on retirement and retained exceptions on return. Block invalid limits and cross-zone moves. Offer a copy with a new ID and no copied grants. Show inherited grants at the destination. Saving never runs a tool.
+Allow tools directly in zones. Keep the current argument model. Show the backend, account and host, executable, arguments and environment in order. Warn that editing a command can run code as its account. Show effective launch roles before creation, moving, or changing the tool's own launch rules. Show reviewers or **No reviewers** for a new zone. Warn about changes to recording policy. Show affected children on retirement and kept launch rules on return. Block invalid variant limits and cross-zone moves. Offer a copy with a new ID and no copied launch rules. Show the inherited rules at the destination. Saving never runs a tool.
 
 ### History
 

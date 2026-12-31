@@ -18,7 +18,7 @@ import org.junit.jupiter.api.Test;
 class AdminControllersTest {
   private static final EffectiveAccess.Scope TOOL = new EffectiveAccess.Scope(Kind.TOOL, "t", "a", null, "T", false);
 
-  /** Whatever a hidden limit carries, none of it is sent. */
+  /** Whatever a hidden limit carries, none of it is sent: of a variant they may launch, or one denied by default. */
   @Test
   void neverSendsWhatsHidden() {
     var person =
@@ -30,19 +30,34 @@ class AdminControllersTest {
     // A variant, whose stored definition limits a sensitive parameter, which the import refuses
     var launch =
         new EffectiveAccess.Launch(
-            TOOL, new ToolPath("a", "A", null, null), true, LaunchRules.Tier.ROLE, List.of(),
+            TOOL, new ToolPath("a", "A", null, null), true, LaunchRules.Tier.ROLE, null, List.of(),
             List.of(
                 new EffectiveAccess.LaunchSource(
                     LaunchRules.Tier.ROLE, "support", LaunchRules.Decision.ALLOW, TOOL, false)),
+            List.of(
+                new EffectiveAccess.LaunchSource(
+                    LaunchRules.Tier.ROLE, "viewers", LaunchRules.Decision.DENY, TOOL, false)),
             new EffectiveAccess.Variant(new EffectiveAccess.Scope(Kind.TOOL, "base", "a", null, "Base", false), limits));
+    var other = new EffectiveAccess.Scope(Kind.TOOL, "u", "a", null, "U", false);
+    var denied =
+        new EffectiveAccess.Launch(
+            other, new ToolPath("a", "A", null, null), false, null, EffectiveAccess.Denial.DEFAULT, List.of(), List.of(),
+            List.of(),
+            new EffectiveAccess.Variant(
+                new EffectiveAccess.Scope(Kind.TOOL, "base", "a", null, "Base", false),
+                List.of(new EffectiveAccess.ShownLimit("token", true, List.of("dummy-denied"), BigDecimal.ONE, null))));
     String sent =
         Json.write(
             AdminControllers.access(
                 new People.Details(
                     new Revision(13, "87ec6580-4a48-4430-a8dc-7b697df2f592"),
-                    new EffectiveAccess.Details(person, List.of(launch)),
+                    new EffectiveAccess.Details(person, List.of(launch, denied)),
                     null)));
-    assertFalse(sent.contains("dummy-hidden"), sent);
+    assertFalse(sent.contains("dummy-hidden") || sent.contains("dummy-denied"), sent);
+    // The Deny that lost is apart from the Allow that decided, and only the denied tool says how it's denied
+    assertTrue(sent.contains("\"overridden\":[{\"tier\":\"ROLE\",\"decision\":\"DENY\"")
+        && sent.contains("\"role\":\"viewers\"}]"), sent);
+    assertTrue(sent.contains("\"denial\":\"DEFAULT\"") && sent.indexOf("\"denial\"") == sent.lastIndexOf("\"denial\""), sent);
     // Neither has values: an empty list would say that none is allowed
     assertFalse(sent.contains("\"values\""), sent);
     assertTrue(sent.contains("\"hidden\":true") && sent.contains("\"max\":\"2.50\""), sent);

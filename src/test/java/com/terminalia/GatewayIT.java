@@ -1441,6 +1441,8 @@ class GatewayIT {
         assertFalse(shown.get("allowed").asBoolean(), how + ": " + shown);
         assertFalse(shown.get("problems").isEmpty(), how + ": " + shown);
         assertFalse(shown.get("problems").toString().contains("reporting"), how + ": " + shown);
+        // Its rules allow it: no denial is made up for it
+        assertFalse(shown.has("denial"), how + ": " + shown);
         assertActions("none", his);
         assertActions("REPLAY DOWNLOAD", status);
         assertEquals(200, send(bob, "GET", "/api/v1/recordings?limit=100", null, false).statusCode());
@@ -1762,6 +1764,14 @@ class GatewayIT {
       }
       Set<String> his = Set.of("a-status", "b-report");
       hers.forEach((tool, id) -> assertActions(his.contains(tool) ? "REPLAY DOWNLOAD" : "none", id));
+      // Seeing someone else's is replaying and downloading it, as a file the same as what's replayed
+      String path = "/api/v1/recordings/" + hers.get("b-report");
+      HttpResponse<String> downloaded = send(bob, "GET", path + "/download", null, false);
+      assertEquals(200, downloaded.statusCode(), downloaded.body());
+      assertEquals(send(bob, "GET", path + "/content", null, false).body(), downloaded.body());
+      assertEquals(
+          "attachment; filename=\"recording-" + hers.get("b-report") + ".cast\"",
+          downloaded.headers().firstValue("Content-Disposition").orElseThrow());
 
       // Moved where he may not launch them, he sees none of them, earlier ones included
       String moved =
@@ -2283,6 +2293,70 @@ class GatewayIT {
     assertFalse(Files.exists(target));
   }
 
+  /**
+   * Both example files, each imported into a database of its own, exported as an operator would, and imported again: the
+   * export has all of the file, and neither it nor the file itself changes anything. Compared as read, since comments
+   * and order don't survive.
+   */
+  @Test
+  void theExamplesGoThroughExportAndImport() throws Exception {
+    Map<String, String> examples = new java.util.LinkedHashMap<>();
+    examples.put("tools", Files.readString(Path.of("examples/tools.yaml")));
+    // As dev-setup.sh has it
+    examples.put("dev-tools", Files.readString(Path.of("examples/dev-tools.yaml")).replace("@ACCOUNT@", System.getProperty("user.name")));
+    for (Map.Entry<String, String> example : examples.entrySet()) {
+      String name = "terminalia_example_" + example.getKey().replace('-', '_') + "_" + ProcessHandle.current().pid();
+      createDatabase(name);
+      try (Database database = database(name)) {
+        database.prepare(true).join();
+        List<String> imported = load(database, example.getValue());
+        assertEquals("0", imported.get(0), example.getKey() + ": " + imported.get(1));
+        String revision = rows(database, "SELECT CONCAT(revision, '-', revision_id) FROM configuration").get(0);
+
+        Path file = directory.resolve("example-" + UUID.randomUUID() + ".yaml");
+        var out = new java.io.ByteArrayOutputStream();
+        var print = new java.io.PrintStream(out, true, StandardCharsets.UTF_8);
+        assertEquals(0, ExportCommand.export(database, file, print, print), out.toString(StandardCharsets.UTF_8));
+        String yaml = Files.readString(file);
+        assertTrue(yaml.startsWith("format: 3\nrevision: " + revision + "\n"), yaml);
+        ImportFile original = ImportFile.parse(example.getValue());
+        ImportFile exported = ImportFile.parse(yaml);
+        assertSameFile(example.getKey(), original, exported);
+        assertFalse(original.variants().isEmpty() || original.users().isEmpty() || original.launch().isEmpty(), example.getKey());
+
+        for (String again : List.of(yaml, example.getValue())) {
+          List<String> unchanged = load(database, again);
+          assertEquals(
+              List.of("0", "Already current: nothing was changed. Revision: " + revision + "\n"), unchanged, example.getKey());
+        }
+      } finally {
+        strings("DROP DATABASE IF EXISTS " + name);
+      }
+    }
+  }
+
+  /** The same users, roles, zones with their systems, tools, variants and launch rules, in whatever order. */
+  private static void assertSameFile(String what, ImportFile expected, ImportFile actual) {
+    assertEquals(new HashSet<>(expected.roles()), new HashSet<>(actual.roles()), what + ": roles");
+    // A user's roles are written in order
+    java.util.function.Function<ImportFile, Set<ImportFile.User>> users = file -> file.users().stream()
+        .map(u -> new ImportFile.User(u.certIdentity(), u.displayName(), u.roles().stream().sorted().toList(), u.enabled()))
+        .collect(Collectors.toSet());
+    assertEquals(users.apply(expected), users.apply(actual), what + ": users");
+    java.util.function.Function<ImportFile, Map<String, ImportFile.Zone>> zones = file -> file.zones().stream()
+        .map(z -> new ImportFile.Zone(z.id(), z.name(), z.recordingOptional(),
+            z.systems().stream().sorted(java.util.Comparator.comparing(ImportFile.SystemGroup::id)).toList(), z.retired()))
+        .collect(Collectors.toMap(ImportFile.Zone::id, z -> z));
+    assertEquals(zones.apply(expected), zones.apply(actual), what + ": zones");
+    java.util.function.Function<ImportFile, Map<String, Tool>> tools =
+        file -> file.tools().stream().collect(Collectors.toMap(Tool::id, t -> t));
+    assertEquals(tools.apply(expected), tools.apply(actual), what + ": tools");
+    assertEquals(expected.paths(), actual.paths(), what + ": paths");
+    assertEquals(expected.retired(), actual.retired(), what + ": retired");
+    assertEquals(expected.variants(), actual.variants(), what + ": variants");
+    assertEquals(expected.launch(), actual.launch(), what + ": launch rules");
+  }
+
   @Test
   void exportsNothingThatsDamaged() throws Exception {
     Map<String, String> damage =
@@ -2473,13 +2547,41 @@ class GatewayIT {
       JsonNode support = named(restore.get("sources"), "role", "support");
       assertEquals("DENY", support.get("decision").asString());
       assertEquals("TOOL", support.get("scope").get("kind").asString());
+      assertEquals("EXPLICIT", restore.get("denial").asString(), restore.toString());
 
       // What Support gives for zone A doesn't reach a tool whose rules replace those inherited: they deny all, and only
-      // the rule for everyone decides, which isn't Bob's to be told of
-      for (JsonNode launch : access.get("launches")) {
-        assertNotEquals("a-explicit", launch.get("tool").get("id").asString(), launch.toString());
-      }
+      // the rule for all decides. Listed, denied by it
+      JsonNode explicit = launchOf(access, "a-explicit");
+      assertFalse(explicit.get("allowed").asBoolean(), explicit.toString());
+      assertEquals("ALL", explicit.get("decidedBy").asString(), explicit.toString());
+      assertEquals("ALL", explicit.get("denial").asString(), explicit.toString());
+      assertEquals("DENY", explicit.get("sources").get(0).get("decision").asString(), explicit.toString());
       assertMayLaunch(false, "a-explicit", null);
+
+      // Support's Deny of a3 reaches a-other, and of zone b reaches b-direct: inherited, each from where it is
+      for (String[] inherited : List.of(new String[] {"a-other", "SYSTEM", "a3"}, new String[] {"b-direct", "ZONE", "b"})) {
+        JsonNode denied = launchOf(access, inherited[0]);
+        assertFalse(denied.get("allowed").asBoolean(), denied.toString());
+        assertEquals("ROLE", denied.get("decidedBy").asString(), denied.toString());
+        assertEquals("INHERITED", denied.get("denial").asString(), denied.toString());
+        JsonNode source = named(denied.get("sources"), "role", "support");
+        assertEquals("DENY", source.get("decision").asString(), denied.toString());
+        assertEquals(inherited[1], source.get("scope").get("kind").asString(), denied.toString());
+        assertEquals(inherited[2], source.get("scope").get("id").asString(), denied.toString());
+        assertTrue(source.get("inherited").asBoolean(), denied.toString());
+      }
+      // No rule is for him in zone c: denied by default, with nothing that decided or was overridden
+      JsonNode none = launchOf(access, "c-tool");
+      assertFalse(none.get("allowed").asBoolean(), none.toString());
+      assertEquals("DEFAULT", none.get("denial").asString(), none.toString());
+      assertFalse(none.has("decidedBy"), none.toString());
+      assertEquals(0, none.get("sources").size(), none.toString());
+      assertEquals(0, none.get("overridden").size(), none.toString());
+      // What he may launch has no denial; the Deny that checkers' Allow wins over is shown apart
+      for (String allowed : List.of("a-status", "a-verify", "a-verify-support", "b-report")) {
+        assertFalse(launchOf(access, allowed).has("denial"), launchOf(access, allowed).toString());
+      }
+      assertEquals("DENY", named(verify.get("overridden"), "role", "support").get("decision").asString(), verify.toString());
 
       // As the gateway has it
       assertEquals("a-status a-verify a-verify-support b-report", offered(bob));

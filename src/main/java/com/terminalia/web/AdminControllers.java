@@ -37,6 +37,7 @@ import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
 import org.springframework.http.HttpStatus;
 import com.terminalia.api.model.LaunchAccess;
+import com.terminalia.api.model.LaunchDenial;
 import com.terminalia.api.model.LaunchSource;
 import com.terminalia.api.model.ParameterLimit;
 import com.terminalia.api.model.PeopleList;
@@ -473,10 +474,14 @@ public class AdminControllers implements AdminApi {
     LaunchAccess launch =
         new LaunchAccess(
             scope(l.tool()), new Place(l.path().zone(), l.path().zoneName()), l.allowed(), l.problems(),
-            l.sources().stream().map(AdminControllers::source).toList());
+            l.sources().stream().map(AdminControllers::source).toList(),
+            l.overridden().stream().map(AdminControllers::source).toList());
     launch.setSystem(system(l.path()));
     if (l.decidedBy() != null) {
       launch.setDecidedBy(LaunchTier.fromValue(l.decidedBy().name()));
+    }
+    if (l.denial() != null) {
+      launch.setDenial(LaunchDenial.fromValue(l.denial().name()));
     }
     EffectiveAccess.Variant variant = l.variant();
     if (variant != null) {

@@ -139,6 +139,9 @@ body.over #terminal > * { opacity: .65; }
 .person p { margin: .2rem 0; }
 .person h3 { font-size: 1em; margin: 1.25rem 0 .4rem; color: var(--accent); }
 .person .list > li:last-child { border-bottom: 0; }
+.person h4 { font-size: 1em; font-weight: normal; margin: 1rem 0 .3rem; }
+.person .not-for-them { margin-top: 1rem; }
+.person .not-for-them > summary { cursor: pointer; }
 .person-actions, li > .row .actions { display: flex; gap: .5rem; flex: none; }
 .editor { max-width: 32rem; margin: .75rem 0 0 1.2rem; }
 .editor .actions { display: flex; gap: .5rem; }
