@@ -51,6 +51,7 @@ Revoking launch rights stops new launches. Running terminals continue. Disabling
 - A tool that only its own rules may open uses `all: deny` with roles' and users' rules replaced, as in Explicit only below. What its zone or system allows then doesn't reach it. No backend, Podman included, is handled differently.
 - Only a variant narrows parameters, and only its own rules allow it: constraints are never combined from different roles. Validate schema, defaults, omitted parameters and limits on import, save, preview and launch.
 - Refuse limits that don't suit their base or narrow nothing. A variant the database has otherwise than an import would leave it can't be used, whatever its rules say. Never fall back to its base or a broader Allow. A broken rule allows nothing. The import's report names each rule removed, with what's inherited instead, and variants that may allow more as their base changed.
+- The rules editor previews each save, as a zone's, system's or tool's whole block, before it's written: who may launch a tool below and couldn't, or the other way round, with the rules that decide; newly visible recordings of others, counted through 1,001 and confirmed; each damaged rule of the scope the save replaces or removes, confirmed; and, for an added Allow for all, whom it lets in, who already could, and who a Deny of theirs or their roles' still keeps out. It marks rules with no effect today, shows what a removed rule reveals of what's inherited, and says that an empty replacement allows nothing through its tier while the others still can. A save against an older revision is refused; the draft stays, and needs a new preview.
 
 ### Recording at launch
 
@@ -98,7 +99,7 @@ Each zone starts with empty lists of allowed local accounts, SSH host/account pa
 
 ### Admin pages and configuration
 
-Authorized changes take effect on save. Check the expected revision to prevent lost edits. [Admin UI and configuration](ADMIN-UI.md) describes People, Roles, Tools and History, including import, export and concurrent edits.
+Authorized changes take effect on save. Check the expected revision to prevent lost edits. [Admin UI and configuration](ADMIN-UI.md) describes People, Roles, Rules, Tools and History, including import, export and concurrent edits.
 
 ## Deployment
 

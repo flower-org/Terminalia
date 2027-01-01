@@ -2,7 +2,7 @@
 
 **Agreed design · Reviewed against `a6302c8`**
 
-**Since 4.8**, launch and recording rights follow the [permission model](PERMISSION-RULES.md): launch rules on zones, systems and tools, variants for narrower rights, and a role's `reviewer` flag. [DESIGN.md](DESIGN.md) describes what is built. Files have one format, `format: 3`, for import and export, and the database one schema, version 11, with no upgrade. Launch rules change by import until the rules editor of 4.9.
+**Since 4.8**, launch and recording rights follow the [permission model](PERMISSION-RULES.md): launch rules on zones, systems and tools, variants for narrower rights, and a role's `reviewer` flag. [DESIGN.md](DESIGN.md) describes what is built. Files have one format, `format: 3`, for import and export, and the database one schema, version 11, with no upgrade. Since 4.9, launch rules also change in the browser, on [Rules](#rules).
 
 **The database is the master copy.** A browser save and a YAML import change the same configuration. Export gives you an editable snapshot. Terminalia never watches a file, writes to Git or reapplies YAML on startup.
 
@@ -86,11 +86,11 @@ If Sam and Jo edit revision 13, Sam's save creates 14. Jo's save gets HTTP 409 w
 
 Version 1 is the first definition. Append a version when the stored definition changes, including a tool rename. A move, group rename, retirement, launch rule edit or unchanged return alone creates no version. A terminal's tool ID and version identify the definition used at launch, and a foreign key makes sure it exists. Its launch path remains historical. History records moves separately.
 
-## Four pages for installation admins
+## Five pages for installation admins
 
 Show **Admin** beside the signed-in name only for admins. Leave the operator page and recording deletion where they are. Check every Admin request on the server. Reuse certificate sign-in, CSRF protection and the content policy. Give each page its API as it ships. Use the existing [rights rules](ACCESS-AND-ADMIN.md#how-permissions-work) for all explanations and warnings.
 
-Six everyday jobs are adding a colleague, disabling access, explaining a permission, changing a role, publishing a command and investigating a change. Open directly on People. Use ordinary forms with **Save** and **Cancel**, and show consequences beside Save. If every save asked again, nobody would read it. So ask for explicit confirmation only when someone becomes an admin, others' past recordings become visible, a role is removed, a person is disabled, or something is retired.
+Six everyday jobs are adding a colleague, disabling access, explaining a permission, changing a role, publishing a command and investigating a change. Open directly on People. Use ordinary forms with **Save** and **Cancel**, and show consequences beside Save. If every save asked again, nobody would read it. So ask for explicit confirmation only when someone becomes an admin, others' past recordings become visible, a role is removed, a person is disabled, a save replaces damaged rules, or something is retired.
 
 ### People
 
@@ -120,11 +120,37 @@ support   Reviewer          Bob, Alice                [Edit] [Remove]
           System A3: launch: deny
 ```
 
-**Built.** The list of roles with their members and their own launch rules, read-only: a rule for a retired scope is marked as kept but doing nothing now, and a damaged one says what's wrong. Add a role with a fixed ID, and change its description and its Admin, Reviewer and Manage all terminals flags. The page shows the kind they make, user, reviewer or admin. Newly visible recordings of others have to be confirmed. For each person, the count takes the tools whose others' recordings they may see after the change and couldn't before, leaving out what they see already, and counts distinct recordings of those tools, without deleted, failed or expired ones, through 1,001 to tell exactly 1,000 from more. The confirmation names the people: “12 of others' recordings become visible, to Bob, also those made earlier.” Who gains or loses Manage all terminals is shown, not confirmed.
+**Built.** The list of roles with their members and their own launch rules, read-only here, as they change on [Rules](#rules): a rule for a retired scope is marked as kept but doing nothing now, and a damaged one says what's wrong. Add a role with a fixed ID, and change its description and its Admin, Reviewer and Manage all terminals flags. The page shows the kind they make, user, reviewer or admin. Newly visible recordings of others have to be confirmed. For each person, the count takes the tools whose others' recordings they may see after the change and couldn't before, leaving out what they see already, and counts distinct recordings of those tools, without deleted, failed or expired ones, through 1,001 to tell exactly 1,000 from more. The confirmation names the people: “12 of others' recordings become visible, to Bob, also those made earlier.” Who gains or loses Manage all terminals is shown, not confirmed.
 
 Removing a role works as an import that leaves it out: its memberships and launch rules go, also those kept for retired scopes. The confirmation names each membership and rule that goes, and for each member what changes, measured against their other roles and their own rules: admin, Manage all terminals, their kind before and after, and each tool they lose or may launch now as a Deny of the role goes.
 
-**Replaced by 4.9.** The grid of launch and recording levels per zone, with **+ Exception** for systems and tools, isn't built: the [permission model](PERMISSION-RULES.md) has no recording levels, and its rules editor in 4.9 edits launch rules instead.
+**Replaced by [Rules](#rules).** The grid of launch and recording levels per zone, with **+ Exception** for systems and tools, isn't built: the [permission model](PERMISSION-RULES.md) has no recording levels, and Rules edits launch rules instead.
+
+### Rules
+
+```text
+Zones, systems and tools    [Show retired]
+ClickHouse   zone · own rules       Tool Check                                   [Edit]
+  Recovery   system · damaged       Its own rules
+    Check    tool · own rules         For all: inherited
+                                      Roles: merged with what's inherited
+                                        support: Deny
+                                    What it inherits
+                                      support: Allow, from zone ClickHouse
+                                    Who may launch it (3 of 7 who may sign in)
+```
+
+**Built.** A tree of zones, with their systems and tools, retired ones behind **Show retired**. For the one picked, at one revision:
+
+- its own rules: the rule for all, and for roles and users the mode, merged with or replacing what's inherited, and each rule;
+- what it inherits, and what reaches it, each rule with where it's from;
+- for a tool, each person who may sign in with their verdict and why, grouped as on People, **Not for them** folded; for a zone or system, the tools below, with how many may launch each;
+- rules with no effect today, marked and kept: without them, nobody's launches change on any tool below. A rule for someone disabled is marked as counting once they can sign in;
+- damaged rules, with what's wrong and how the gateway reads them, also those further out that shape what it inherits.
+
+**Edit** opens a draft of the whole block. Rules are added for existing roles and people only. Removing a rule of a merged tier shows what's inherited instead. The page tells the three removals apart: Replace back to Merge keeps the rules; **Inherit this tier** drops them and the mode; deleting the last rule of a replacement leaves an empty replacement, which allows nothing through that tier, while the other tiers still can. **Replace, keeping what's inherited** copies what reaches the tier as its own, its own rules first, and says that later changes further out no longer reach it.
+
+The preview shows each person's gains and losses on every tool below, and confirms newly visible recordings of others, as on People and Roles. Saving writes the whole block, so it lists each damaged rule of the scope with what it becomes, or that it goes, to be confirmed; damaged rules elsewhere stay. An added Allow for all says, per tool, whom it newly lets launch it, who already could, and who stays kept out by a Deny of theirs or their roles'. After another change the draft stays, the page says what changed in the block and asks for a new preview. Retired scopes, and a read-only installation, show their rules without Edit. Each tool on People's Access links to its rules.
 
 ### Tools
 

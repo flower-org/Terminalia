@@ -3,6 +3,13 @@ package com.terminalia.web;
 import com.terminalia.TerminaliaProperties;
 import com.terminalia.api.AdminApi;
 import com.terminalia.api.model.AdminPreview;
+import com.terminalia.api.model.AllAllowTool;
+import com.terminalia.api.model.DamagedRule;
+import com.terminalia.api.model.KeptOut;
+import com.terminalia.api.model.RuleEntryChange;
+import com.terminalia.api.model.RuleTierChange;
+import com.terminalia.api.model.RulesChange;
+import com.terminalia.api.model.RulesNotice;
 import com.terminalia.api.model.AdminProblem;
 import com.terminalia.api.model.AdminSaved;
 import com.terminalia.api.model.Confirmed;
@@ -47,11 +54,25 @@ import com.terminalia.api.model.Place;
 import com.terminalia.api.model.RecoveryAdmin;
 import com.terminalia.api.model.Scope;
 import com.terminalia.api.model.ScopeKind;
+import com.terminalia.api.model.OwnRule;
+import com.terminalia.api.model.OwnRules;
+import com.terminalia.api.model.OwnTier;
+import com.terminalia.api.model.PersonLaunch;
+import com.terminalia.api.model.ReachingRule;
+import com.terminalia.api.model.RuleMode;
+import com.terminalia.api.model.RuleNode;
+import com.terminalia.api.model.RulePerson;
+import com.terminalia.api.model.RulesTree;
+import com.terminalia.api.model.ScopeRules;
+import com.terminalia.api.model.ToolBelow;
+import com.terminalia.db.RuleEdit;
+import com.terminalia.db.RuleView;
 import com.terminalia.db.EffectiveAccess;
 import com.terminalia.db.People;
 import com.terminalia.security.AppUser;
 import com.terminalia.tool.ToolPath;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -135,7 +156,8 @@ public class AdminControllers implements AdminApi {
         ? AdminWriter.Confirmed.NOTHING
         : new AdminWriter.Confirmed(
             Boolean.TRUE.equals(c.getAdmin()), Boolean.TRUE.equals(c.getDisable()),
-            Math.max(0, Objects.requireNonNullElse(c.getRecordings(), 0)), Boolean.TRUE.equals(c.getRemoval()));
+            Math.max(0, Objects.requireNonNullElse(c.getRecordings(), 0)), Boolean.TRUE.equals(c.getRemoval()),
+            Boolean.TRUE.equals(c.getDamaged()));
   }
 
   private static PersonEdit change(String userId, PersonChange change) {
@@ -268,6 +290,66 @@ public class AdminControllers implements AdminApi {
     return saved("Remove role " + roleId, removal.getRevision(), () -> new RoleRemoval(roleId), removal.getConfirmed());
   }
 
+  /** The scope's whole block, as given: {@link RuleEdit} checks it, so that what's wrong is said as for the rest. */
+  static RuleEdit ruleEdit(String scopeId, RulesChange change) {
+    return new RuleEdit(scopeId, change.getAll(), ruleTier(change.getRoles()), ruleTier(change.getUsers()));
+  }
+
+  /** What's left out is refused, never read as none: a tier, its rules, or one of them. */
+  private static RuleEdit.Tier ruleTier(@Nullable RuleTierChange tier) {
+    if (tier == null) {
+      return RuleEdit.Tier.missing();
+    }
+    List<RuleEntryChange> given = tier.getRules();
+    List<RuleEdit.@Nullable Entry> rules = null;
+    if (given != null) {
+      rules = new ArrayList<>();
+      for (RuleEntryChange r : given) {
+        rules.add(r == null ? null : new RuleEdit.Entry(
+            Objects.requireNonNullElse(r.getTarget(), ""), Objects.requireNonNullElse(r.getDecision(), "")));
+      }
+    }
+    return new RuleEdit.Tier(Objects.requireNonNullElse(tier.getMode(), ""), rules);
+  }
+
+  private CompletableFuture<ResponseEntity<AdminSaved>> rulesSaved(String scopeId, RulesChange change) {
+    return saved(
+        "Change launch rules of " + RuleEdit.label(scopeId), change.getRevision(), () -> ruleEdit(scopeId, change),
+        change.getConfirmed());
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewZoneRules(String zoneId, RulesChange change) {
+    return previewed(change.getRevision(), () -> ruleEdit(ToolPath.zoneId(zoneId), change));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewSystemRules(
+      String zoneId, String systemId, RulesChange change) {
+    return previewed(change.getRevision(), () -> ruleEdit(ToolPath.systemId(zoneId, systemId), change));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminPreview>> previewToolRules(String toolId, RulesChange change) {
+    return previewed(change.getRevision(), () -> ruleEdit(ToolPath.toolId(toolId), change));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> changeZoneRules(String zoneId, RulesChange change) {
+    return rulesSaved(ToolPath.zoneId(zoneId), change);
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> changeSystemRules(
+      String zoneId, String systemId, RulesChange change) {
+    return rulesSaved(ToolPath.systemId(zoneId, systemId), change);
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<AdminSaved>> changeToolRules(String toolId, RulesChange change) {
+    return rulesSaved(ToolPath.toolId(toolId), change);
+  }
+
   /** Of a save, to log it if the writer finds the caller is no longer an admin. */
   private record Refusal(AdminWriter.Caller caller, String save) {}
 
@@ -345,7 +427,31 @@ public class AdminControllers implements AdminApi {
               removal.settings().stream().map(AdminControllers::setting).toList(),
               removal.losses().stream().map(AdminControllers::loss).toList()));
     }
+    RuleEdit.Notice rules = i.rules();
+    if (rules != null) {
+      impact.setRules(new RulesNotice(
+          rules.damaged().stream().map(AdminControllers::damaged).toList(),
+          rules.allAllow().stream()
+              .map(a -> new AllAllowTool(
+                  scope(a.tool()), a.newly().stream().map(AdminControllers::rulePerson).toList(),
+                  a.already().stream().map(AdminControllers::rulePerson).toList(),
+                  a.denied().stream()
+                      .map(k -> new KeptOut(rulePerson(k.person()), LaunchTier.fromValue(k.tier().name()), k.roles()))
+                      .toList()))
+              .toList()));
+    }
     return new AdminPreview(p.revision().toString(), p.changed(), impact);
+  }
+
+  private static DamagedRule damaged(RuleEdit.Damaged d) {
+    DamagedRule rule = new DamagedRule(LaunchTier.fromValue(d.tier().name()), d.mode(), d.problem());
+    rule.setTarget(d.target());
+    RuleView.Person person = d.person();
+    if (person != null) {
+      rule.setPerson(rulePerson(person));
+    }
+    rule.setBecomes(d.becomes());
+    return rule;
   }
 
   private static RoleMember member(RoleView.Member m) {
@@ -419,6 +525,97 @@ public class AdminControllers implements AdminApi {
             r.settings().stream().map(AdminControllers::setting).toList());
     role.setDescription(r.description());
     return role;
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<RulesTree>> listRuleScopes() {
+    requireAdmin();
+    return people
+        .rulesTree()
+        .thenApply(tree -> ResponseEntity.ok(new RulesTree(
+            tree.revision().toString(), readOnly, tree.zones().stream().map(AdminControllers::node).toList())));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<ScopeRules>> getZoneRules(String zoneId) {
+    return rules(ToolPath.zoneId(zoneId));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<ScopeRules>> getSystemRules(String zoneId, String systemId) {
+    return rules(ToolPath.systemId(zoneId, systemId));
+  }
+
+  @Override
+  public CompletableFuture<ResponseEntity<ScopeRules>> getToolRules(String toolId) {
+    return rules(ToolPath.toolId(toolId));
+  }
+
+  private CompletableFuture<ResponseEntity<ScopeRules>> rules(String scopeId) {
+    requireAdmin();
+    return people
+        .rules(scopeId)
+        .thenApply(found -> ResponseEntity.ok(scopeRules(found.orElseThrow(ApiException::notFound), readOnly)));
+  }
+
+  static ScopeRules scopeRules(People.ScopeRules rules, boolean readOnly) {
+    RuleView.Details d = rules.details();
+    return new ScopeRules(
+        rules.revision().toString(), readOnly, scope(d.scope()), d.editable() && !readOnly, own(d.own()),
+        d.inherited().stream().map(AdminControllers::reaching).toList(),
+        d.effective().stream().map(AdminControllers::reaching).toList(),
+        d.damagedAbove().stream().map(AdminControllers::scope).toList(),
+        d.people().stream().map(p -> new PersonLaunch(rulePerson(p.person()), launch(p.launch()))).toList(),
+        d.tools().stream().map(t -> new ToolBelow(scope(t.tool()), t.usable(), t.allowed())).toList(),
+        d.signingIn());
+  }
+
+  private static RuleNode node(RuleView.Node n) {
+    return new RuleNode(scope(n.scope()), n.ownRules(), n.damaged(), n.children().stream().map(AdminControllers::node).toList());
+  }
+
+  private static RulePerson rulePerson(RuleView.Person p) {
+    return new RulePerson(p.id(), p.certIdentity(), p.displayName(), p.signsIn());
+  }
+
+  private static OwnRules own(RuleView.OwnRules o) {
+    OwnRules own = new OwnRules(tier(o.roles()), tier(o.users()), o.damaged());
+    RuleView.Own all = o.all();
+    if (all != null) {
+      own.setAll(ownRule(all));
+    }
+    return own;
+  }
+
+  private static OwnTier tier(RuleView.OwnTier t) {
+    OwnTier tier =
+        new OwnTier(RuleMode.fromValue(t.mode().name()), t.ineffective(), t.rules().stream().map(AdminControllers::ownRule).toList());
+    tier.setProblem(t.problem());
+    return tier;
+  }
+
+  private static OwnRule ownRule(RuleView.Own o) {
+    OwnRule rule =
+        new OwnRule(LaunchTier.fromValue(o.tier().name()), LaunchDecision.fromValue(o.decision().name()), o.ineffective());
+    rule.setTarget(o.target());
+    RuleView.Person person = o.person();
+    if (person != null) {
+      rule.setPerson(rulePerson(person));
+    }
+    rule.setProblem(o.problem());
+    return rule;
+  }
+
+  private static ReachingRule reaching(RuleView.Reaching r) {
+    ReachingRule rule =
+        new ReachingRule(LaunchTier.fromValue(r.tier().name()), LaunchDecision.fromValue(r.decision().name()), scope(r.scope()));
+    rule.setTarget(r.target());
+    RuleView.Person person = r.person();
+    if (person != null) {
+      rule.setPerson(rulePerson(person));
+    }
+    rule.setProblem(r.problem());
+    return rule;
   }
 
   @Override

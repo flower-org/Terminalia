@@ -270,6 +270,79 @@ async function editRole(page, id) {
   return form;
 }
 
+// Rules
+
+const OPS = { kind: 'SYSTEM', id: 'general/ops', zone: 'general', system: 'ops', name: 'Ops', retired: false };
+const CHECK = { kind: 'TOOL', id: 'check', zone: 'general', system: 'ops', name: 'Check', retired: false };
+const OLD_ZONE = { kind: 'ZONE', id: 'old', zone: 'old', name: 'Old zone', retired: true };
+const node = (scope, more, ...children) => ({ scope, ownRules: false, damaged: false, children, ...more });
+const RULE_TREE = {
+  revision: '13-87ec6580', readOnly: false,
+  zones: [node(GENERAL, { ownRules: true }, node(OPS, { damaged: true }, node(CHECK, { ownRules: true })), node(OLD, { ownRules: true })), node(OLD_ZONE)],
+};
+const rulePerson = (p, signsIn = true) => ({ id: p.id, certIdentity: p.certIdentity, displayName: p.displayName, signsIn });
+const tierOf = (mode, rules = [], more) => ({ mode, ineffective: false, rules, ...more });
+const ownRule = (tier, target, decision, more) => ({ tier, ...(target ? { target } : {}), decision, ineffective: false, ...more });
+const reaching = (tier, target, decision, scope, more) => ({ tier, ...(target ? { target } : {}), decision, scope, ...more });
+/** A scope's rules, as GET /admin/rules/… has them. */
+const rulesOf = (scope, own, more) => ({
+  revision: '13-87ec6580', readOnly: false, scope, editable: true,
+  own: { roles: tierOf('MERGE'), users: tierOf('MERGE'), damaged: false, ...own },
+  inherited: [], effective: [], damagedAbove: [], people: [], tools: [], signingIn: 2, ...more,
+});
+const UNREADABLE = "it isn't valid, so it denies";
+const treeLink = (name) => [...document.querySelectorAll('#rules-tree a')].find((a) => a.textContent === name);
+const scopeText = () => document.getElementById('rule-scope').textContent;
+const rulesEdit = () => [...document.querySelectorAll('#rule-scope .title button')].find((b) => b.textContent === 'Edit');
+const tierSet = (form, tier) => form.querySelector(`fieldset.tier.${tier}`);
+const rowOf = (form, tier, label) => [...tierSet(form, tier).querySelectorAll('.rule-row')].find((r) => r.querySelector('span').textContent.startsWith(label));
+const buttonIn = (within, text) => [...within.querySelectorAll('button')].find((b) => b.textContent === text);
+const notesOf = (form, tier) => [...tierSet(form, tier).querySelectorAll('.note')].map((p) => p.textContent);
+
+function choose(select, value) {
+  select.value = value;
+  select.dispatchEvent(new Event('input'));
+}
+
+async function openRules(page, tree = RULE_TREE) {
+  await openAdmin(page);
+  document.querySelector('nav.tabs [data-tab=rules]').click();
+  (await page.request('GET', '/admin/rules', true)).answer(200, tree);
+  await page.until('the tree', () => document.querySelectorAll('#rules-tree a').length);
+}
+
+/** Picks a scope in the tree, and answers for its rules. */
+async function pickScope(page, name, path, details) {
+  const before = document.querySelector('#rule-scope .scope-rules');
+  treeLink(name).click();
+  const asked = await page.request('GET', '/admin/rules/');
+  page.equal(asked.path, `/admin/rules${path}`);
+  asked.answer(200, details);
+  await page.until('its rules', () => {
+    const shown = document.querySelector('#rule-scope .scope-rules');
+    return shown && shown !== before;
+  });
+}
+
+/** Opens the editor of a scope's rules, and answers its first preview, of no change. */
+async function editRules(page, name, path, details) {
+  await openRules(page);
+  await pickScope(page, name, path, details);
+  rulesEdit().click();
+  (await page.request('GET', '/admin/people', true)).answer(200, PEOPLE);
+  const form = await page.until('the editor', () => document.querySelector('#rule-scope form.editor'));
+  (await page.request('POST', `/admin/rules${path}/preview`)).answer(200, previewOf({}, { changed: false }));
+  await page.until('nothing to save', () => form.textContent.includes('Nothing to save'));
+  return form;
+}
+
+/** The next preview's request, once what was changed has settled, answered with {@code answer}. */
+async function previewed(page, path, answer = previewOf({})) {
+  const asked = await page.request('POST', `/admin/rules${path}/preview`);
+  asked.answer(200, answer);
+  return asked.text;
+}
+
 export const prepare = {
   'player: plays the file chosen on the start page'() {
     window.opener = { openedFiles: new Map([['', { file: new File([asciicast(RECORDED)], 'chosen.cast') }]]) };
@@ -2558,6 +2631,365 @@ export const checks = {
     page.equal(editorOf('Bob'), form);
     page.equal(form.querySelector('input[type=text]').value, 'Robert');
     page.equal(saveButton(form).disabled, false);
+  },
+
+  async "admin: rules: the tree shows retired ones only when asked, and a tool's own, inherited and effective rules with their marks"(page) {
+    await openRules(page);
+    const shown = () => [...document.querySelectorAll('#rules-tree a')].map((a) => a.textContent).join(', ');
+    page.equal(shown(), 'General, Ops, Check');
+    page.equal(treeLink('Ops').nextElementSibling.textContent.includes('damaged'), true);
+    page.equal(scopeText().includes('Pick a zone, system or tool'), true);
+    tick(document.getElementById('show-retired'));
+    page.equal(shown(), 'General, Ops, Check, Old, Old zone');
+    const dave = { id: 'dave', certIdentity: 'dave@example.com', displayName: 'Dave', signsIn: false };
+    await pickScope(page, 'Check', '/tools/check', rulesOf(CHECK, {
+      all: ownRule('ALL', null, 'DENY', { ineffective: true }),
+      roles: tierOf('REPLACE', [ownRule('ROLE', 'support', 'DENY', { problem: UNREADABLE }), ownRule('ROLE', 'staff', 'ALLOW')]),
+      users: tierOf('MERGE', [
+        ownRule('USER', 'dave', 'ALLOW', { person: dave }),
+        ownRule('USER', 'gone-id', 'DENY', { problem: "it's for a role or person that isn't there, so it's for nobody" }),
+      ]),
+      damaged: true,
+    }, {
+      inherited: [reaching('ROLE', 'support', 'ALLOW', GENERAL), reaching('ALL', null, 'ALLOW', GENERAL, { problem: UNREADABLE })],
+      effective: [reaching('ALL', null, 'DENY', CHECK), reaching('ROLE', 'staff', 'ALLOW', CHECK)],
+      damagedAbove: [OPS],
+    }));
+    page.equal(treeLink('Check').getAttribute('aria-current'), 'true');
+    const text = scopeText();
+    page.equal(document.querySelector('#rule-scope h2').textContent, 'Tool Check');
+    page.equal(text.includes('For all: Deny'), true);
+    page.equal(document.querySelector('.own-all').textContent.includes('No effect today'), true);
+    page.equal(text.includes("Roles: replaces what's inherited"), true);
+    page.equal(text.includes(`support: DenyDamaged: ${UNREADABLE}.`), true);
+    page.equal(text.includes("Users: merged with what's inherited"), true);
+    // A disabled person's rule is said to be for them, not to have no effect
+    const daves = [...document.querySelectorAll('#rule-scope li')].find((li) => li.textContent.startsWith('Dave (dave@example.com): Allow'));
+    page.equal(daves.textContent.includes("For someone disabled, who can't sign in"), true);
+    page.equal(daves.textContent.includes('No effect'), false);
+    page.equal(text.includes("someone who isn't there (gone-id): DenyDamaged: it's for a role or person that isn't there"), true);
+    page.equal(text.includes('Damaged rules further out, of system Ops, shape what it inherits.'), true);
+    // What it inherits apart from what reaches it
+    const [, inherited, effective] = [...document.querySelectorAll('#rule-scope ul.settings')].slice(-3);
+    page.equal(inherited.textContent, `support: Allow, from zone GeneralAll: Allow, from zone GeneralDamaged there: ${UNREADABLE}.`);
+    page.equal(effective.textContent, 'All: Deny, from tool Checkstaff: Allow, from tool Check');
+    page.equal(text.includes("It can't be launched now"), true);
+  },
+
+  async 'admin: rules: an empty replacement says that the other tiers can still allow'(page) {
+    await openRules(page);
+    await pickScope(page, 'Check', '/tools/check', rulesOf(CHECK, { users: tierOf('REPLACE') }));
+    page.equal(
+      scopeText().includes("An empty replacement: no user rule reaches it, so nothing is allowed through users here. The roles' rules and the rule for all still can allow."),
+      true,
+    );
+  },
+
+  async 'admin: rules: a tool lists each person with their verdict as People groups them, and a zone its tools'(page) {
+    await openRules(page);
+    const at = { zone: { id: 'general', name: 'General' }, system: { id: 'ops', name: 'Ops' } };
+    const carol = { id: 'carol', certIdentity: 'carol@example.com', displayName: 'Carol', signsIn: true };
+    await pickScope(page, 'Check', '/tools/check', rulesOf(CHECK, {}, {
+      signingIn: 3,
+      people: [
+        { person: rulePerson(ALICE), launch: { tool: CHECK, ...at, allowed: true, decidedBy: 'ROLE', problems: [],
+          sources: [{ tier: 'ROLE', role: 'staff', decision: 'ALLOW', scope: CHECK, inherited: false }], overridden: [] } },
+        { person: rulePerson(BOB), launch: { tool: CHECK, ...at, allowed: false, decidedBy: 'ROLE', denial: 'EXPLICIT', problems: [],
+          sources: [{ tier: 'ROLE', role: 'support', decision: 'DENY', scope: CHECK, inherited: false }], overridden: [] } },
+        { person: carol, launch: { tool: CHECK, ...at, allowed: false, denial: 'DEFAULT', problems: [], sources: [], overridden: [] } },
+      ],
+    }));
+    const names = (list) => [...list.children].map((li) => li.querySelector('strong').textContent).join(', ');
+    page.equal(document.querySelector('#rule-scope h3:nth-of-type(4)').textContent, 'Who may launch it (1 of 3 who may sign in)');
+    page.equal(names(document.querySelector('#rule-scope ul.may')), 'Alice');
+    page.equal(document.querySelector('#rule-scope ul.may').textContent.includes('staff allows launching it on the tool itself.'), true);
+    const denied = document.querySelector('#rule-scope ul.denied');
+    page.equal(names(denied), 'Bob');
+    page.equal(denied.textContent.includes('Denied by a rule on the tool itself.'), true);
+    const folded = document.querySelector('#rule-scope details.not-for-them');
+    page.equal(folded.open, false);
+    page.equal(folded.querySelector('summary').textContent, 'Not for them (1)');
+    page.equal(folded.textContent.includes('No rule allows it: denied by default.'), true);
+
+    await pickScope(page, 'General', '/zones/general', rulesOf(GENERAL, { roles: tierOf('MERGE', [ownRule('ROLE', 'staff', 'ALLOW')]) }, {
+      signingIn: 3,
+      effective: [reaching('ROLE', 'staff', 'ALLOW', GENERAL)],
+      tools: [{ tool: CHECK, usable: true, allowed: 1 }, { tool: PURGE, usable: false, allowed: 0 }],
+    }));
+    page.equal(scopeText().includes('Nothing: a zone is as far out as rules go.'), true);
+    const below = document.querySelector('#rule-scope ul.tools-below');
+    page.equal(below.children[0].textContent, 'Check  1 of 3 may launch it');
+    page.equal(below.querySelector('a').getAttribute('href'), '#rules/tools/check');
+    page.equal(below.children[1].textContent.includes("Can't be used as it's stored"), true);
+  },
+
+  async 'admin: rules: removing a merged rule shows what it inherits, and the three removals are told apart'(page) {
+    const bob = rulePerson(BOB);
+    const form = await editRules(page, 'Check', '/tools/check', rulesOf(CHECK, {
+      roles: tierOf('MERGE', [ownRule('ROLE', 'support', 'DENY')]),
+      users: tierOf('REPLACE', [ownRule('USER', 'bob', 'ALLOW', { person: bob })]),
+    }, { inherited: [reaching('ROLE', 'support', 'ALLOW', GENERAL)] }));
+    const at = '"revision":"13-87ec6580"';
+    // Removing a rule in a merged tier: what it inherits then is said
+    buttonIn(rowOf(form, 'roles', 'support'), 'Remove').click();
+    page.equal(notesOf(form, 'roles').join(' '), "Without its rule here, support gets what's inherited: Allow, from zone General.");
+    page.equal(await previewed(page, '/tools/check'), `{${at},"roles":{"mode":"MERGE","rules":[]},"users":{"mode":"REPLACE","rules":[{"target":"bob","decision":"ALLOW"}]}}`);
+    // Replace back to Merge keeps its own rules
+    choose(tierSet(form, 'users').querySelector('select'), 'MERGE');
+    page.equal(notesOf(form, 'users').join(' '), 'Merged again: its own rules stay, on top of what it inherits.');
+    page.equal(await previewed(page, '/tools/check'), `{${at},"roles":{"mode":"MERGE","rules":[]},"users":{"mode":"MERGE","rules":[{"target":"bob","decision":"ALLOW"}]}}`);
+    // Deleting the last rule of a replacement leaves an empty one, which is said
+    choose(tierSet(form, 'users').querySelector('select'), 'REPLACE');
+    buttonIn(rowOf(form, 'users', 'Bob'), 'Remove').click();
+    page.equal(
+      notesOf(form, 'users').join(' '),
+      "An empty replacement: no user rule reaches it, so nothing is allowed through users here. The roles' rules and the rule for all still can allow.",
+    );
+    page.equal(await previewed(page, '/tools/check'), `{${at},"roles":{"mode":"MERGE","rules":[]},"users":{"mode":"REPLACE","rules":[]}}`);
+    // Inherit this tier drops its rules and its mode
+    buttonIn(tierSet(form, 'users'), 'Inherit this tier').click();
+    // And what that lets through for Bob, whose own rule goes
+    page.equal(
+      notesOf(form, 'users').join(' '),
+      'It inherits users: its own user rules and its mode go. Without its rule here, Bob (Bob@Example.com) has no user rule here, as none is inherited.',
+    );
+    page.equal(buttonIn(tierSet(form, 'users'), 'Inherit this tier').hidden, true);
+    page.equal(await previewed(page, '/tools/check'), `{${at},"roles":{"mode":"MERGE","rules":[]},"users":{"mode":"MERGE","rules":[]}}`);
+  },
+
+  async "admin: rules: replacing, keeping what's inherited, copies the effective tier with its own entries first"(page) {
+    const form = await editRules(page, 'Check', '/tools/check', rulesOf(CHECK, {
+      roles: tierOf('MERGE', [ownRule('ROLE', 'support', 'DENY'), ownRule('ROLE', 'staff', 'ALLOW')]),
+    }, {
+      inherited: [
+        reaching('ROLE', 'support', 'ALLOW', GENERAL), reaching('ROLE', 'staff', 'ALLOW', GENERAL),
+        reaching('ROLE', 'admins', 'DENY', OPS), reaching('ROLE', 'ghost', 'ALLOW', GENERAL),
+        reaching('USER', 'alice', 'DENY', GENERAL, { person: rulePerson(ALICE) }),
+      ],
+    }));
+    buttonIn(tierSet(form, 'roles'), "Replace, keeping what's inherited").click();
+    page.equal(buttonIn(tierSet(form, 'roles'), "Replace, keeping what's inherited").hidden, true);
+    page.equal(tierSet(form, 'roles').querySelector('select').value, 'REPLACE');
+    const notes = notesOf(form, 'roles').join(' ');
+    page.equal(notes.includes('Later changes further out no longer reach it for roles.'), true);
+    page.equal(notes.includes("Left out, as they're not there: ghost."), true);
+    // Its own Deny of support stays, over the inherited Allow; only roles are copied
+    page.equal(
+      await previewed(page, '/tools/check'),
+      '{"revision":"13-87ec6580","roles":{"mode":"REPLACE","rules":[{"target":"support","decision":"DENY"},{"target":"staff","decision":"ALLOW"},'
+        + '{"target":"admins","decision":"DENY"}]},"users":{"mode":"MERGE","rules":[]}}',
+    );
+  },
+
+  async 'admin: rules: the preview shows gains and losses, confirms recordings and each damaged rule, and says what an Allow for all does'(page) {
+    const form = await editRules(page, 'Check', '/tools/check', rulesOf(CHECK, {
+      all: ownRule('ALL', null, 'DENY', { problem: UNREADABLE }),
+      users: tierOf('MERGE', [ownRule('USER', 'gone-id', 'DENY', { problem: "it's for a role or person that isn't there, so it's for nobody" })]),
+      damaged: true,
+    }));
+    page.equal(form.textContent.includes(`For all, damaged: ${UNREADABLE}.`), true);
+    page.equal(rowOf(form, 'users', "someone who isn't there").textContent.includes('not there: remove it to save'), true);
+    buttonIn(rowOf(form, 'users', "someone who isn't there"), 'Remove').click();
+    choose(form.querySelector('label select'), 'ALLOW');
+    const at = { zone: { id: 'general', name: 'General' }, system: { id: 'ops', name: 'Ops' } };
+    const carol = { id: 'carol', certIdentity: 'carol@example.com', displayName: 'Carol', signsIn: true };
+    const dan = { id: 'dan', certIdentity: 'dan@example.com', displayName: 'Dan', signsIn: true };
+    const sent = await previewed(page, '/tools/check', previewOf({
+      needs: ['DAMAGED', 'RECORDINGS'], exposure: 3, exposedPeople: ['alice@example.com'],
+      launches: [
+        { certIdentity: 'Bob@Example.com', changes: [{ tool: CHECK, ...at, allowed: true, because: 'RULES', sources: [{ tier: 'ALL', decision: 'ALLOW', scope: CHECK, inherited: false }] }] },
+        { certIdentity: 'dan@example.com', changes: [{ tool: PURGE, zone: at.zone, allowed: false, because: 'RULES', sources: [] }] },
+      ],
+      rules: {
+        damaged: [
+          { tier: 'ALL', mode: false, problem: UNREADABLE, becomes: 'ALLOW' },
+          { tier: 'USER', target: 'gone-id', mode: false, problem: "it's for a role or person that isn't there, so it's for nobody" },
+        ],
+        allAllow: [{ tool: CHECK, newly: [rulePerson(BOB)], already: [rulePerson(ALICE)], denied: [{ person: carol, tier: 'ROLE', roles: ['viewers'] }, { person: dan, tier: 'USER', roles: [] }] }],
+      },
+    }));
+    page.equal(sent, '{"revision":"13-87ec6580","all":"ALLOW","roles":{"mode":"MERGE","rules":[]},"users":{"mode":"MERGE","rules":[]}}');
+    await page.until('what it does', () => boxFor(form, 'damaged'));
+    const text = form.textContent;
+    page.equal(
+      boxFor(form, 'damaged').parentElement.textContent,
+      `Saving writes its whole block, so it replaces or removes each of its damaged rules: the rule for all (${UNREADABLE}) becomes allow; `
+        + "users someone who isn't there (gone-id) (it's for a role or person that isn't there, so it's for nobody) is removed.",
+    );
+    page.equal(text.includes("3 of others' recordings become visible, to alice@example.com"), true);
+    page.equal(text.includes('Bob@Example.com: May launch Check (General / Ops) now: The rule for all allows launching it on the tool itself.'), true);
+    page.equal(text.includes('dan@example.com: Can no longer launch Purge (General): no rule allows it.'), true);
+    page.equal(
+      form.querySelector('.all-allow').textContent,
+      'On Check, the Allow for all lets Bob launch it. Alice could already. Still kept out: Carol, by a Deny of viewers; Dan, by their own Deny.',
+    );
+    // Both confirmed, or it can't be saved
+    page.equal(saveButton(form).disabled, true);
+    tick(boxFor(form, 'damaged'));
+    page.equal(saveButton(form).disabled, true);
+    tick(boxFor(form, 'recordings'));
+    page.equal(saveButton(form).disabled, false);
+    saveButton(form).click();
+    const put = await page.request('PUT', '/admin/rules/tools/check', true);
+    page.equal(put.body.confirmed.damaged, true);
+    page.equal(put.body.confirmed.recordings, 3);
+    page.equal(put.body.all, 'ALLOW');
+    put.answer(200, { revision: '14-aaaa', changed: true, id: 'tool:check' });
+    // Saved: the editor closes, and the tree and the rules are read again
+    (await page.request('GET', '/admin/rules', true)).answer(200, RULE_TREE);
+    (await page.request('GET', '/admin/rules/tools/check', true)).answer(200, rulesOf(CHECK, { all: ownRule('ALL', null, 'ALLOW') }, { revision: '14-aaaa' }));
+    await page.until('the rules as saved', () => scopeText().includes('Revision 14-aaaa'));
+    page.equal(document.querySelector('#rule-scope form.editor'), null);
+  },
+
+  async 'admin: rules: after another change, the draft stays, what changed is said, and it needs a new preview'(page) {
+    const form = await editRules(page, 'Check', '/tools/check', rulesOf(CHECK, { roles: tierOf('MERGE', [ownRule('ROLE', 'support', 'ALLOW')]) }));
+    choose(rowOf(form, 'roles', 'support').querySelector('select'), 'DENY');
+    await previewed(page, '/tools/check');
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    saveButton(form).click();
+    (await page.request('PUT', '/admin/rules/tools/check', true)).answer(409, conflict('revision_conflict', { currentRevision: '14-aaaa' }));
+    page.equal(scopeText().includes('Revision 13-87ec6580'), true);
+    // What's there now is read again: the scope, the choices, and the tree
+    const at = { zone: { id: 'general', name: 'General' }, system: { id: 'ops', name: 'Ops' } };
+    (await page.request('GET', '/admin/rules/tools/check', true)).answer(200, rulesOf(CHECK, {
+      roles: tierOf('MERGE', [ownRule('ROLE', 'support', 'ALLOW'), ownRule('ROLE', 'staff', 'DENY')]),
+    }, {
+      revision: '14-aaaa',
+      inherited: [reaching('USER', 'alice', 'ALLOW', GENERAL, { person: rulePerson(ALICE) })],
+      people: [{ person: rulePerson(ALICE), launch: { tool: CHECK, ...at, allowed: true, decidedBy: 'USER', problems: [],
+        sources: [{ tier: 'USER', decision: 'ALLOW', scope: GENERAL, inherited: true }], overridden: [] } }],
+    }));
+    (await page.request('GET', '/admin/people', true)).answer(200, PEOPLE);
+    (await page.request('GET', '/admin/rules', true)).answer(200, {
+      ...RULE_TREE, revision: '14-aaaa',
+      zones: [node(GENERAL, { ownRules: true }, node(OPS, {}, node(CHECK, { ownRules: true, damaged: true }))), node(OLD_ZONE)],
+    });
+    const notice = form.querySelector('p.error[role=alert]');
+    await page.until('what changed', () => notice.textContent.includes('Someone else changed'));
+    page.equal(
+      notice.textContent,
+      'Someone else changed the rules of tool Check meanwhile: roles staff none → deny. Your draft is kept below: review the new preview, and save again.',
+    );
+    page.equal(notice.hidden, false);
+    page.equal(rowOf(form, 'roles', 'support').querySelector('select').value, 'DENY');
+    page.equal(saveButton(form).disabled, true);
+    // Around the draft, the view is of what's there now: its own rules, what it inherits, who may launch it, its
+    // revision and the tree. The form is the same one, in the new view, and Edit stays off
+    page.equal(document.querySelector('#rule-scope form.editor'), form);
+    page.equal(rulesEdit().disabled, true);
+    page.equal(scopeText().includes('Revision 14-aaaa'), true);
+    page.equal(scopeText().includes('Revision 13-87ec6580'), false);
+    page.equal(document.querySelector('#rule-scope .scope-rules').textContent.includes('staff: Deny'), true);
+    page.equal(scopeText().includes(`Alice (${ALICE.certIdentity}): Allow, from zone General`), true);
+    page.equal([...document.querySelector('#rule-scope ul.may').children].map((li) => li.querySelector('strong').textContent).join(), 'Alice');
+    page.equal(treeLink('Check').nextSibling.textContent.includes('damaged'), true);
+    // Not saved again by itself: previewed against what's there now, then saved only when asked
+    const again = await page.request('POST', '/admin/rules/tools/check/preview');
+    page.equal(again.text, '{"revision":"14-aaaa","roles":{"mode":"MERGE","rules":[{"target":"support","decision":"DENY"}]},"users":{"mode":"MERGE","rules":[]}}');
+    page.equal(page.waiting('PUT', '/admin/rules/'), false);
+    again.answer(200, previewOf({}, { revision: '14-aaaa' }));
+    await page.until('it can be saved again', () => !saveButton(form).disabled);
+    page.equal(notice.hidden, false);
+    page.equal(page.waiting('PUT', '/admin/rules/'), false);
+  },
+
+  async 'admin: rules: a draft stays while another scope is shown, and cancelled there after, Edit works again'(page) {
+    const check = rulesOf(CHECK, { roles: tierOf('MERGE', [ownRule('ROLE', 'support', 'ALLOW')]) });
+    const form = await editRules(page, 'Check', '/tools/check', check);
+    choose(rowOf(form, 'roles', 'support').querySelector('select'), 'DENY');
+    await previewed(page, '/tools/check');
+    await page.until('it can be saved', () => !saveButton(form).disabled);
+    await pickScope(page, 'Ops', '/zones/general/systems/ops', rulesOf(OPS));
+    page.equal(document.querySelector('#rule-scope form.editor'), null);
+    page.equal(rulesEdit().disabled, false);
+    // Back: the same draft, as it was typed, and no second editor
+    await pickScope(page, 'Check', '/tools/check', check);
+    page.equal(document.querySelector('#rule-scope form.editor'), form);
+    page.equal(document.querySelectorAll('#rule-scope form.editor').length, 1);
+    page.equal(rowOf(form, 'roles', 'support').querySelector('select').value, 'DENY');
+    page.equal(rulesEdit().disabled, true);
+    buttonIn(form, 'Cancel').click();
+    await page.until('the editor gone', () => !document.querySelector('#rule-scope form.editor'));
+    page.equal(rulesEdit().disabled, false);
+    page.equal(scopeText().includes('support: Allow'), true);
+    // The Edit button shown opens an editor, of what's stored
+    rulesEdit().click();
+    (await page.request('GET', '/admin/people', true)).answer(200, PEOPLE);
+    const again = await page.until('a new editor', () => document.querySelector('#rule-scope form.editor'));
+    page.equal(again === form, false);
+    page.equal(rowOf(again, 'roles', 'support').querySelector('select').value, 'ALLOW');
+    (await page.request('POST', '/admin/rules/tools/check/preview')).answer(200, previewOf({}, { changed: false }));
+  },
+
+  async 'admin: rules: a scope that can not be read leaves nothing of the one before, and its draft comes back with it'(page) {
+    const check = rulesOf(CHECK, { roles: tierOf('MERGE', [ownRule('ROLE', 'support', 'ALLOW')]) });
+    const form = await editRules(page, 'Check', '/tools/check', check);
+    choose(rowOf(form, 'roles', 'support').querySelector('select'), 'DENY');
+    await previewed(page, '/tools/check');
+    treeLink('Ops').click();
+    (await page.request('GET', '/admin/rules/zones/general/systems/ops', true)).answer(500, { title: 'Internal Server Error', status: 500, detail: 'Broken' });
+    await page.until('the error', () => !document.getElementById('error').hidden);
+    page.equal(window.location.hash, '#rules/zones/general/systems/ops');
+    page.equal(document.querySelector('#rule-scope .scope-rules'), null);
+    page.equal(document.querySelector('#rule-scope form.editor'), null);
+    page.equal(scopeText(), "These rules couldn't be read. Pick a zone, system or tool again.");
+    page.equal(document.querySelectorAll('#rules-tree a[aria-current=true]').length, 0);
+    // The draft was kept, and comes back with its scope
+    await pickScope(page, 'Check', '/tools/check', check);
+    page.equal(document.getElementById('error').hidden, true);
+    page.equal(document.querySelector('#rule-scope form.editor'), form);
+    page.equal(rowOf(form, 'roles', 'support').querySelector('select').value, 'DENY');
+    page.equal(treeLink('Check').getAttribute('aria-current'), 'true');
+  },
+
+  async 'admin: rules: read-only, and a retired scope, show no way to change them'(page) {
+    await openRules(page, { ...RULE_TREE, readOnly: true });
+    page.equal(document.getElementById('rules-read-only').hidden, false);
+    page.equal(document.getElementById('rules-editable').hidden, true);
+    await pickScope(page, 'Check', '/tools/check', rulesOf(CHECK, { roles: tierOf('MERGE', [ownRule('ROLE', 'staff', 'ALLOW')]) }, { readOnly: true, editable: false }));
+    page.equal(rulesEdit().hidden, true);
+    page.equal(scopeText().includes('Read-only: its rules change only by import.'), true);
+    tick(document.getElementById('show-retired'));
+    await pickScope(page, 'Old', '/tools/old', rulesOf(OLD, { roles: tierOf('MERGE', [ownRule('ROLE', 'support', 'DENY')]) }, { editable: false }));
+    page.equal(rulesEdit().hidden, true);
+    page.equal(scopeText().includes('Retired, or in something retired: its rules are kept as the import left them'), true);
+    page.equal(scopeText().includes('support: Deny'), true);
+  },
+
+  async "admin: rules: a tool on someone's Access links to its rules"(page) {
+    await openAdmin(page);
+    accessButton('Bob').click();
+    (await page.request('GET', '/admin/people/bob')).answer(200, accessOf(BOB, {
+      launches: [{ tool: CHECK, zone: { id: 'general', name: 'General' }, allowed: true, decidedBy: 'ROLE', problems: [],
+        sources: [{ tier: 'ROLE', role: 'support', decision: 'ALLOW', scope: GENERAL, inherited: true }], overridden: [] }],
+    }));
+    const link = await page.until('the link', () => personItem('Bob').querySelector('a.rules-link'));
+    page.equal(link.getAttribute('href'), '#rules/tools/check');
+    link.click();
+    (await page.request('GET', '/admin/rules', true)).answer(200, RULE_TREE);
+    (await page.request('GET', '/admin/rules/tools/check', true)).answer(200, rulesOf(CHECK));
+    await page.until('its rules', () => document.querySelector('#rule-scope h2')?.textContent === 'Tool Check');
+    page.equal(document.getElementById('people-page').hidden, true);
+    page.equal(document.getElementById('rules-page').hidden, false);
+    page.equal(document.querySelector('nav.tabs [data-tab=rules]').getAttribute('aria-selected'), 'true');
+    // Leaving Rules leaves the address without it
+    document.querySelector('nav.tabs [data-tab=people]').click();
+    page.equal(window.location.hash, '');
+  },
+
+  async "admin: rules: a role's editor links to Rules"(page) {
+    const form = await editRole(page, 'staff');
+    page.equal(form.querySelector('a[href="#rules"]').textContent, 'Rules');
+  },
+
+  async 'admin: rules: a 403 clears the page'(page) {
+    await openRules(page);
+    treeLink('Check').click();
+    (await page.request('GET', '/admin/rules/tools/check', true)).answer(403, { title: 'Forbidden', status: 403, detail: 'Only admins' });
+    await page.until('the error', () => !document.getElementById('error').hidden);
+    page.equal(document.getElementById('rules-page').hidden, true);
+    page.equal(document.querySelectorAll('#rules-tree li').length, 0);
   },
 
   async 'player: can be saved, and then plays files by itself'(page) {

@@ -18,11 +18,12 @@
   <nav class="tabs" aria-label="Admin">
     <button type="button" data-tab="people" aria-selected="true">People</button>
     <button type="button" data-tab="roles" aria-selected="false">Roles</button>
+    <button type="button" data-tab="rules" aria-selected="false">Rules</button>
   </nav>
   <p id="error" class="error" role="alert" hidden></p>
   <div id="people-page" hidden>
     <p id="read-only" class="soft" hidden><strong>Read-only · Change configuration by import</strong></p>
-    <p id="editable" class="soft" hidden>What people may do, and why. Add people, or change their names and roles, here. The rest still changes by import, which then needs the revision it was exported at.</p>
+    <p id="editable" class="soft" hidden>What people may do, and why. Add people, or change their names and roles, here; what they may launch, on Rules. The rest still changes by import, which then needs the revision it was exported at.</p>
     <p id="recovery" class="error" hidden></p>
     <div class="title">
       <label class="grow">Find <input id="find" type="search" placeholder="Name or identity" autocomplete="off"></label>
@@ -33,13 +34,25 @@
   </div>
   <div id="roles-page" hidden>
     <p id="roles-read-only" class="soft" hidden><strong>Read-only · Change configuration by import</strong></p>
-    <p id="roles-editable" class="soft" hidden>Who has each role, and what it allows. Add roles, change their descriptions and whether they make admins or manage all terminals, or remove them, here. What they allow still changes by import.</p>
+    <p id="roles-editable" class="soft" hidden>Who has each role, and what it allows. Add roles, change their descriptions and whether they make admins or manage all terminals, or remove them, here. What they may launch changes on Rules.</p>
     <div class="title">
       <h2>Roles</h2>
       <button id="add-role" type="button" hidden>+ Role</button>
     </div>
     <div id="new-role"></div>
     <ul id="roles" class="list"></ul>
+  </div>
+  <div id="rules-page" hidden>
+    <p id="rules-read-only" class="soft" hidden><strong>Read-only · Change configuration by import</strong></p>
+    <p id="rules-editable" class="soft" hidden>Who may launch what: each zone's, system's and tool's own rules, what they inherit, and what reaches them. Pick one to see its rules, and change them. A retired one's rules are kept as the import left them, and change only by import.</p>
+    <div class="title">
+      <h2>Zones, systems and tools</h2>
+      <label class="check"><input id="show-retired" type="checkbox">Show retired</label>
+    </div>
+    <div class="rules-layout">
+      <ul id="rules-tree" class="tree"></ul>
+      <div id="rule-scope"></div>
+    </div>
   </div>
 </main>
 </body>

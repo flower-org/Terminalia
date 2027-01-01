@@ -730,6 +730,352 @@ paths:
               schema: { $ref: "#/components/schemas/AdminProblem" }
         default: { $ref: "#/components/responses/UnexpectedError" }
 
+  /admin/rules:
+    get:
+      tags: [Admin]
+      operationId: listRuleScopes
+      summary: Every zone with its systems and tools, for the rules editor
+      description: >
+        Retired ones too, marked. Whether each has launch rules of its own, and whether one of those is damaged.
+      responses:
+        "200":
+          description: The zones, by name, with the revision of the configuration this is of
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RulesTree" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/rules/zones/{zoneId}:
+    get:
+      tags: [Admin]
+      operationId: getZoneRules
+      summary: A zone's launch rules
+      description: >
+        Its own launch rules as stored, damaged ones marked; the rules it inherits; and the rules that reach it, all at one revision. Never a tool's definition, nor anything of a sensitive parameter. With the tools below it, and how many may launch each.
+      parameters:
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Its rules, with the revision of the configuration they're of
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScopeRules" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+    put:
+      tags: [Admin]
+      operationId: changeZoneRules
+      summary: Replace a zone's launch rules
+      description: >
+        Its whole block, which replaces what it has: only its rules are written. Against the revision the admin
+        saw, and with what it does confirmed as `previewZoneRules` says. A block that inherits everything removes
+        its rules. Refused for a zone that's retired, or in something retired
+      parameters:
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RulesChange" }
+      responses:
+        "200":
+          description: Saved with the new revision, or nothing changed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSaved" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            `revision_conflict`: the configuration has changed since `revision`, which `currentRevision`
+            names; review the zone's rules as they are now, and preview again. `confirmation_needed`: what it
+            does needs confirming, or more than was confirmed; `preview` says what
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/rules/zones/{zoneId}/preview:
+    post:
+      tags: [Admin]
+      operationId: previewZoneRules
+      summary: What replacing a zone's launch rules would do
+      description: >
+        Writes nothing. Who may launch a tool below after it and couldn't before, or the other way round; the
+        recordings of others newly seen, to be confirmed; its damaged rules it replaces, to be confirmed; and what an
+        added `all: allow` does. A save checks it all again
+      parameters:
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RulesChange" }
+      responses:
+        "200":
+          description: What it would do, against the current revision. `impact.rules` has what's particular to rules
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            `revision_conflict`, as for a save
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/rules/zones/{zoneId}/systems/{systemId}:
+    get:
+      tags: [Admin]
+      operationId: getSystemRules
+      summary: A system's launch rules
+      description: >
+        Its own launch rules as stored, damaged ones marked; the rules it inherits; and the rules that reach it, all at one revision. Never a tool's definition, nor anything of a sensitive parameter. With the tools below it, and how many may launch each.
+      parameters:
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: systemId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Its rules, with the revision of the configuration they're of
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScopeRules" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+    put:
+      tags: [Admin]
+      operationId: changeSystemRules
+      summary: Replace a system's launch rules
+      description: >
+        Its whole block, which replaces what it has: only its rules are written. Against the revision the admin
+        saw, and with what it does confirmed as `previewSystemRules` says. A block that inherits everything removes
+        its rules. Refused for a system that's retired, or in something retired
+      parameters:
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: systemId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RulesChange" }
+      responses:
+        "200":
+          description: Saved with the new revision, or nothing changed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSaved" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            `revision_conflict`: the configuration has changed since `revision`, which `currentRevision`
+            names; review the system's rules as they are now, and preview again. `confirmation_needed`: what it
+            does needs confirming, or more than was confirmed; `preview` says what
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/rules/zones/{zoneId}/systems/{systemId}/preview:
+    post:
+      tags: [Admin]
+      operationId: previewSystemRules
+      summary: What replacing a system's launch rules would do
+      description: >
+        Writes nothing. Who may launch a tool below after it and couldn't before, or the other way round; the
+        recordings of others newly seen, to be confirmed; its damaged rules it replaces, to be confirmed; and what an
+        added `all: allow` does. A save checks it all again
+      parameters:
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: systemId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RulesChange" }
+      responses:
+        "200":
+          description: What it would do, against the current revision. `impact.rules` has what's particular to rules
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            `revision_conflict`, as for a save
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/rules/tools/{toolId}:
+    get:
+      tags: [Admin]
+      operationId: getToolRules
+      summary: A tool's launch rules
+      description: >
+        Its own launch rules as stored, damaged ones marked; the rules it inherits; and the rules that reach it, all at one revision. Never a tool's definition, nor anything of a sensitive parameter. With everyone who may sign in, and whether they may launch it, and why.
+      parameters:
+        - name: toolId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Its rules, with the revision of the configuration they're of
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScopeRules" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+    put:
+      tags: [Admin]
+      operationId: changeToolRules
+      summary: Replace a tool's launch rules
+      description: >
+        Its whole block, which replaces what it has: only its rules are written. Against the revision the admin
+        saw, and with what it does confirmed as `previewToolRules` says. A block that inherits everything removes
+        its rules. Refused for a tool that's retired, or in something retired
+      parameters:
+        - name: toolId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RulesChange" }
+      responses:
+        "200":
+          description: Saved with the new revision, or nothing changed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSaved" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            `revision_conflict`: the configuration has changed since `revision`, which `currentRevision`
+            names; review the tool's rules as they are now, and preview again. `confirmation_needed`: what it
+            does needs confirming, or more than was confirmed; `preview` says what
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
+  /admin/rules/tools/{toolId}/preview:
+    post:
+      tags: [Admin]
+      operationId: previewToolRules
+      summary: What replacing a tool's launch rules would do
+      description: >
+        Writes nothing. Who may launch a tool below after it and couldn't before, or the other way round; the
+        recordings of others newly seen, to be confirmed; its damaged rules it replaces, to be confirmed; and what an
+        added `all: allow` does. A save checks it all again
+      parameters:
+        - name: toolId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RulesChange" }
+      responses:
+        "200":
+          description: What it would do, against the current revision. `impact.rules` has what's particular to rules
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: >
+            Not an admin, as the configuration has it now, or the Admin pages are read-only
+            (terminalia.admin.read-only), whatever the database account may do
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            `revision_conflict`, as for a save
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/AdminProblem" }
+        default: { $ref: "#/components/responses/UnexpectedError" }
+
   /recordings/{recordingId}/content:
     get:
       tags: [Recordings]
@@ -1316,6 +1662,10 @@ components:
           type: boolean
           default: false
           description: That a role is removed, with all that goes with it
+        damaged:
+          type: boolean
+          default: false
+          description: That a scope's damaged launch rules are replaced or removed, as `impact.rules.damaged` says
 
     Impact:
       type: object
@@ -1327,7 +1677,7 @@ components:
           description: What has to be confirmed
           items:
             type: string
-            enum: [ADMIN, DISABLE, RECORDINGS, REMOVAL]
+            enum: [ADMIN, DISABLE, RECORDINGS, REMOVAL, DAMAGED]
         newAdmins:
           type: array
           items: { type: string }
@@ -1384,6 +1734,123 @@ components:
         removal:
           allOf: [{ $ref: "#/components/schemas/RoleRemovalImpact" }]
           description: What removing a role takes away. Absent for any other change
+        rules:
+          allOf: [{ $ref: "#/components/schemas/RulesNotice" }]
+          description: For a save of a scope's launch rules, what's particular to that. Absent for any other change
+
+    RulesNotice:
+      type: object
+      required: [damaged, allAllow]
+      properties:
+        damaged:
+          type: array
+          description: >
+            The scope's damaged rules, each replaced or removed by the save, as the whole block is. To be confirmed
+            (`DAMAGED`). Never with the stored value
+          items: { $ref: "#/components/schemas/DamagedRule" }
+        allAllow:
+          type: array
+          description: >
+            For an `all: allow` the save adds, each tool below that it reaches and can be used: who it newly lets
+            launch it, who already could, and who a rule of theirs or their roles' still keeps out. Shown, not
+            confirmed
+          items: { $ref: "#/components/schemas/AllAllowTool" }
+
+    DamagedRule:
+      type: object
+      required: [tier, mode, problem]
+      properties:
+        tier: { $ref: "#/components/schemas/LaunchTier" }
+        target:
+          type: string
+          description: The role's or user's ID as stored. Absent for the rule for all, and for a tier's mode
+        person:
+          allOf: [{ $ref: "#/components/schemas/RulePerson" }]
+          description: For a user's rule, the user, if they're there
+        mode:
+          type: boolean
+          description: Whether it's the tier's mode that's damaged, rather than a rule
+        problem:
+          type: string
+          description: What's wrong, and how the gateway reads it
+        becomes:
+          type: string
+          description: ALLOW or DENY for a rule, MERGE or REPLACE for a mode. Absent if the save removes it
+
+    AllAllowTool:
+      type: object
+      required: [tool, newly, already, denied]
+      properties:
+        tool: { $ref: "#/components/schemas/Scope" }
+        newly:
+          type: array
+          description: Who may launch it after, and couldn't before, by name
+          items: { $ref: "#/components/schemas/RulePerson" }
+        already:
+          type: array
+          description: Who already could
+          items: { $ref: "#/components/schemas/RulePerson" }
+        denied:
+          type: array
+          description: Who still may not, as a rule of theirs or their roles' decides before the rule for all
+          items: { $ref: "#/components/schemas/KeptOut" }
+
+    KeptOut:
+      type: object
+      required: [person, tier, roles]
+      properties:
+        person: { $ref: "#/components/schemas/RulePerson" }
+        tier:
+          allOf: [{ $ref: "#/components/schemas/LaunchTier" }]
+          description: USER if their own rule decides, ROLE if their roles' Denies do
+        roles:
+          type: array
+          description: The roles whose Deny decides. None if their own rule does
+          items: { type: string }
+
+    RulesChange:
+      type: object
+      description: >
+        A zone's, system's or tool's whole block of launch rules, which replaces what it has. Values are checked as
+        given: decisions are ALLOW or DENY, modes MERGE or REPLACE, each target once
+      required: [revision, roles, users]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        all:
+          type: string
+          description: The rule for all, ALLOW or DENY. Absent to inherit it
+        roles: { $ref: "#/components/schemas/RuleTierChange" }
+        users: { $ref: "#/components/schemas/RuleTierChange" }
+        confirmed: { $ref: "#/components/schemas/Confirmed" }
+
+    RuleTierChange:
+      type: object
+      required: [mode, rules]
+      properties:
+        mode:
+          type: string
+          description: >
+            MERGE with what's inherited, or REPLACE it. MERGE without rules inherits the tier. REPLACE without rules
+            allows nothing through that tier, and the other tiers still can
+        rules:
+          type: array
+          # Nullable only so that a list that's left out isn't read as an empty one: both are refused
+          nullable: true
+          description: >
+            Always given, and an empty list for none. Left out or null, or with an entry that's null, the change is
+            refused, so that no rule is removed by mistake
+          items: { $ref: "#/components/schemas/RuleEntryChange" }
+
+    RuleEntryChange:
+      type: object
+      required: [target, decision]
+      properties:
+        target:
+          type: string
+          description: For roles, the role's ID; for users, the user's ID, not their identity
+        decision:
+          type: string
+          description: ALLOW or DENY
 
     RoleList:
       type: object
@@ -1617,6 +2084,190 @@ components:
             tool, or one in a retired zone or system, isn't listed. A tool their rules allow that can't be used
             is listed with its problems and no denial
           items: { $ref: "#/components/schemas/LaunchAccess" }
+
+    RulesTree:
+      type: object
+      required: [revision, readOnly, zones]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        readOnly:
+          type: boolean
+          description: Whether the configuration can only be changed by import (terminalia.admin.read-only)
+        zones:
+          type: array
+          items: { $ref: "#/components/schemas/RuleNode" }
+
+    RuleNode:
+      type: object
+      description: A zone, system or tool. A zone's children are its systems, then the tools directly in it, by name
+      required: [scope, ownRules, damaged, children]
+      properties:
+        scope: { $ref: "#/components/schemas/Scope" }
+        ownRules:
+          type: boolean
+          description: Whether it has launch rules of its own
+        damaged:
+          type: boolean
+          description: Whether one of those is stored so that an import would refuse it
+        children:
+          type: array
+          items: { $ref: "#/components/schemas/RuleNode" }
+
+    RulePerson:
+      type: object
+      description: Someone a user's launch rule is for
+      required: [id, certIdentity, displayName, signsIn]
+      properties:
+        id: { type: string }
+        certIdentity: { type: string }
+        displayName: { type: string }
+        signsIn:
+          type: boolean
+          description: Whether they may sign in, enabled or as the admin the settings name
+
+    RuleMode:
+      type: string
+      description: >
+        How a tier's own rules start: MERGE with those inherited, REPLACE empty. A replacement without rules allows
+        nothing through that tier, and the other tiers still can
+      enum: [MERGE, REPLACE]
+
+    OwnRule:
+      type: object
+      description: One of a zone's, system's or tool's own launch rules, as stored
+      required: [tier, decision, ineffective]
+      properties:
+        tier: { $ref: "#/components/schemas/LaunchTier" }
+        target:
+          type: string
+          description: The role's or user's ID as stored. Absent for the rule for all
+        person:
+          allOf: [{ $ref: "#/components/schemas/RulePerson" }]
+          description: For a user's rule, the user, if they're there
+        decision:
+          allOf: [{ $ref: "#/components/schemas/LaunchDecision" }]
+          description: As the gateway reads it. A decision it can't read denies
+        problem:
+          type: string
+          description: Why it's damaged, without the stored value. Absent if it isn't
+        ineffective:
+          type: boolean
+          description: >
+            Whether removing it would change no one's launch today, on any tool below. A different explanation of
+            the same outcome isn't a change. Marked, never removed. Never for a rule for someone who can't sign in:
+            `person.signsIn` says that instead
+
+    OwnTier:
+      type: object
+      required: [mode, ineffective, rules]
+      properties:
+        mode:
+          allOf: [{ $ref: "#/components/schemas/RuleMode" }]
+          description: As the gateway reads it. Any stored number but 0 replaces
+        problem:
+          type: string
+          description: Why the mode is damaged. Absent if it isn't
+        ineffective:
+          type: boolean
+          description: For a replacement, whether merging instead would change no one's launch today. False for a merge
+        rules:
+          type: array
+          items: { $ref: "#/components/schemas/OwnRule" }
+
+    OwnRules:
+      type: object
+      required: [roles, users, damaged]
+      properties:
+        all:
+          allOf: [{ $ref: "#/components/schemas/OwnRule" }]
+          description: The rule for all. Absent if it's inherited
+        roles: { $ref: "#/components/schemas/OwnTier" }
+        users: { $ref: "#/components/schemas/OwnTier" }
+        damaged:
+          type: boolean
+          description: Whether one of them is damaged
+
+    ReachingRule:
+      type: object
+      description: A launch rule that reaches a zone, system or tool, once inheritance is resolved
+      required: [tier, decision, scope]
+      properties:
+        tier: { $ref: "#/components/schemas/LaunchTier" }
+        target:
+          type: string
+          description: The role's or user's ID. Absent for the rule for all
+        person:
+          allOf: [{ $ref: "#/components/schemas/RulePerson" }]
+          description: For a user's rule, the user, if they're there
+        decision:
+          allOf: [{ $ref: "#/components/schemas/LaunchDecision" }]
+          description: As the gateway reads it. A decision it can't read denies
+        scope:
+          allOf: [{ $ref: "#/components/schemas/Scope" }]
+          description: The zone, system or tool that has it
+        problem:
+          type: string
+          description: Why it's damaged where it's stored, without the stored value. Absent if it isn't
+
+    PersonLaunch:
+      type: object
+      required: [person, launch]
+      properties:
+        person: { $ref: "#/components/schemas/RulePerson" }
+        launch: { $ref: "#/components/schemas/LaunchAccess" }
+
+    ToolBelow:
+      type: object
+      required: [tool, usable, allowed]
+      properties:
+        tool: { $ref: "#/components/schemas/Scope" }
+        usable:
+          type: boolean
+          description: Whether it can be used at all, whatever the rules say
+        allowed:
+          type: integer
+          description: How many of those who may sign in may launch it
+
+    ScopeRules:
+      type: object
+      required: [revision, readOnly, scope, editable, own, inherited, effective, damagedAbove, people, tools, signingIn]
+      properties:
+        revision: { $ref: "#/components/schemas/Revision" }
+        readOnly:
+          type: boolean
+          description: Whether the configuration can only be changed by import (terminalia.admin.read-only)
+        scope: { $ref: "#/components/schemas/Scope" }
+        editable:
+          type: boolean
+          description: >
+            Whether the browser may change its rules. Not if it, or what it's in, is retired, nor if the
+            configuration can only be changed by import
+        own: { $ref: "#/components/schemas/OwnRules" }
+        inherited:
+          type: array
+          description: Its parent's effective rules, which its own merge with or replace. None for a zone
+          items: { $ref: "#/components/schemas/ReachingRule" }
+        effective:
+          type: array
+          description: The rules that reach it, its own on top of those it inherits
+          items: { $ref: "#/components/schemas/ReachingRule" }
+        damagedAbove:
+          type: array
+          description: >
+            The zone and system above it whose own rules are damaged, outermost first. A damaged mode shapes what's
+            inherited without being a rule that reaches it
+          items: { $ref: "#/components/schemas/Scope" }
+        people:
+          type: array
+          description: For a tool that can be launched now, everyone who may sign in, by name. Otherwise none
+          items: { $ref: "#/components/schemas/PersonLaunch" }
+        tools:
+          type: array
+          description: For a zone or system, the tools below it that can be launched now, by name. Otherwise none
+          items: { $ref: "#/components/schemas/ToolBelow" }
+        signingIn:
+          type: integer
+          description: How many may sign in
 
     ScopeKind:
       type: string

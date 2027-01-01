@@ -37,7 +37,7 @@ public final class AdminWriter {
   /** Who saves: their user, and how the audit log names them. */
   public record Caller(String userId, Audit.Actor actor) {}
 
-  /** One change in the browser: of a person, or a role. */
+  /** One change in the browser: of a person, a role, or a scope's launch rules. */
   public interface Edit {
     /**
      * The configuration with this change. Fails with {@link Invalid} if it can't be made, or {@link NotFound} if what it
@@ -63,6 +63,11 @@ public final class AdminWriter {
     default RoleView.@Nullable Removal removal(Snapshot before, Snapshot after, @Nullable String configuredAdmin) {
       return null;
     }
+
+    /** If it saves a scope's launch rules, the damaged rules it replaces and what an added {@code all: allow} does. */
+    default RuleEdit.@Nullable Notice rules(Snapshot before, Snapshot after, @Nullable String configuredAdmin) {
+      return null;
+    }
   }
 
   /** What has to be confirmed before a change is saved. */
@@ -74,7 +79,9 @@ public final class AdminWriter {
     /** Someone may replay or download others' recordings they couldn't before. */
     RECORDINGS,
     /** A role is removed, with its memberships and all its settings. */
-    REMOVAL
+    REMOVAL,
+    /** A scope's damaged launch rules are replaced or removed, as the save says. */
+    DAMAGED
   }
 
   /**
@@ -82,11 +89,15 @@ public final class AdminWriter {
    *
    * @param recordings how many newly visible recordings: if there are more by the time it's saved, it's asked again
    */
-  public record Confirmed(boolean admin, boolean disable, int recordings, boolean removal) {
-    public static final Confirmed NOTHING = new Confirmed(false, false, 0, false);
+  public record Confirmed(boolean admin, boolean disable, int recordings, boolean removal, boolean damaged) {
+    public static final Confirmed NOTHING = new Confirmed(false, false, 0, false, false);
 
     public Confirmed(boolean admin, boolean disable, int recordings) {
-      this(admin, disable, recordings, false);
+      this(admin, disable, recordings, false, false);
+    }
+
+    public Confirmed(boolean admin, boolean disable, int recordings, boolean removal) {
+      this(admin, disable, recordings, removal, false);
     }
   }
 
@@ -107,16 +118,26 @@ public final class AdminWriter {
    * @param launches who may launch a tool they couldn't before, or the other way round: shown, not confirmed
    * @param exposedPeople identities of everyone who newly sees one of the {@link #exposure} recordings: all of them, also
    *     when many see the same one, which counts once
+   * @param rules for a save of a scope's launch rules, the damaged rules it replaces, and what an added {@code all:
+   *     allow} does
    */
   public record Impact(
       List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled, int runningTerminals,
       int exposure, List<String> gainedManage, List<String> lostManage, String you, RoleView.@Nullable Removal removal,
-      List<EffectiveAccess.PersonLaunches> launches, List<String> exposedPeople) {
+      List<EffectiveAccess.PersonLaunches> launches, List<String> exposedPeople, RuleEdit.@Nullable Notice rules) {
+    public Impact(
+        List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled,
+        int runningTerminals, int exposure, List<String> gainedManage, List<String> lostManage, String you,
+        RoleView.@Nullable Removal removal, List<EffectiveAccess.PersonLaunches> launches, List<String> exposedPeople) {
+      this(newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, gainedManage, lostManage, you,
+          removal, launches, exposedPeople, null);
+    }
+
     public Impact(
         List<String> newAdmins, List<String> lostAdmins, boolean ownAdminLost, List<String> disabled,
         int runningTerminals, int exposure) {
       this(newAdmins, lostAdmins, ownAdminLost, disabled, runningTerminals, exposure, List.of(), List.of(), "", null,
-          List.of(), List.of());
+          List.of(), List.of(), null);
     }
 
     public List<Confirmation> needs() {
@@ -133,6 +154,9 @@ public final class AdminWriter {
       if (removal != null) {
         needs.add(Confirmation.REMOVAL);
       }
+      if (replacesDamaged()) {
+        needs.add(Confirmation.DAMAGED);
+      }
       return needs;
     }
 
@@ -145,7 +169,12 @@ public final class AdminWriter {
       return (newAdmins.isEmpty() || confirmed.admin())
           && (disabled.isEmpty() || confirmed.disable())
           && confirmed.recordings() >= exposure
-          && (removal == null || confirmed.removal());
+          && (removal == null || confirmed.removal())
+          && (!replacesDamaged() || confirmed.damaged());
+    }
+
+    private boolean replacesDamaged() {
+      return rules != null && !rules.damaged().isEmpty();
     }
 
     static final Impact NONE = new Impact(List.of(), List.of(), false, List.of(), 0, 0);
@@ -404,7 +433,7 @@ public final class AdminWriter {
                                               running, exposed.recordings(), without(manageAfter, manageBefore),
                                               without(manageBefore, manageAfter), own, removal,
                                               EffectiveAccess.changes(before, after, configuredAdmin),
-                                              exposed.identities(after))))));
+                                              exposed.identities(after), edit.rules(before, after, configuredAdmin))))));
   }
 
   /** As the gateway has it: may sign in, and is an admin. */

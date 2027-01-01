@@ -156,3 +156,22 @@ body.over #terminal > * { opacity: .65; }
 .settings > li { margin: .15rem 0; }
 .editor h3 { font-size: 1em; margin: .75rem 0 .2rem; color: var(--accent); }
 .losses > li p { margin: .15rem 0; }
+
+.rules-layout { display: grid; grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr); gap: 1rem 2rem; align-items: start; }
+@media (max-width: 48rem) { .rules-layout { grid-template-columns: minmax(0, 1fr); } }
+.tree { list-style: none; margin: 0; padding: 0; overflow-wrap: anywhere; }
+.tree .tree { padding-left: 1.2rem; }
+.tree li { margin: .2rem 0; }
+.tree a[aria-current=true] { font-weight: 600; }
+#rule-scope h3 { font-size: 1em; margin: 1.25rem 0 .4rem; color: var(--accent); }
+#rule-scope p { margin: .2rem 0; }
+#rule-scope .title { margin-top: 0; }
+.rules-editor { max-width: 40rem; margin-left: 0; }
+.rules-editor .rule-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.rules-editor .rule-row > span { flex: 1; min-width: 10rem; overflow-wrap: anywhere; }
+.rules-editor .tier-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+#rule-scope .list > li:last-child { border-bottom: 0; }
+#rule-scope h4 { font-size: 1em; font-weight: normal; margin: 1rem 0 .3rem; }
+#rule-scope .not-for-them { margin-top: 1rem; }
+#rule-scope .not-for-them > summary { cursor: pointer; }
+.rules-editor .rule-row select, .rules-editor .rule-row button { width: auto; flex: none; }

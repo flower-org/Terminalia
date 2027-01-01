@@ -71,6 +71,27 @@ public final class People {
     return read((revision, snapshot) -> new RoleListing(revision, RoleView.roles(snapshot, configuredAdmin)));
   }
 
+  /** Every zone with its systems and tools, retired ones included, at one revision. */
+  public record RulesTree(Revision revision, List<RuleView.Node> zones) {}
+
+  public CompletableFuture<RulesTree> rulesTree() {
+    return read((revision, snapshot) -> new RulesTree(revision, RuleView.tree(snapshot)));
+  }
+
+  /** A zone's, system's or tool's launch rules, at one revision. */
+  public record ScopeRules(Revision revision, RuleView.Details details) {}
+
+  /**
+   * Empty if there's no zone, system or tool with that ID.
+   *
+   * @param scopeId as {@link com.terminalia.tool.ToolPath} makes them
+   */
+  public CompletableFuture<Optional<ScopeRules>> rules(String scopeId) {
+    return read(
+        (revision, snapshot) ->
+            RuleView.of(snapshot, scopeId, configuredAdmin).map(details -> new ScopeRules(revision, details)));
+  }
+
   /** Empty if there's nobody with that id. */
   public CompletableFuture<Optional<Details>> person(String userId) {
     return read(

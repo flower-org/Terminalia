@@ -17,6 +17,7 @@ import com.terminalia.db.Database;
 import com.terminalia.db.Export;
 import com.terminalia.db.PersonEdit;
 import com.terminalia.db.RoleEdit;
+import com.terminalia.db.RuleEdit;
 import com.terminalia.db.RoleRemoval;
 import com.terminalia.db.GatewayClaim;
 import com.terminalia.db.Json;
@@ -32,6 +33,7 @@ import com.terminalia.terminal.TerminalManager;
 import com.terminalia.terminal.TestBackends;
 import com.terminalia.tool.CommandResolver;
 import com.terminalia.tool.ImportFile;
+import com.terminalia.tool.LaunchRules;
 import com.terminalia.tool.Tool;
 import com.terminalia.tool.ToolAccess;
 import io.vertx.core.Promise;
@@ -2500,6 +2502,425 @@ class GatewayIT {
       assertFalse(get(bob, "/me").get("admin").asBoolean());
     } finally {
       importTools(tools);
+    }
+  }
+
+  /**
+   * The rules editor's view, only for admins: by kind and ID in the path. A system's view has what it inherits apart
+   * from what reaches it, so that support's Deny on a3 is seen hiding its Allow on zone a.
+   */
+  @Test
+  void onlyAdminsSeeTheRulesOfAScope() throws Exception {
+    try {
+      importTools(withSupport(SUPPORT));
+      for (String path : List.of("/admin/rules", "/admin/rules/zones/a", "/admin/rules/zones/a/systems/a3", "/admin/rules/tools/b-restore")) {
+        HttpResponse<String> refused = send(bob, "GET", "/api/v1" + path, null, false);
+        assertEquals(403, refused.statusCode(), path + ": " + refused.body());
+        assertFalse(refused.body().contains("support"), refused.body());
+      }
+      for (String path : List.of("/admin/rules/zones/nowhere", "/admin/rules/zones/b/systems/a3", "/admin/rules/tools/nothing")) {
+        assertEquals(404, status(alice, path), path);
+      }
+      String revision = strings("SELECT CONCAT(revision, '-', revision_id) FROM configuration").get(0);
+      JsonNode a3 = get(alice, "/admin/rules/zones/a/systems/a3");
+      assertEquals(revision, a3.get("revision").asString());
+      assertEquals("SYSTEM", a3.get("scope").get("kind").asString());
+      assertEquals("a3", a3.get("scope").get("id").asString());
+      assertTrue(a3.get("editable").asBoolean());
+      JsonNode inherited = named(a3.get("inherited"), "target", "support");
+      assertEquals("ALLOW", inherited.get("decision").asString());
+      assertEquals("ZONE", inherited.get("scope").get("kind").asString());
+      JsonNode effective = named(a3.get("effective"), "target", "support");
+      assertEquals("DENY", effective.get("decision").asString());
+      assertEquals("a3", effective.get("scope").get("id").asString());
+      assertEquals("DENY", named(a3.get("own").get("roles").get("rules"), "target", "support").get("decision").asString());
+      // Its tools, with how many may launch them
+      List<String> below = new ArrayList<>();
+      a3.get("tools").forEach(t -> below.add(t.get("tool").get("id").asString()));
+      assertEquals(List.of("a-other", "a-verify", "a-verify-support"), below.stream().sorted().toList());
+
+      // A tool: Bob, with why, as People has it
+      JsonNode restore = get(alice, "/admin/rules/tools/b-restore");
+      JsonNode his = null;
+      for (JsonNode each : restore.get("people")) {
+        his = each.get("person").get("certIdentity").asString().equals("bob@example.com") ? each : his;
+      }
+      assertEquals("EXPLICIT", java.util.Objects.requireNonNull(his).get("launch").get("denial").asString(), restore.toString());
+      // The tree has every zone
+      List<String> zones = new ArrayList<>();
+      get(alice, "/admin/rules").get("zones").forEach(z -> zones.add(z.get("scope").get("id").asString()));
+      assertTrue(zones.containsAll(List.of("a", "b", "c", "general")), zones.toString());
+    } finally {
+      importTools(tools);
+    }
+  }
+
+  /** Read while two imports alternate, the view is always of one of them: its own rule and Bob's verdict agree. */
+  @Test
+  void theRulesViewIsOfOneRevision() throws Exception {
+    // Two configurations that differ in two independent inputs: staff's rule on cat, and whether Alice is in staff.
+    // Bob's denial is explicit by the rule; Alice's is by default only if she has left staff as well
+    String inStaff = "{ certIdentity: alice@example.com, displayName: Alice, roles: [staff, admin] }";
+    String other = tools
+        .replace("/bin/cat" + STAFF, "/bin/cat" + STAFF.replace("staff: allow", "staff: deny"))
+        .replace(inStaff, inStaff.replace("[staff, admin]", "[admin]"));
+    assertTrue(other.contains("/bin/cat" + STAFF.replace("staff: allow", "staff: deny")), other);
+    assertTrue(tools.contains(inStaff) && !other.contains(inStaff), other);
+    String first = "ALLOW Alice:allowed Bob:allowed";
+    String second = "DENY Alice:DEFAULT Bob:EXPLICIT";
+    String current = "SELECT CONCAT(revision, '-', revision_id) FROM configuration";
+    // Each revision, as the importer has it: nothing else changes the configuration meanwhile
+    Map<String, String> made = new java.util.concurrent.ConcurrentHashMap<>();
+    importTools(tools);
+    made.put(strings(current).get(0), first);
+    var imports = CompletableFuture.runAsync(() -> {
+      for (int i = 0; i < 20; i++) {
+        boolean even = i % 2 == 0;
+        importTools(even ? other : tools);
+        made.put(strings(current).get(0), even ? second : first);
+      }
+    });
+    List<String[]> seen = new ArrayList<>();
+    try {
+      do {
+        JsonNode cat = get(alice, "/admin/rules/tools/cat");
+        StringBuilder state =
+            new StringBuilder(named(cat.get("own").get("roles").get("rules"), "target", "staff").get("decision").asString());
+        for (JsonNode each : cat.get("people")) {
+          JsonNode launch = each.get("launch");
+          state.append(' ').append(each.get("person").get("displayName").asString()).append(':')
+              .append(launch.get("allowed").asBoolean() ? "allowed" : launch.get("denial").asString());
+        }
+        seen.add(new String[] {cat.get("revision").asString(), state.toString()});
+      } while (!imports.isDone());
+      imports.join();
+      // Every response is one whole configuration, the one of the revision it names
+      Set<String> states = new java.util.TreeSet<>();
+      for (String[] response : seen) {
+        assertEquals(made.get(response[0]), response[1], "revision " + response[0] + " of " + made);
+        states.add(response[1]);
+      }
+      assertEquals(Set.of(first, second), states);
+    } finally {
+      imports.handle((done, error) -> null).join();
+      importTools(tools);
+    }
+  }
+
+  /** A whole block with only staff's rule, as the Rules page sends it, with what's confirmed. */
+  private static String staffRule(String revision, String decision, String... confirmed) {
+    return "{\"revision\":\"" + revision + "\",\"roles\":{\"mode\":\"MERGE\",\"rules\":[{\"target\":\"staff\",\"decision\":\""
+        + decision + "\"}]},\"users\":{\"mode\":\"MERGE\",\"rules\":[]}"
+        + (confirmed.length == 0 ? "" : ",\"confirmed\":{" + String.join(",", confirmed) + "}") + "}";
+  }
+
+  private static HttpResponse<String> rules(HttpClient client, String method, String path, String body) throws Exception {
+    return send(client, method, "/api/v1/admin/rules" + path, body, true);
+  }
+
+  /** Every scope's flags and both tables of rules, as stored. */
+  private static List<String> ruleRows(Database database) {
+    List<String> found = new ArrayList<>();
+    for (String sql :
+        List.of(
+            "SELECT GROUP_CONCAT(CONCAT(id, ':', COALESCE(launch_all, '-'), ':', roles_replace, ':', users_replace) ORDER BY id)"
+                + " FROM scopes",
+            "SELECT GROUP_CONCAT(CONCAT(scope_id, ':', role_id, ':', decision) ORDER BY scope_id, role_id) FROM launch_role_rules",
+            "SELECT GROUP_CONCAT(CONCAT(scope_id, ':', user_id, ':', decision) ORDER BY scope_id, user_id) FROM launch_user_rules")) {
+      found.addAll(rows(database, sql));
+    }
+    return found;
+  }
+
+  /**
+   * A scope's rules saved in the browser: refused for Bob and for what isn't valid; previewed; decisive for the next
+   * request's launch, list and recordings; refused against an older revision, which keeps nothing of the draft but
+   * what the page holds; and a damaged rule replaced only once that's confirmed.
+   */
+  @Test
+  void aRulesSaveDecidesTheNextRequest() throws Exception {
+    Database database = context.getBean(Database.class);
+    try {
+      importTools(tools);
+      String mine = record(bob, "casual", "{}");
+      assertTrue(get(bob, "/recordings").toString().contains(mine));
+      String at = revisionNow();
+
+      // Not by Bob, who learns nothing. His save is logged
+      List<String> before = ruleRows(database);
+      int denied = Integer.parseInt(deniedSaves(database));
+      for (HttpResponse<String> refused :
+          List.of(rules(bob, "PUT", "/tools/casual", staffRule(at, "DENY")), rules(bob, "POST", "/tools/casual/preview", staffRule(at, "DENY")))) {
+        assertEquals(403, refused.statusCode(), refused.body());
+        assertFalse(refused.body().contains("staff") || refused.body().contains("evision"), refused.body());
+      }
+      await("Bob's save is logged", () -> deniedSaves(database).equals(String.valueOf(denied + 1)));
+
+      // What isn't valid is said, and nothing is written
+      String invalid = "{\"revision\":\"" + at + "\",\"roles\":{\"mode\":\"MERGE\",\"rules\":[{\"target\":\"staff\",\"decision\":\"ALLOW\"},"
+          + "{\"target\":\"staff\",\"decision\":\"DENY\"},{\"target\":\"nobody\",\"decision\":\"ALLOW\"}]},\"users\":{\"mode\":\"merge\",\"rules\":[]}}";
+      JsonNode problem = body(rules(alice, "PUT", "/tools/casual", invalid), 400);
+      assertEquals("invalid_change", problem.get("code").asString(), problem.toString());
+      assertTrue(problem.get("detail").asString().contains("staff has more than one rule")
+          && problem.get("detail").asString().contains("there's no role \"nobody\"")
+          && problem.get("detail").asString().contains("the mode of users has to be MERGE or REPLACE"), problem.toString());
+      assertEquals(404, rules(alice, "PUT", "/tools/nothing", staffRule(at, "DENY")).statusCode());
+      assertEquals(404, rules(alice, "POST", "/zones/nowhere/preview", staffRule(at, "DENY")).statusCode());
+      assertEquals(before, ruleRows(database));
+
+      // The preview: Bob and Alice lose it, as staff's Deny on the tool is nearer than the zone's Allow. Nothing needs
+      // confirming
+      JsonNode preview = body(rules(alice, "POST", "/tools/casual/preview", staffRule(at, "DENY")), 200);
+      assertTrue(preview.get("changed").asBoolean());
+      assertEquals(0, preview.get("impact").get("needs").size(), preview.toString());
+      JsonNode bobs = named(preview.get("impact").get("launches"), "certIdentity", "bob@example.com");
+      JsonNode lost = changeOf(bobs.get("changes"), "casual");
+      assertFalse(lost.get("allowed").asBoolean(), bobs.toString());
+      assertEquals(before, ruleRows(database));
+
+      // Saved: from the next request on, Bob may not launch it, it's not in his list, nor is his recording of it
+      JsonNode saved = body(rules(alice, "PUT", "/tools/casual", staffRule(at, "DENY")), 200);
+      assertTrue(saved.get("changed").asBoolean());
+      assertEquals("tool:casual", saved.get("id").asString());
+      String newer = saved.get("revision").asString();
+      assertFalse(get(bob, "/tools").toString().contains("\"casual\""));
+      assertEquals(403, post(bob, "casual", "{}").statusCode());
+      assertFalse(get(bob, "/recordings").toString().contains(mine));
+      assertEquals(List.of("tool:casual:staff:DENY"),
+          strings("SELECT CONCAT(scope_id, ':', role_id, ':', decision) FROM launch_role_rules WHERE scope_id = 'tool:casual'"));
+      assertEquals("1", strings(ALLOWED_SAVE,
+          "Changed launch rules of tool casual in the browser: roles staff none → deny. Revision " + newer.split("-", 2)[0]).get(0));
+
+      // What's left out is refused, never read as none, which would end staff's Deny and let Bob in: a tier's rules,
+      // left out or null, an entry that's null, or a whole tier. Nothing is written, and the revision stays
+      List<String> denying = ruleRows(database);
+      String users = "\"users\":{\"mode\":\"MERGE\",\"rules\":[]}";
+      for (String[] missing :
+          List.of(
+              new String[] {"{\"revision\":\"" + newer + "\",\"roles\":{\"mode\":\"MERGE\"}," + users + "}",
+                  "invalid_change", "roles: the rules have to be given, as an empty list for none"},
+              new String[] {"{\"revision\":\"" + newer + "\",\"roles\":{\"mode\":\"MERGE\",\"rules\":null}," + users + "}",
+                  "invalid_change", "roles: the rules have to be given, as an empty list for none"},
+              new String[] {"{\"revision\":\"" + newer + "\",\"roles\":{\"mode\":\"MERGE\",\"rules\":[null]}," + users + "}",
+                  "invalid_change", "roles: a rule can't be null"},
+              new String[] {"{\"revision\":\"" + newer + "\",\"roles\":{\"mode\":\"MERGE\",\"rules\":[]}}",
+                  "invalid_request", "\"field\":\"users\""},
+              new String[] {"{\"revision\":\"" + newer + "\",\"roles\":null," + users + "}", "invalid_request", "\"field\":\"roles\""})) {
+        for (String method : List.of("PUT", "POST")) {
+          JsonNode refused = body(rules(alice, method, method.equals("PUT") ? "/tools/casual" : "/tools/casual/preview", missing[0]), 400);
+          assertEquals(missing[1], refused.get("code").asString(), refused.toString());
+          assertTrue(refused.toString().contains(missing[2]), refused.toString());
+        }
+      }
+      assertEquals(denying, ruleRows(database));
+      assertEquals(newer, revisionNow());
+      assertEquals(403, post(bob, "casual", "{}").statusCode());
+
+      // A draft from before that save is refused, the current revision named, and nothing is written. What changed
+      // meanwhile is read again, and the draft previewed against it
+      List<String> saveds = ruleRows(database);
+      JsonNode conflict = body(rules(alice, "PUT", "/tools/casual", staffRule(at, "ALLOW")), 409);
+      assertEquals("revision_conflict", conflict.get("code").asString());
+      assertEquals(newer, conflict.get("currentRevision").asString());
+      assertEquals(saveds, ruleRows(database));
+      JsonNode now = get(alice, "/admin/rules/tools/casual");
+      assertEquals(newer, now.get("revision").asString());
+      assertEquals("DENY", named(now.get("own").get("roles").get("rules"), "target", "staff").get("decision").asString());
+      assertEquals(409, rules(alice, "POST", "/tools/casual/preview", staffRule(at, "ALLOW")).statusCode());
+      JsonNode again = body(rules(alice, "POST", "/tools/casual/preview", staffRule(newer, "ALLOW")), 200);
+      assertTrue(changeOf(named(again.get("impact").get("launches"), "certIdentity", "bob@example.com").get("changes"), "casual")
+          .get("allowed").asBoolean(), again.toString());
+
+      // A damaged rule: shown, and replaced only when that's confirmed. Until then, it stays as it's stored
+      strings("UPDATE launch_role_rules SET decision = 'allow' WHERE scope_id = 'tool:casual' AND role_id = 'staff'");
+      JsonNode damaged = get(alice, "/admin/rules/tools/casual");
+      assertTrue(damaged.get("own").get("damaged").asBoolean(), damaged.toString());
+      JsonNode needed = body(rules(alice, "PUT", "/tools/casual", staffRule(newer, "ALLOW")), 409);
+      assertEquals("confirmation_needed", needed.get("code").asString(), needed.toString());
+      JsonNode impact = needed.get("preview").get("impact");
+      assertTrue(impact.get("needs").toString().contains("\"DAMAGED\""), impact.toString());
+      JsonNode replaced = impact.get("rules").get("damaged").get(0);
+      assertEquals("staff", replaced.get("target").asString());
+      assertEquals("ALLOW", replaced.get("becomes").asString());
+      // Alice is a reviewer by admin: she sees Bob's recording again, which is confirmed as well. That alone isn't enough
+      String recordings = "\"recordings\":" + impact.get("exposure").asInt();
+      assertEquals("confirmation_needed",
+          body(rules(alice, "PUT", "/tools/casual", staffRule(newer, "ALLOW", recordings)), 409).get("code").asString());
+      assertEquals(List.of("allow"),
+          strings("SELECT decision FROM launch_role_rules WHERE scope_id = 'tool:casual' AND role_id = 'staff'"));
+      JsonNode repaired = body(rules(alice, "PUT", "/tools/casual", staffRule(newer, "ALLOW", "\"damaged\":true", recordings)), 200);
+      assertEquals(List.of("ALLOW"),
+          strings("SELECT decision FROM launch_role_rules WHERE scope_id = 'tool:casual' AND role_id = 'staff'"));
+      // The history says only that the damaged rule changed, never what was stored
+      assertEquals(
+          List.of("TOOL tool:casual {\"launch\":{\"roles\":{\"rules\":{\"staff\":{\"hidden\":\"changed\"}}}}}"),
+          strings("SELECT CONCAT(kind, ' ', item_id, ' ', details) FROM configuration_changes WHERE revision = ?",
+              Integer.parseInt(repaired.get("revision").asString().split("-", 2)[0])));
+      assertTrue(get(bob, "/tools").toString().contains("\"casual\""));
+      assertTrue(get(bob, "/recordings").toString().contains(mine));
+    } finally {
+      forgetBrowserEdits();
+    }
+  }
+
+  /** Zone b's whole block: support denied, Bob allowed, with an empty replacement of what's inherited for users. */
+  private static RuleEdit supportDeniedOnB(Database database) {
+    return new RuleEdit(
+        "zone:b", null, new RuleEdit.Tier("MERGE", List.of(new RuleEdit.Entry("support", "DENY"))),
+        new RuleEdit.Tier("REPLACE", List.of(new RuleEdit.Entry(idIn(database, "bob@example.com"), "ALLOW"))));
+  }
+
+  /** Zone b's whole block: an empty replacement of the roles it has, so none lets anyone in, beside Bob's Allow. */
+  private static RuleEdit rolesEmptiedOnB(Database database) {
+    return new RuleEdit(
+        "zone:b", null, new RuleEdit.Tier("REPLACE", List.of()),
+        new RuleEdit.Tier("MERGE", List.of(new RuleEdit.Entry(idIn(database, "bob@example.com"), "ALLOW"))));
+  }
+
+  /** Saving a scope's rules needs the privileges README names for it, and is refused without them. */
+  @Test
+  void aRulesSaveNeedsThePrivilegesReadmeNames() throws Exception {
+    String suffix = String.valueOf(ProcessHandle.current().pid());
+    String name = "terminalia_rule_grants_" + suffix;
+    String account = "terminalia_rules_" + suffix;
+    String password = "rules-" + UUID.randomUUID();
+    createDatabase(name);
+    boolean accountCreated = false;
+    try {
+      try (Database owner = database(name)) {
+        owner.prepare(true).join();
+        new ToolStore(owner).replaceAll(ImportFile.parse(RETAINED)).join();
+      }
+      try {
+        strings("CREATE USER '" + account + "'@'%' IDENTIFIED BY '" + password + "'");
+        accountCreated = true;
+      } catch (CompletionException e) {
+        assumeTrue(false, "The account may not create others: " + e.getCause());
+      }
+      // What people and roles need, without what rules do
+      grantAsReadme(name, account, true, false);
+      TerminaliaProperties.Database db = context.getBean(TerminaliaProperties.class).database();
+      try (Database database =
+          new Database(
+              new TerminaliaProperties.Database(db.hosts(), name, account, password, 1, false, false, db.responseTimeout()),
+              Runnable::run)) {
+        database.prepare(false).join();
+        AdminWriter writer = new AdminWriter(database, null);
+        AdminWriter.Caller alice = caller(database, ALICE);
+        AdminWriter.Confirmed all = new AdminWriter.Confirmed(true, true, Integer.MAX_VALUE, true, true);
+        List<String> before = ruleRows(database);
+        List<String> written = written(database);
+        Throwable refused = refusal(writer.save(alice, state(database).revision(), supportDeniedOnB(database), all));
+        assertTrue(String.valueOf(refused).toLowerCase(java.util.Locale.ROOT).contains("denied"), String.valueOf(refused));
+        assertEquals(before, ruleRows(database));
+        assertEquals(written, written(database));
+
+        grantForRules(name, account);
+        assertTrue(writer.save(alice, state(database).revision(), supportDeniedOnB(database), all).join().changed());
+        String bob = idIn(database, "bob@example.com");
+        List<String> saved = ruleRows(database);
+        assertTrue(saved.get(0).contains("zone:b:-:0:1"), saved.toString());
+        assertEquals("tool:old:support:DENY,zone:b:support:DENY", saved.get(1));
+        assertEquals("zone:b:" + bob + ":ALLOW", saved.get(2));
+        // And removed again, as a block that inherits everything
+        RuleEdit inherit = new RuleEdit("zone:b", null, RuleEdit.Tier.inherit(), RuleEdit.Tier.inherit());
+        assertTrue(writer.save(alice, state(database).revision(), inherit, all).join().changed());
+        List<String> removed = ruleRows(database);
+        assertTrue(removed.get(0).contains("zone:b:-:0:0"), removed.toString());
+        assertEquals("tool:old:support:DENY", removed.get(1));
+        assertEquals("null", removed.get(2));
+      }
+    } finally {
+      if (accountCreated) {
+        strings("DROP USER '" + account + "'@'%'");
+      }
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /** The rules, the history and the audit entry go together, or nothing does. */
+  @Test
+  void aRulesSaveThatCantBeAuditedWritesNothing() throws Exception {
+    String name = "terminalia_rules_unaudited_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    try (Database database = database(name)) {
+      database.prepare(true).join();
+      new ToolStore(database).replaceAll(ImportFile.parse(RETAINED)).join();
+      List<String> before = written(database);
+      List<String> rulesBefore = ruleRows(database);
+      Configuration.Revision at = state(database).revision();
+      AdminWriter writer = new AdminWriter(database, null);
+      rows(database, "RENAME TABLE audit_events TO audit_events_gone");
+      Throwable failed;
+      try {
+        failed = refusal(writer.save(caller(database, ALICE), at, supportDeniedOnB(database), AdminWriter.Confirmed.NOTHING));
+      } finally {
+        rows(database, "RENAME TABLE audit_events_gone TO audit_events");
+      }
+      assertTrue(String.valueOf(failed).contains("audit_events"), String.valueOf(failed));
+      assertEquals(before, written(database));
+      assertEquals(rulesBefore, ruleRows(database));
+      assertFalse(state(database).adminEdited());
+      // Once it can be audited
+      assertTrue(writer.save(caller(database, ALICE), at, supportDeniedOnB(database), AdminWriter.Confirmed.NOTHING).join().changed());
+      assertEquals("zone:b:support:DENY", ruleRows(database).get(1).replace("tool:old:support:DENY,", ""));
+    } finally {
+      strings("DROP DATABASE " + name);
+    }
+  }
+
+  /**
+   * As for people and roles: a rules save against a revision an import replaced is refused; once saved, a file without
+   * a revision is never taken again. An empty replacement of roles, saved beside a user's rule, is stored as one: the
+   * flag and no rows. An export keeps both, and importing it changes nothing.
+   */
+  @Test
+  void aRulesSaveEndsUnversionedImportsAndExportsAsSaved() throws Exception {
+    String name = "terminalia_rule_writers_" + ProcessHandle.current().pid();
+    createDatabase(name);
+    try (Database database = database(name)) {
+      database.prepare(true).join();
+      Configuration.Revision first = new ToolStore(database).replaceAll(ImportFile.parse(RETAINED)).join().revision();
+      new ToolStore(database).replaceAll(ImportFile.parse(RETAINED.replace("displayName: Bob", "displayName: Robert"))).join();
+      AdminWriter writer = new AdminWriter(database, null);
+      List<String> before = written(database);
+      List<String> rulesBefore = ruleRows(database);
+      assertInstanceOf(
+          AdminWriter.Conflict.class,
+          refusal(writer.save(caller(database, ALICE), first, supportDeniedOnB(database), AdminWriter.Confirmed.NOTHING)));
+      assertEquals(before, written(database));
+      assertEquals(rulesBefore, ruleRows(database));
+
+      AdminWriter.Saved saved =
+          writer.save(caller(database, ALICE), state(database).revision(), rolesEmptiedOnB(database), AdminWriter.Confirmed.NOTHING).join();
+      assertTrue(saved.changed());
+      assertEquals("zone:b", saved.subject());
+      assertEquals(new Configuration.State(saved.revision(), true), state(database));
+      assertNeedsRevision(database, "Rob");
+      List<String> rulesSaved = ruleRows(database);
+      // Stored as an empty replacement: the flag, no role of its own, and Bob's rule beside it
+      assertEquals(
+          List.of("-:1:0"),
+          rows(database, "SELECT CONCAT(COALESCE(launch_all, '-'), ':', roles_replace, ':', users_replace) FROM scopes WHERE id = 'zone:b'"));
+      assertEquals(List.of("0"), rows(database, "SELECT COUNT(*) FROM launch_role_rules WHERE scope_id = 'zone:b'"));
+      assertEquals(
+          List.of(idIn(database, "bob@example.com") + ":ALLOW"),
+          rows(database, "SELECT CONCAT(user_id, ':', decision) FROM launch_user_rules WHERE scope_id = 'zone:b'"));
+
+      // The export has them as saved, and importing it changes nothing
+      String exported = Export.of(database).join();
+      // Read as a file: zone b replaces its roles with none, and has Bob's Allow, by his identity as a file has it
+      assertEquals(
+          new LaunchRules.Block(null, true, Map.of(), false, Map.of("bob@example.com", LaunchRules.Decision.ALLOW)),
+          ImportFile.parse(exported).launch().get("zone:b"),
+          exported);
+      List<String> loaded = load(database, exported, null);
+      assertEquals("0", loaded.get(0), loaded.get(1));
+      assertTrue(loaded.get(1).startsWith("Already current"), loaded.get(1));
+      assertEquals(rulesSaved, ruleRows(database));
+      assertEquals(saved.revision(), state(database).revision());
+    } finally {
+      strings("DROP DATABASE " + name);
     }
   }
 
@@ -5571,6 +5992,21 @@ class GatewayIT {
 
   /** As README has them: what the gateway needs, and what saving in the Admin pages needs on top of that. */
   private static void grantAsReadme(String database, String account, boolean admin) {
+    grantAsReadme(database, account, admin, admin);
+  }
+
+  /** What saving a scope's launch rules needs, beyond what saving people and roles does. */
+  private static void grantForRules(String database, String account) {
+    strings("GRANT INSERT ON " + database + ".launch_role_rules TO '" + account + "'@'%'");
+    strings("GRANT INSERT, DELETE ON " + database + ".launch_user_rules TO '" + account + "'@'%'");
+    strings("GRANT UPDATE (launch_all, roles_replace, users_replace) ON " + database + ".scopes TO '" + account + "'@'%'");
+  }
+
+  /** @param rules whether to grant {@link #grantForRules} as well */
+  private static void grantAsReadme(String database, String account, boolean admin, boolean rules) {
+    if (rules) {
+      grantForRules(database, account);
+    }
     strings("GRANT SELECT ON " + database + ".* TO '" + account + "'@'%'");
     for (String table : List.of("gateway_leases", "terminals", "recordings")) {
       strings("GRANT INSERT, UPDATE, DELETE ON " + database + "." + table + " TO '" + account + "'@'%'");
@@ -5812,11 +6248,16 @@ class GatewayIT {
               send(there, alice, "POST", "/api/v1/admin/roles/staff/preview", "{\"revision\":\"" + revision + "\"}", true),
               send(there, alice, "POST", "/api/v1/admin/roles/staff/deletion/preview", "{\"revision\":\"" + revision + "\"}", true),
               send(there, alice, "PUT", "/api/v1/admin/roles/staff", "{\"revision\":\"" + revision + "\",\"id\":\"other\"}", true),
-              send(there, alice, "POST", "/api/v1/admin/roles/staff/preview", "{\"revision\":\"" + revision + "\",\"id\":\"other\"}", true))) {
+              send(there, alice, "POST", "/api/v1/admin/roles/staff/preview", "{\"revision\":\"" + revision + "\",\"id\":\"other\"}", true),
+              send(there, alice, "PUT", "/api/v1/admin/rules/tools/cat", staffRule(revision, "DENY"), true),
+              send(there, alice, "POST", "/api/v1/admin/rules/tools/cat/preview", staffRule(revision, "DENY"), true))) {
         assertEquals(403, refused.statusCode(), refused.body());
         assertTrue(refused.body().contains("terminalia.admin.read-only"), refused.body());
       }
-      await("the refused saves are logged", () -> deniedSaves(database).equals("6"));
+      await("the refused saves are logged", () -> deniedSaves(database).equals("7"));
+      JsonNode cat = body(send(there, alice, "GET", "/api/v1/admin/rules/tools/cat", null, false), 200);
+      assertTrue(cat.get("readOnly").asBoolean());
+      assertFalse(cat.get("editable").asBoolean(), cat.toString());
       assertEquals(before, configuration(database));
 
       // Terminals, and deleting recordings

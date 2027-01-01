@@ -119,7 +119,7 @@ public final class RoleView {
   }
 
   /** Whether it, or what it's in, is retired, or isn't there. */
-  private static boolean retired(Snapshot snapshot, String scopeId) {
+  static boolean retired(Snapshot snapshot, String scopeId) {
     Set<String> seen = new HashSet<>();
     for (String id = scopeId; id != null && seen.add(id); ) {
       Snapshot.Scope scope = snapshot.scopes().get(id);

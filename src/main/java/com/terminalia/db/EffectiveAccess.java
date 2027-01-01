@@ -211,22 +211,29 @@ public final class EffectiveAccess {
       if (path == null) {
         continue;
       }
-      LaunchRules.Verdict verdict = rules.decide(stored.id(), path, user.id(), roles);
-      Scope scope = scope(snapshot, ToolPath.toolId(stored.id()));
-      try {
-        launches.add(launch(snapshot, stored, scope, path, verdict));
-      } catch (RuntimeException e) {
-        // Only its kind, as the message could have a value in it. The others are still explained
-        LOGGER.error("Tool {} can't be explained: {}", stored.id(), e.getClass().getSimpleName());
-        launches.add(unreadable(scope, path, verdict, snapshot));
-      }
+      launches.add(explain(snapshot, rules, user, roles, stored, path));
     }
     launches.sort(Comparator.comparing((Launch l) -> l.tool().name()).thenComparing(l -> l.tool().id()));
     return launches;
   }
 
+  /** Whether they may launch one tool that can be launched now, and why. {@code roles} as {@link #roles} has them. */
+  static Launch explain(
+      Snapshot snapshot, LaunchRules rules, Snapshot.User user, Set<String> roles, Snapshot.StoredTool stored,
+      ToolPath path) {
+    LaunchRules.Verdict verdict = rules.decide(stored.id(), path, user.id(), roles);
+    Scope scope = scope(snapshot, ToolPath.toolId(stored.id()));
+    try {
+      return launch(snapshot, stored, scope, path, verdict);
+    } catch (RuntimeException e) {
+      // Only its kind, as the message could have a value in it. The others are still explained
+      LOGGER.error("Tool {} can't be explained: {}", stored.id(), e.getClass().getSimpleName());
+      return unreadable(scope, path, verdict, snapshot);
+    }
+  }
+
   /** Their roles, as the gateway finds them: only those that are there. */
-  private static Set<String> roles(Snapshot snapshot, Snapshot.User user) {
+  static Set<String> roles(Snapshot snapshot, Snapshot.User user) {
     Set<String> roles = new TreeSet<>(user.roles());
     roles.retainAll(snapshot.roles().keySet());
     return roles;
@@ -311,7 +318,7 @@ public final class EffectiveAccess {
     return tools;
   }
 
-  private static boolean usable(Snapshot snapshot, Snapshot.StoredTool stored, ToolPath path) {
+  static boolean usable(Snapshot snapshot, Snapshot.StoredTool stored, ToolPath path) {
     try {
       Tool tool = snapshot.tool(stored.id());
       return tool != null && stored.id().equals(tool.id()) && problems(snapshot, tool, path).isEmpty();

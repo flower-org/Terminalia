@@ -86,17 +86,36 @@ record Snapshot(
       return "ALLOW".equals(stored) ? LaunchRules.Decision.ALLOW : LaunchRules.Decision.DENY;
     }
 
-    /** What's in the history. Users by their id, as the history has them elsewhere. */
+    /**
+     * What's in the history. Users by their id, as the history has them elsewhere. A damaged decision or mode is only
+     * said to have changed, never what's stored.
+     */
     Map<String, Object> values() {
       Map<String, Object> values = new TreeMap<>();
-      put(values, "all", all);
+      if (all != null) {
+        values.put("all", shown(all));
+      }
       if (rolesReplace != 0 || !roles.isEmpty()) {
-        values.put("roles", Map.of("replace", flag(rolesReplace), "rules", new TreeMap<>(roles)));
+        values.put("roles", Map.of("replace", mode(rolesReplace), "rules", shown(roles)));
       }
       if (usersReplace != 0 || !users.isEmpty()) {
-        values.put("users", Map.of("replace", flag(usersReplace), "rules", new TreeMap<>(users)));
+        values.put("users", Map.of("replace", mode(usersReplace), "rules", shown(users)));
       }
       return values;
+    }
+
+    private static Object shown(String decision) {
+      return "ALLOW".equals(decision) || "DENY".equals(decision) ? decision : new Hidden(decision);
+    }
+
+    private static Map<String, Object> shown(Map<String, String> rules) {
+      Map<String, Object> shown = new TreeMap<>();
+      rules.forEach((target, decision) -> shown.put(target, shown(decision)));
+      return shown;
+    }
+
+    private static Object mode(int stored) {
+      return stored == 0 || stored == 1 ? stored == 1 : new Hidden(stored);
     }
   }
 
